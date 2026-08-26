@@ -21,7 +21,6 @@ use anyhow::Result;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use std::io::{BufRead, BufReader};
 use tracing::{debug, info};
 use validator::Validate;
 
@@ -226,32 +225,6 @@ impl ArchLinuxMirrorlist {
             .collect::<Vec<String>>()
             .join("\n")
     }
-}
-
-/// Fetch the latest installation ISO
-#[allow(dead_code)]
-fn fetch_latest_iso() -> Result<Iso> {
-    let rs = reqwest::blocking::get(
-        "http://mirrors.edge.kernel.org/archlinux/iso/latest/sha256sums.txt".to_string(),
-    )?;
-    if rs.status().is_success() {
-        for line in BufReader::new(rs).lines().map_while(Result::ok) {
-            if line.ends_with(".iso") {
-                let split: Vec<&str> = line.split_whitespace().collect();
-                if let [hash, filename] = split[..] {
-                    return Ok(Iso {
-                        url: format!(
-                            "http://mirrors.edge.kernel.org/archlinux/iso/latest/{filename}"
-                        )
-                        .parse()
-                        .unwrap(),
-                        checksum: Some(format!("sha256:{hash}")),
-                    });
-                }
-            }
-        }
-    }
-    bail!("Failed to request latest ISO");
 }
 
 /// Kernel packages to install (e.g. "linux", "linux-lts", "linux-zen").
