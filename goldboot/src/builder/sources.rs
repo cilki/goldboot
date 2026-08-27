@@ -98,25 +98,27 @@ impl SourceCache {
         }
 
         let mut file = File::open(&path)?;
+        let len = std::fs::metadata(&path)?.len();
+
+        // Stream the file through a hasher of the requested algorithm.
+        fn compute<D: sha2::Digest>(file: &mut File, len: u64) -> Result<String> {
+            let mut hasher = DigestWriter(D::new());
+            ProgressBar::Hash.copy(file, &mut hasher, len)?;
+            Ok(hex::encode(hasher.0.finalize()))
+        }
 
         let hash = match c[0] {
             "sha1" | "SHA1" => {
                 info!("Computing SHA1 checksum");
-                let mut hasher = DigestWriter(Sha1::new());
-                ProgressBar::Hash.copy(&mut file, &mut hasher, std::fs::metadata(&path)?.len())?;
-                hex::encode(hasher.0.finalize())
+                compute::<Sha1>(&mut file, len)?
             }
             "sha256" | "SHA256" => {
                 info!("Computing SHA256 checksum");
-                let mut hasher = DigestWriter(Sha256::new());
-                ProgressBar::Hash.copy(&mut file, &mut hasher, std::fs::metadata(&path)?.len())?;
-                hex::encode(hasher.0.finalize())
+                compute::<Sha256>(&mut file, len)?
             }
             "sha512" | "SHA512" => {
                 info!("Computing SHA512 checksum");
-                let mut hasher = DigestWriter(Sha512::new());
-                ProgressBar::Hash.copy(&mut file, &mut hasher, std::fs::metadata(&path)?.len())?;
-                hex::encode(hasher.0.finalize())
+                compute::<Sha512>(&mut file, len)?
             }
             _ => bail!("Unsupported hash"),
         };
