@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use goldboot_image::{ImageHandle, ImageRef, validate_host_segment, validate_ref_segment};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -243,6 +243,7 @@ impl ImageLibrary {
     /// Download a goldboot image over HTTP. Used by the UKI flow.
     #[cfg(feature = "cli")]
     pub fn download(&self, url: String) -> Result<ImageHandle> {
+        use anyhow::bail;
         use crate::cli::progress::ProgressBar;
         use std::fs::File;
         let path = self.directory.join("goldboot-uki.gb");
