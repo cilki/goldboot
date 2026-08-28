@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use goldboot_image::{ImageHandle, ImageRef, validate_host_segment, validate_ref_segment};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -259,7 +259,7 @@ impl ImageLibrary {
             ProgressBar::Download.copy(&mut rs, &mut file, length)?;
             ImageHandle::open(&path)
         } else {
-            bail!("Failed to download");
+            anyhow::bail!("Failed to download");
         }
     }
 }
