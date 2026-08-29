@@ -30,18 +30,6 @@ pub enum OsCategory {
     Windows,
 }
 
-impl OsCategory {
-    /// Convert to String representation for use in a Github release asset
-    pub fn as_github_string(&self) -> String {
-        match self {
-            OsCategory::Darwin => "apple",
-            OsCategory::Linux => "linux",
-            OsCategory::Windows => "windows",
-        }
-        .to_string()
-    }
-}
-
 /// Supported VM hardware acceleration.
 pub enum Accel {
     /// "Kernel VM" which requires Intel VT or AMD-V

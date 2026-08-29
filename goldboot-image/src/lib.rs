@@ -35,20 +35,6 @@ pub enum ImageArch {
     S390x,
 }
 
-impl ImageArch {
-    pub fn as_github_string(&self) -> String {
-        match self {
-            ImageArch::Amd64 => "x86_64",
-            ImageArch::Arm64 => todo!(),
-            ImageArch::I386 => todo!(),
-            ImageArch::Mips => todo!(),
-            ImageArch::Mips64 => todo!(),
-            ImageArch::S390x => todo!(),
-        }
-        .to_string()
-    }
-}
-
 impl Default for ImageArch {
     fn default() -> Self {
         match std::env::consts::ARCH {
