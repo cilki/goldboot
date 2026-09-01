@@ -128,9 +128,7 @@ impl Qcow3 {
     /// point at the snapshot's L1 table, making that snapshot the active state.
     pub fn revert(&self, name: &str) -> Result<()> {
         let snapshot = self
-            .snapshots
-            .iter()
-            .find(|s| s.name == name)
+            .snapshot_by_name(name)
             .ok_or_else(|| anyhow::anyhow!("Snapshot '{name}' not found"))?;
 
         debug!(path = %self.path, name, "Reverting to snapshot");
