@@ -35,15 +35,3 @@ pub fn can_preload(size: u64) -> bool {
     let avail = sys.available_memory();
     avail > 0 && size <= avail * 98 / 100
 }
-
-/// Generate a random password
-pub fn random_password() -> String {
-    // TODO check for a dictionary to generate something memorable
-
-    // Fallback to random letters and numbers
-    rand::rng()
-        .sample_iter(&rand::distr::Alphanumeric)
-        .take(12)
-        .map(char::from)
-        .collect()
-}
