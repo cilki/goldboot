@@ -111,6 +111,28 @@ pub async fn clusters(
         })?;
 
     let total_len = cluster_end - cluster_start;
+
+    // An all-zero image has no cluster data, so the region is empty
+    // (`cluster_region_bounds` permits `end == start`). There is nothing to
+    // stream: a plain GET yields an empty body, and any byte range is
+    // unsatisfiable. Handling this here also keeps `parse_range_header` from
+    // ever computing `total_len - 1` on a zero length.
+    if total_len == 0 {
+        if headers.contains_key(header::RANGE) {
+            return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+        let mut resp = Response::new(Body::empty());
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return Ok(resp);
+    }
+
     let (range_start, range_end_inclusive) =
         parse_range_header(&headers, total_len).map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
 
@@ -155,11 +177,14 @@ pub async fn clusters(
 
 /// Parse a single-range `Range: bytes=N-M` header against `total_len`.
 /// Returns `(start, end_inclusive)` relative to the cluster region.
+///
+/// `total_len` must be non-zero: an empty representation has no satisfiable
+/// range, so callers handle that case before reaching here (see `clusters`).
 fn parse_range_header(headers: &HeaderMap, total_len: u64) -> Result<(u64, u64)> {
+    if total_len == 0 {
+        anyhow::bail!("empty representation has no satisfiable range");
+    }
     let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
-        if total_len == 0 {
-            return Ok((0, 0));
-        }
         return Ok((0, total_len - 1));
     };
     let body = value
@@ -191,8 +216,7 @@ pub async fn push(
     let cap = server_config.0.max_upload_size;
     let body = req.into_body();
     let body_stream = body.into_data_stream();
-    let async_read =
-        tokio_util::io::StreamReader::new(body_stream.map_err(std::io::Error::other));
+    let async_read = tokio_util::io::StreamReader::new(body_stream.map_err(std::io::Error::other));
 
     // Hop to a blocking task to write the file with the sync API.
     let storage_clone = storage.0.clone();
@@ -242,5 +266,54 @@ pub async fn push(
             warn!(error = ?e, "push failed");
             Err(StatusCode::BAD_REQUEST)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn no_range_header_covers_whole_region() {
+        assert_eq!(parse_range_header(&HeaderMap::new(), 100).unwrap(), (0, 99));
+    }
+
+    #[test]
+    fn explicit_and_open_ended_ranges() {
+        assert_eq!(
+            parse_range_header(&range("bytes=10-20"), 100).unwrap(),
+            (10, 20)
+        );
+        assert_eq!(
+            parse_range_header(&range("bytes=10-"), 100).unwrap(),
+            (10, 99)
+        );
+        assert_eq!(
+            parse_range_header(&range("bytes=0-0"), 100).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_and_malformed_ranges_are_rejected() {
+        assert!(parse_range_header(&range("bytes=50-40"), 100).is_err()); // start > end
+        assert!(parse_range_header(&range("bytes=0-100"), 100).is_err()); // end >= total_len
+        assert!(parse_range_header(&range("items=0-10"), 100).is_err()); // wrong unit
+        assert!(parse_range_header(&range("bytes=abc"), 100).is_err()); // no dash
+    }
+
+    #[test]
+    fn empty_region_has_no_satisfiable_range() {
+        // Regression: an open-ended range against a zero-length region used to
+        // compute `total_len - 1` and underflow. It must now be rejected
+        // cleanly regardless of the header.
+        assert!(parse_range_header(&HeaderMap::new(), 0).is_err());
+        assert!(parse_range_header(&range("bytes=0-"), 0).is_err());
     }
 }
