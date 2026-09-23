@@ -93,6 +93,17 @@ pub fn detect_accel() -> Accel {
     }
 }
 
+/// Check whether the `swtpm` TPM emulator is available on the `PATH`.
+fn swtpm_installed() -> bool {
+    Command::new("swtpm")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 pub fn mimic_hardware() {}
 
 /// Wraps a qemu process and provides easy access to VNC and SSH.
@@ -581,8 +592,15 @@ impl QemuBuilder {
     }
 
     /// Enable TPM emulation.
+    ///
+    /// This requires the `swtpm` TPM emulator to be installed and available on
+    /// the `PATH`; without it the guest firmware cannot talk to a TPM.
     pub fn enable_tpm(mut self) -> Result<Self> {
-        // TODO skip if swtpm isn't installed
+        if !swtpm_installed() {
+            bail!(
+                "TPM emulation was requested but the `swtpm` binary was not found on the PATH; install swtpm to build this image"
+            );
+        }
         self.args.chardev.push(format!(
             "socket,id=chrtpm,path={}/tpm.sock",
             self.temp.display()
