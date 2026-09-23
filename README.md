@@ -179,17 +179,15 @@ architectures. They are built on a weekly schedule against the latest version of
 
 | Linux                                                                                                                                             | Windows                                                                                                                                           | macos                                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| ![Alpine](goldboot/src/foundry/os/alpine/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)            | ![Windows 10](goldboot/src/foundry/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/src/foundry/os/arch_linux/mac_os.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| ![Arch Linux](goldboot/src/foundry/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
-| ![Debian](goldboot/src/foundry/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
-| ![Pop!_OS](goldboot/src/foundry/os/pop_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Pop!_OS/badge.svg)          |                                                                                                                                                   |
-| ![Steam Deck](goldboot/src/foundry/os/steam_deck/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/SteamDeck/badge.svg) |                                                                                                                                                   |
-| ![Steam OS](goldboot/src/foundry/os/steam_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/SteamOs/badge.svg)       |                                                                                                                                                   |
+| ![Alpine](goldboot/src/builder/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/src/builder/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/src/builder/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
+| ![Arch Linux](goldboot/src/builder/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
+| ![Debian](goldboot/src/builder/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
+| ![Ubuntu](goldboot/src/builder/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
 
 ## Example walkthrough
 
 Let's build a basic Arch Linux
-![ArchLinux](goldboot/src/foundry/os/arch_linux/icon.png) image to prove we're
+![ArchLinux](goldboot/src/builder/os/arch_linux/icon.png) image to prove we're
 _real_ Linux users.
 
 First, create a directory to hold our configuration (which can later be tracked
@@ -204,18 +202,17 @@ Initialize the directory and choose `ArchLinux` to start with:
 ```sh
 goldboot init \
   --name Test \
-  --os ArchLinux \
-  --size 10G
+  --os ArchLinux
 ```
 
-This will create `goldboot.ron` which contains configuration options that can be
-tweaked to suit your needs. For example:
+This will create `Test.goldboot.ron` which contains configuration options that
+can be tweaked to suit your needs. For example:
 
 ```ron
 ArchLinux(
     arch: Arch(Amd64),
-    size: Size("20 GiB"),
-    iso: (
+    minimum_size: MinimumSize("16G"),
+    iso: Iso(
         url: "http://mirrors.edge.kernel.org/archlinux/iso/latest/archlinux-2026.03.01-x86_64.iso",
         checksum: None,
     ),
