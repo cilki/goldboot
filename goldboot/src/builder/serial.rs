@@ -13,6 +13,22 @@ use std::{
 };
 use tracing::{debug, trace};
 
+/// How long to wait for *any* new serial output before giving up on a stalled
+/// guest, in seconds. Overridable via the `GOLDBOOT_IDLE_TIMEOUT` environment
+/// variable; falls back to [`DEFAULT_IDLE_TIMEOUT`] when unset or unparseable.
+pub const DEFAULT_IDLE_TIMEOUT: u64 = 600;
+
+/// Interval between serial buffer polls.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Resolve the idle timeout from the environment, in seconds.
+pub fn idle_timeout_secs() -> u64 {
+    std::env::var("GOLDBOOT_IDLE_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT)
+}
+
 /// Represents a connection to the serial console of a running VM. A background
 /// thread continuously drains the socket into a buffer so guest output isn't
 /// dropped while nobody is waiting on it.
@@ -56,10 +72,14 @@ impl SerialConnection {
         let re = regex::Regex::new(pattern)?;
         debug!("Waiting for serial console text matching: {}", pattern);
 
+        let timeout_secs = idle_timeout_secs();
+        // Number of consecutive idle polls that make up the timeout.
+        let max_idle_polls = (timeout_secs * 1000) / POLL_INTERVAL.as_millis() as u64;
+
         // Track the buffer size over time because we should exit if the guest
         // produces no output for a really long time.
         let mut running_len = 0;
-        let mut running_count = 0;
+        let mut running_count = 0u64;
         let mut total_count = 0u64;
 
         loop {
@@ -73,15 +93,14 @@ impl SerialConnection {
                 }
 
                 if buffer.len() == running_len {
-                    // TODO configurable
-                    if running_count > 1200 {
+                    if running_count > max_idle_polls {
                         // Include the most recent output to aid debugging
                         let mut start = buffer.len().saturating_sub(512);
                         while !buffer.is_char_boundary(start) {
                             start += 1;
                         }
                         bail!(
-                            "No serial console output in 600 sec; buffer tail: {:?}",
+                            "No serial console output in {timeout_secs} sec; buffer tail: {:?}",
                             &buffer[start..]
                         );
                     }
@@ -93,7 +112,7 @@ impl SerialConnection {
             }
 
             total_count += 1;
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(POLL_INTERVAL);
         }
         Ok(())
     }

@@ -346,10 +346,15 @@ impl VncConnection {
                     VncCmd::WaitScreen(hash) => {
                         debug!("Waiting for screen hash to equal: {}", &hash);
 
+                        let timeout_secs = crate::builder::serial::idle_timeout_secs();
+                        // The poll interval jitters between 500ms and 1000ms, so
+                        // convert the timeout using the ~750ms average.
+                        let max_idle_polls = timeout_secs * 1000 / 750;
+
                         // Track the screen hash over time because we should
                         // exit if nothing happens for a really long time.
                         let mut running_hash = String::new();
-                        let mut running_count = 0;
+                        let mut running_count = 0u64;
                         let mut total_count = 0;
 
                         loop {
@@ -368,11 +373,10 @@ impl VncConnection {
                                 std::thread::sleep(Duration::from_secs(1));
                                 break;
                             } else if screenshot.hash() == running_hash {
-                                // TODO configurable
-                                if running_count > 600 {
+                                if running_count > max_idle_polls {
                                     // Write out the screen that's frozen
                                     screenshot.write_png(Path::new("screenshots/frozen.png"))?;
-                                    bail!("Screen has not changed in 600 sec");
+                                    bail!("Screen has not changed in {timeout_secs} sec");
                                 }
                             } else {
                                 running_hash = screenshot.hash();
