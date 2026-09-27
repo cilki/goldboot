@@ -387,7 +387,9 @@ pub struct PrimaryHeader {
     #[br(assert(version == 2))]
     pub version: u8,
 
-    /// Total size of all blocks combined in bytes
+    /// Exact size of the reconstructed virtual disk in bytes. Not rounded up
+    /// to the block/cluster size: the final block is truncated to this value
+    /// when the disk size isn't block-aligned.
     pub size: u64,
 
     /// Image creation time
@@ -1409,7 +1411,12 @@ impl ImageHandle {
         let mut primary_header = PrimaryHeader {
             version: 2,
             arch,
-            size: source.header.size, // TODO this is aligned to the cluster size?
+            // The exact virtual disk size in bytes, taken verbatim from the
+            // qcow2 header. It is deliberately not rounded up to the cluster
+            // size: the cluster-writing loop below truncates the final cluster
+            // down to this value when the disk size isn't cluster-aligned, so
+            // the reconstructed image is exactly `size` bytes.
+            size: source.header.size,
             directory_nonce: {
                 let mut b = [0u8; 12];
                 rng.fill_bytes(&mut b);
