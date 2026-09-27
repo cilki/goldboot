@@ -112,11 +112,6 @@ impl Qcow3 {
         })
     }
 
-    /// Find a snapshot by its unique ID string (e.g. "1").
-    pub fn snapshot_by_id(&self, id: &str) -> Option<&Snapshot> {
-        self.snapshots.iter().find(|s| s.unique_id == id)
-    }
-
     /// Find a snapshot by its human-readable name.
     pub fn snapshot_by_name(&self, name: &str) -> Option<&Snapshot> {
         self.snapshots.iter().find(|s| s.name == name)
