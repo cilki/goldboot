@@ -7,13 +7,15 @@ This guide contains some information for first time contributors.
 There are currently four crates to know about:
 
 - `goldboot`
-  - The primary CLI application for building images
+  - The client: a CLI and GUI that talk to a registry over HTTP and write
+    images to disks
+- `goldboot-registry`
+  - The daemon: builds images in virtual machines, stores them, and serves
+    them. All OS definitions and the build machinery live here
 - `goldboot-image`
   - Implements the goldboot image format
 - `goldboot-macros`
-  - Procedural macros to simplify implementation of the `goldboot` crate
-- `goldboot-registry`
-  - Web service that hosts goldboot images
+  - Procedural macros to simplify the OS definitions in `goldboot-registry`
 
 ## The metallurgy metaphor
 
@@ -33,10 +35,10 @@ For example, the `ArchLinux` element knows how to take Arch Linux install media
 Building is the process that takes image sources and produces a final goldboot
 image containing all customizations.
 
-Under the hood, foundries cast images by spawning a Qemu virtual machine and
-running one or more image molds against it (via SSH or VNC). Once the virtual
-machine is fully provisioned, its shutdown and the underlying storage (.qcow2)
-is converted into a final goldboot image (.gb).
+Under the hood, the registry builds images by spawning a Qemu virtual machine
+and running an element's install procedure against it (via SSH or VNC). Once
+the virtual machine is fully provisioned, its shutdown and the underlying
+storage (.qcow2) is converted into a final goldboot image (.gb).
 
 ### Alloys
 
@@ -44,9 +46,9 @@ An alloy is a multi-boot image that consists of more than one element.
 
 ### Steps
 
-Steps run around the image build. A _PreStep_ runs on the host before the VM
-boots (for example, rendering a templated config file into the staging
-directory). A _PostStep_ runs over SSH against the installed system after the
+Steps run around the image build. A _PreStep_ runs on the registry host before
+the VM boots (for example, rendering a templated config file in the uploaded
+context directory). A _PostStep_ runs over SSH against the installed system after the
 build completes — for example, the shell PostStep runs shell commands on the
 image, which can be useful in many cases.
 
@@ -61,9 +63,9 @@ image to a device.
 If `goldboot` doesn't already support your operating system, it should be
 possible to add it relatively easily.
 
-Start by finding an OS similar to yours in the `goldboot::builder::os` module.
-
-TODO
+Start by finding an OS similar to yours in the `goldboot_registry::builder::os`
+module, then follow "Adding a new OS" in [AGENTS.md](AGENTS.md), which
+describes how to develop the install procedure against a live VM.
 
 ## OS maintenance
 

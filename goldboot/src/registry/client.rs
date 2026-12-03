@@ -13,7 +13,13 @@
 //! `~/.config/goldboot/registry-cas.pem` when present. The client never
 //! disables certificate verification.
 
-use crate::registry::protocol::{ImageListResponse, MANIFEST_CONTENT_TYPE, RegistryImageEntry};
+use crate::registry::protocol::{
+    BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ContinueRequest,
+    ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest,
+    MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry, OsListResponse,
+    RegistryImageEntry, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER,
+    SerialResponse, TextResponse,
+};
 use anyhow::{Context, Result, bail};
 use goldboot_image::{
     DigestTable, Directory, ImageHandle, ManifestBlob, PrimaryHeader, ProtectedHeader,
@@ -26,6 +32,32 @@ use tracing::warn;
 use url::Url;
 
 const USER_AGENT: &str = concat!("goldboot/", env!("CARGO_PKG_VERSION"));
+
+/// Where the registry listens unless told otherwise.
+pub const DEFAULT_REGISTRY: &str = "http://127.0.0.1:3000";
+
+/// A screenshot of a build's VM.
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    /// Hash of the raw framebuffer, as expected by `wait_screen!`.
+    pub hash: String,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Turn an error status into an error carrying the registry's message.
+fn check(resp: Response) -> Result<Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let url = resp.url().clone();
+    let body = resp.text().unwrap_or_default();
+    match serde_json::from_str::<ErrorResponse>(&body) {
+        Ok(e) => bail!("{} ({status})", e.message),
+        Err(_) => bail!("{status} for {url}"),
+    }
+}
 
 pub struct Client {
     base: Url,
@@ -117,8 +149,7 @@ impl Client {
 
     pub fn list_images(&self) -> Result<Vec<RegistryImageEntry>> {
         let url = self.base.join("images")?;
-        let resp = self.auth(self.http.get(url)).send()?;
-        let resp = resp.error_for_status()?;
+        let resp = check(self.auth(self.http.get(url)).send()?)?;
         let body: ImageListResponse = resp.json()?;
         Ok(body.images)
     }
@@ -134,8 +165,7 @@ impl Client {
         let url = self
             .base
             .join(&format!("images/{name}/tags/{tag}/manifest"))?;
-        let resp = self.auth(self.http.get(url)).send()?;
-        let resp = resp.error_for_status()?;
+        let resp = check(self.auth(self.http.get(url)).send()?)?;
         if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
             if ct.to_str().unwrap_or("") != MANIFEST_CONTENT_TYPE {
                 warn!("unexpected manifest Content-Type: {:?}", ct);
@@ -169,8 +199,7 @@ impl Client {
         if let Some((start, end)) = range {
             req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
         }
-        let resp = req.send()?;
-        Ok(resp.error_for_status()?)
+        check(req.send()?)
     }
 
     /// Upload a local `.gb` image. The caller provides an open file handle
@@ -184,7 +213,199 @@ impl Client {
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
             .send()?;
-        resp.error_for_status()?;
+        check(resp)?;
+        Ok(())
+    }
+
+    /// Delete an image from the registry.
+    pub fn delete_image(&self, name: &str, tag: &str) -> Result<()> {
+        let url = self.base.join(&format!("images/{name}/tags/{tag}"))?;
+        check(self.auth(self.http.delete(url)).send()?)?;
+        Ok(())
+    }
+
+    /// Resolve an optional tag to a concrete one: a missing tag means the
+    /// newest image with that name.
+    pub fn resolve_tag(&self, name: &str, tag: Option<&str>) -> Result<String> {
+        if let Some(tag) = tag {
+            return Ok(tag.to_string());
+        }
+        self.list_images()?
+            .into_iter()
+            .filter(|e| e.name == name)
+            .max_by_key(|e| e.timestamp)
+            .map(|e| e.tag)
+            .ok_or_else(|| anyhow::anyhow!("no image named '{name}' in the registry"))
+    }
+
+    // ── Operating systems ───────────────────────────────────────────────
+
+    pub fn list_os(&self) -> Result<Vec<OsEntry>> {
+        let url = self.base.join("os")?;
+        let body: OsListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
+        Ok(body.os)
+    }
+
+    pub fn os_config(&self, name: &str, request: &OsConfigRequest) -> Result<OsConfigResponse> {
+        let url = self.base.join(&format!("os/{name}/config"))?;
+        Ok(check(self.auth(self.http.post(url)).json(request).send()?)?.json()?)
+    }
+
+    /// Fetch the config schema consumed by the LSP, as JSON.
+    pub fn schema(&self) -> Result<String> {
+        let url = self.base.join("schema")?;
+        Ok(check(self.auth(self.http.get(url)).send()?)?.text()?)
+    }
+
+    // ── Builds ──────────────────────────────────────────────────────────
+
+    /// Start a build from a tar archive of the context directory.
+    pub fn start_build(
+        &self,
+        name: Option<&str>,
+        tag: Option<&str>,
+        hold: bool,
+        clean: bool,
+        context: Vec<u8>,
+    ) -> Result<BuildStatus> {
+        let mut url = self.base.join("builds")?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(name) = name {
+                query.append_pair("name", name);
+            }
+            if let Some(tag) = tag {
+                query.append_pair("tag", tag);
+            }
+            if hold {
+                query.append_pair("hold", "true");
+            }
+            if clean {
+                query.append_pair("clean", "true");
+            }
+        }
+        let resp = self
+            .auth(self.http.post(url))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+            .body(context)
+            .send()?;
+        Ok(check(resp)?.json()?)
+    }
+
+    pub fn list_builds(&self) -> Result<Vec<BuildStatus>> {
+        let url = self.base.join("builds")?;
+        let body: BuildListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
+        Ok(body.builds)
+    }
+
+    pub fn build_status(&self, id: &str) -> Result<BuildStatus> {
+        let url = self.base.join(&format!("builds/{id}"))?;
+        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+    }
+
+    pub fn build_logs(&self, id: &str, offset: usize) -> Result<BuildLogResponse> {
+        let url = self
+            .base
+            .join(&format!("builds/{id}/logs?offset={offset}"))?;
+        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+    }
+
+    pub fn abort_build(&self, id: &str) -> Result<()> {
+        let url = self.base.join(&format!("builds/{id}"))?;
+        check(self.auth(self.http.delete(url)).send()?)?;
+        Ok(())
+    }
+
+    /// Capture the VM's screen, optionally trimmed to
+    /// `(top, left, width, height)`.
+    pub fn screenshot(&self, id: &str, rect: Option<(u16, u16, u16, u16)>) -> Result<Screenshot> {
+        let mut url = self.base.join(&format!("builds/{id}/screenshot"))?;
+        if let Some((top, left, width, height)) = rect {
+            url.query_pairs_mut()
+                .append_pair("rect", &format!("{top},{left},{width},{height}"));
+        }
+        let resp = check(self.auth(self.http.get(url)).send()?)?;
+        let header = |name: &str| -> String {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let hash = header(SCREEN_HASH_HEADER);
+        let width = header(SCREEN_WIDTH_HEADER).parse().unwrap_or(0);
+        let height = header(SCREEN_HEIGHT_HEADER).parse().unwrap_or(0);
+        Ok(Screenshot {
+            png: resp.bytes()?.to_vec(),
+            hash,
+            width,
+            height,
+        })
+    }
+
+    /// OCR the VM's screen.
+    pub fn screen_text(&self, id: &str) -> Result<String> {
+        let url = self.base.join(&format!("builds/{id}/text"))?;
+        let body: TextResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
+        Ok(body.text)
+    }
+
+    pub fn serial(&self, id: &str, offset: usize) -> Result<SerialResponse> {
+        let url = self
+            .base
+            .join(&format!("builds/{id}/serial?offset={offset}"))?;
+        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+    }
+
+    /// Send interactive steps to a held build. Blocks until they finish.
+    pub fn input(&self, id: &str, request: &InputRequest) -> Result<()> {
+        let url = self.base.join(&format!("builds/{id}/input"))?;
+        // Waits can legitimately take a long time, so outlast them
+        let waits = request.steps.len() as u64 * request.timeout.unwrap_or(120);
+        let resp = self
+            .auth(self.http.post(url))
+            .timeout(Duration::from_secs(waits + 60))
+            .json(request)
+            .send()?;
+        check(resp)?;
+        Ok(())
+    }
+
+    pub fn checkpoint(&self, id: &str, name: &str) -> Result<()> {
+        self.snapshot(id, "checkpoint", name)
+    }
+
+    pub fn restore(&self, id: &str, name: &str) -> Result<()> {
+        self.snapshot(id, "restore", name)
+    }
+
+    fn snapshot(&self, id: &str, action: &str, name: &str) -> Result<()> {
+        let url = self.base.join(&format!("builds/{id}/{action}"))?;
+        let resp = self
+            .auth(self.http.post(url))
+            .timeout(Duration::from_secs(60 * 10))
+            .json(&CheckpointRequest {
+                name: name.to_string(),
+            })
+            .send()?;
+        check(resp)?;
+        Ok(())
+    }
+
+    pub fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
+        let url = self.base.join(&format!("builds/{id}/history"))?;
+        let body: HistoryResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
+        Ok(body.entries)
+    }
+
+    /// Resume a held build.
+    pub fn continue_build(&self, id: &str, retry: bool) -> Result<()> {
+        let url = self.base.join(&format!("builds/{id}/continue"))?;
+        let resp = self
+            .auth(self.http.post(url))
+            .json(&ContinueRequest { retry })
+            .send()?;
+        check(resp)?;
         Ok(())
     }
 
@@ -193,10 +414,7 @@ impl Client {
         let manifest_url = self
             .base
             .join(&format!("images/{name}/tags/{tag}/manifest"))?;
-        let manifest_resp = self
-            .auth(self.http.get(manifest_url))
-            .send()?
-            .error_for_status()?;
+        let manifest_resp = check(self.auth(self.http.get(manifest_url)).send()?)?;
         let manifest_bytes = manifest_resp.bytes()?.to_vec();
         let blob = ManifestBlob::read_from(&mut manifest_bytes.as_slice())?;
 

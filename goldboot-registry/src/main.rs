@@ -1,5 +1,6 @@
 use clap::Parser;
-use goldboot_registry::cmd;
+use goldboot_registry::{builds::BuildLogLayer, cmd};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -9,11 +10,14 @@ struct CommandLine {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    // Besides the registry's own log, events from build threads are copied
+    // into per-build logs that clients can read.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+        .with(BuildLogLayer.with_filter(tracing_subscriber::filter::LevelFilter::DEBUG))
         .init();
 
     let cli = CommandLine::parse();

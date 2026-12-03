@@ -8,40 +8,36 @@ use std::{
 };
 use tracing::error;
 
-pub fn run(cmd: super::Commands) -> ExitCode {
+pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
     match cmd {
         super::Commands::Drift {
             image,
             input: device,
         } => {
-            let mut image_handle = if Path::new(&image).exists() {
-                match ImageHandle::open(&image) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        error!(error = ?err, "Failed to open image");
-                        return ExitCode::FAILURE;
+            // Verification only needs the image's headers and digest table,
+            // so an image on the registry is checked without downloading it.
+            let headers = if Path::new(&image).exists() {
+                ImageHandle::open(&image).and_then(|mut h| {
+                    h.load(None)?;
+                    match (h.protected_header, h.digest_table) {
+                        (Some(protected), Some(digest)) => Ok((protected, digest)),
+                        _ => anyhow::bail!("image not loaded"),
                     }
-                }
+                })
             } else {
-                let r = match crate::registry::ImageRef::parse(&image) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        error!(error = ?err, "Invalid image reference");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let library = crate::library::ImageLibrary::open();
-                match library.find_by_ref(&r) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        error!(error = ?err, "Image not found");
-                        return ExitCode::FAILURE;
-                    }
+                super::registry::RemoteImage::resolve(&image, registry).and_then(|remote| {
+                    let (_primary, protected, _directory, digest, _start) =
+                        remote.client.fetch_manifest(&remote.name, &remote.tag)?;
+                    Ok((protected, digest))
+                })
+            };
+            let (protected_header, digest_table) = match headers {
+                Ok(h) => h,
+                Err(err) => {
+                    error!("Failed to open image '{image}': {err:#}");
+                    return ExitCode::FAILURE;
                 }
             };
-            if image_handle.load(None).is_err() {
-                return ExitCode::FAILURE;
-            }
 
             let device_path = Path::new(&device);
             if !device_path.exists() {
@@ -49,16 +45,8 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            let total_clusters = image_handle
-                .protected_header
-                .as_ref()
-                .map(|h| h.cluster_count as usize)
-                .unwrap_or(0);
-            let block_size = image_handle
-                .protected_header
-                .as_ref()
-                .map(|h| h.block_size as u64)
-                .unwrap_or(0);
+            let total_clusters = digest_table.digest_count as usize;
+            let block_size = protected_header.block_size as u64;
 
             let tty = std::io::stderr().is_terminal();
             const READ_WINDOW: Duration = Duration::from_secs(1);
@@ -165,7 +153,9 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                 }
             };
 
-            if let Err(err) = image_handle.verify(device_path, progress) {
+            if let Err(err) =
+                ImageHandle::verify_with(&protected_header, &digest_table, device_path, progress)
+            {
                 error!(error = ?err, "Verification failed");
                 return ExitCode::FAILURE;
             }

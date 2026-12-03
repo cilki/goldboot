@@ -23,9 +23,7 @@ use std::{
 use tracing::debug;
 use uuid::Uuid;
 
-/// GPT partition name of the ESP created for goldboot.efi on multiboot
-/// (alloy) disks.
-pub const GOLDBOOT_ESP_NAME: &str = "goldboot-esp";
+pub use crate::gpt::GOLDBOOT_ESP_NAME;
 
 /// efivarfs path of the ESP PARTUUID variable set by systemd-stub.
 const LOADER_DEVICE_PART_UUID: &str =

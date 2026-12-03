@@ -7,20 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Adapts any [`sha2::Digest`] implementor to [`std::io::Write`] so it can be
-/// passed to [`ProgressBar::copy`]. sha2 0.11 dropped the `Write` impl.
-pub struct DigestWriter<D: sha2::Digest>(pub D);
-
-impl<D: sha2::Digest> Write for DigestWriter<D> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub enum ProgressBar {
     /// A hashing operation
     Hash,

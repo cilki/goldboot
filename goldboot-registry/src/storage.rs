@@ -10,7 +10,7 @@ use goldboot_image::validate_ref_segment as validate_component;
 use std::{
     fs,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone)]
@@ -58,6 +58,34 @@ impl Storage {
         drop(tmp_file);
         fs::rename(&tmp_path, &final_path)?;
         Ok(total)
+    }
+
+    /// Move an image file that is already on the data directory's filesystem
+    /// (e.g. the output of a build) into place.
+    pub fn adopt(&self, name: &str, tag: &str, staged: &Path) -> Result<()> {
+        let final_path = self.image_path(name, tag)?;
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(staged, &final_path)
+            .with_context(|| format!("move {} into the registry", staged.display()))?;
+        Ok(())
+    }
+
+    /// Delete an image. Returns false if there was no such image.
+    pub fn delete(&self, name: &str, tag: &str) -> Result<bool> {
+        let path = self.image_path(name, tag)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                // Drop the name directory once its last tag is gone
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// List every (name, tag) pair currently in the data directory.
@@ -146,5 +174,22 @@ mod tests {
 
         let listing = s.list().unwrap();
         assert_eq!(listing, vec![("img".into(), "tag".into())]);
+    }
+
+    #[test]
+    fn adopt_and_delete() {
+        let dir = tempdir().unwrap();
+        let s = Storage::new(dir.path()).unwrap();
+
+        let staged = dir.path().join("staged.gb");
+        fs::write(&staged, b"image").unwrap();
+        s.adopt("img", "v1", &staged).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(s.list().unwrap(), vec![("img".into(), "v1".into())]);
+
+        assert!(s.delete("img", "v1").unwrap());
+        assert!(!s.delete("img", "v1").unwrap());
+        assert!(s.list().unwrap().is_empty());
+        assert!(!dir.path().join("img").exists());
     }
 }

@@ -2,23 +2,24 @@
 //!
 //! The HTTP server intentionally does not terminate TLS or perform any
 //! authentication. Operators are expected to put nginx (or another reverse
-//! proxy) in front of it to handle both. See the project README. The TFTP
+//! proxy) in front of it to handle both. See the project README. This
+//! matters all the more because the API runs builds: whoever can reach it
+//! can run VMs and (through pre-steps) commands on this host, which is why
+//! the default bind address is loopback. The TFTP
 //! server (when enabled with `--pxe`) is served directly — TFTP cannot sit
 //! behind an HTTP proxy — so every request is logged with its peer address.
 
-use crate::{api, pxe::PxeState, storage::Storage};
-use anyhow::{Context, Result, bail};
-use axum::{
-    Router,
-    routing::{get, put},
+use crate::{
+    api,
+    builds::{BuildConfig, BuildManager},
+    pxe::PxeState,
+    storage::Storage,
 };
+use anyhow::{Context, Result, bail};
+use axum::{Router, routing::get};
 use clap::Args;
 use goldboot_image::ImageArch;
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tower_http::{
     limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
 };
@@ -28,14 +29,27 @@ pub const DEFAULT_MAX_UPLOAD: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Args, Debug)]
 pub struct StartArgs {
-    /// Address to bind. Should usually be loopback when running behind a
-    /// reverse proxy.
-    #[clap(long, default_value = "0.0.0.0:3000")]
+    /// Address to bind. Only widen this beyond loopback when an
+    /// authenticating reverse proxy sits in front: the API can run builds.
+    #[clap(long, default_value = "127.0.0.1:3000")]
     pub bind: String,
 
-    /// Directory where uploaded images are stored.
+    /// Directory where images and build state are stored.
     #[clap(long, default_value = "/var/lib/goldboot-registry")]
     pub data_dir: PathBuf,
+
+    /// Disable virtual machine acceleration for builds even when available
+    #[clap(long, num_args = 0)]
+    pub no_accel: bool,
+
+    /// OVMF firmware for build VMs (defaults to the bundled firmware)
+    #[clap(long)]
+    pub ovmf_path: Option<PathBuf>,
+
+    /// goldboot.efi to embed as the chain-loader in multiboot images. Falls
+    /// back to $GOLDBOOT_EFI, then <data-dir>/goldboot.efi.
+    #[clap(long)]
+    pub goldboot_efi: Option<PathBuf>,
 
     /// Maximum upload size in bytes (default 32 GiB).
     #[clap(long, default_value_t = DEFAULT_MAX_UPLOAD)]
@@ -87,6 +101,15 @@ pub async fn run(args: StartArgs) -> Result<()> {
         max_upload_size: args.max_upload_size,
     };
     let max_upload = args.max_upload_size as usize;
+    let builds = BuildManager::new(
+        &data_dir,
+        storage.clone(),
+        BuildConfig {
+            no_accel: args.no_accel,
+            ovmf_path: args.ovmf_path.clone(),
+            goldboot_efi: args.goldboot_efi.clone(),
+        },
+    )?;
 
     let pxe_state = if args.pxe {
         let stubs = args
@@ -115,7 +138,12 @@ pub async fn run(args: StartArgs) -> Result<()> {
             "/v1/images/{name}/tags/{tag}/clusters",
             get(api::images::clusters),
         )
-        .route("/v1/images/{name}/tags/{tag}", put(api::images::push));
+        .route(
+            "/v1/images/{name}/tags/{tag}",
+            axum::routing::put(api::images::push).delete(api::images::delete),
+        )
+        .merge(api::builds::router())
+        .merge(api::os::router());
     if let Some(pxe) = &pxe_state {
         app = app
             .merge(api::pxe::router())
@@ -129,6 +157,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
         .layer(RequestBodyLimitLayer::new(max_upload))
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(storage.clone()))
+        .layer(axum::Extension(builds))
         .layer(axum::Extension(server_config));
 
     info!(

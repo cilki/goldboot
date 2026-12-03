@@ -229,6 +229,9 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     let args = goldboot_registry::cmd::start::StartArgs {
         bind: format!("127.0.0.1:{http_port}"),
         data_dir: dir.path().to_path_buf(),
+        no_accel: false,
+        ovmf_path: None,
+        goldboot_efi: None,
         max_upload_size: 1024 * 1024,
         pxe: true,
         tftp_bind: format!("127.0.0.1:{tftp_port}"),

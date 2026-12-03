@@ -4,7 +4,7 @@ compile_error!("features \"cli\" and \"uki\" are mutually exclusive");
 #[cfg(feature = "cli")]
 use clap::Parser;
 #[cfg(feature = "cli")]
-use goldboot::cli::cmd::Commands;
+use goldboot::cli::cmd::{Commands, RegistryArgs};
 use std::process::ExitCode;
 
 #[cfg(feature = "cli")]
@@ -13,6 +13,9 @@ use std::process::ExitCode;
 struct CommandLine {
     #[clap(subcommand)]
     command: Option<Commands>,
+
+    #[clap(flatten)]
+    registry: RegistryArgs,
 
     /// Run the GUI in fullscreen mode
     #[cfg(feature = "gui")]
@@ -47,50 +50,21 @@ fn cli_main() -> ExitCode {
     let command_line = CommandLine::parse();
 
     // Configure logging
-    {
-        let _default_filter = match &command_line.command {
-            #[cfg(feature = "build")]
-            Some(Commands::Build { debug, .. }) if *debug => "debug",
-            _ => "info",
-        };
-
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
-    }
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
 
     // Dispatch command
-    match &command_line.command {
-        #[cfg(feature = "build")]
-        Some(Commands::Init { .. }) => goldboot::cli::cmd::init::run(command_line.command.unwrap()),
-        #[cfg(feature = "build")]
-        Some(Commands::Build { .. }) => {
-            goldboot::cli::cmd::build::run(command_line.command.unwrap())
-        }
-        Some(Commands::Image { .. }) => {
-            goldboot::cli::cmd::image::run(command_line.command.unwrap())
-        }
-        Some(Commands::Deploy { .. }) => {
-            goldboot::cli::cmd::deploy::run(command_line.command.unwrap())
-        }
-        Some(Commands::Drift { .. }) => {
-            goldboot::cli::cmd::drift::run(command_line.command.unwrap())
-        }
-        Some(Commands::Install { .. }) => {
-            goldboot::cli::cmd::install::run(command_line.command.unwrap())
-        }
-        Some(Commands::Lsp) => {
-            let rust_analyzer: roniker::RustAnalyzer = serde_json::from_str(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/rust_analyzer.json"
-            )))
-            .expect("Failed to deserialize RustAnalyzer");
-
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(roniker::serve(rust_analyzer, true));
-            ExitCode::FAILURE
-        }
+    let registry = &command_line.registry;
+    match command_line.command {
+        Some(cmd @ Commands::Init { .. }) => goldboot::cli::cmd::init::run(cmd, registry),
+        Some(cmd @ Commands::Build { .. }) => goldboot::cli::cmd::build::run(cmd, registry),
+        Some(cmd @ Commands::Vm { .. }) => goldboot::cli::cmd::vm::run(cmd, registry),
+        Some(cmd @ Commands::Image { .. }) => goldboot::cli::cmd::image::run(cmd, registry),
+        Some(cmd @ Commands::Deploy { .. }) => goldboot::cli::cmd::deploy::run(cmd, registry),
+        Some(cmd @ Commands::Drift { .. }) => goldboot::cli::cmd::drift::run(cmd, registry),
+        Some(cmd @ Commands::Install { .. }) => goldboot::cli::cmd::install::run(cmd, registry),
+        Some(Commands::Lsp) => goldboot::cli::cmd::lsp::run(registry),
         None => {
             #[cfg(feature = "gui")]
             {

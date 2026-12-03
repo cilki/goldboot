@@ -1,0 +1,253 @@
+//! End-to-end tests of the HTTP API as the `goldboot` client uses it: the
+//! real server on a loopback port, driven through `goldboot::registry::Client`.
+//! Nothing here needs QEMU; builds are only taken as far as they get without
+//! a VM.
+
+use anyhow::Result;
+use goldboot::registry::{
+    Client,
+    protocol::{
+        BuildState, InputRequest, OsConfigRequest, OsConfigResponse, PromptAnswer, PromptQuestion,
+        VmStep,
+    },
+};
+use goldboot_image::{ImageHandle, test_support::build_synthetic_image};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+/// Start a registry on a free port and return a client for it.
+fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
+    // Per-build logs are collected by a tracing layer, which the binary
+    // installs at startup
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let _ = tracing_subscriber::registry()
+        .with(goldboot_registry::builds::BuildLogLayer)
+        .try_init();
+
+    let dir = TempDir::new()?;
+    let port = portpicker::pick_unused_port().expect("free tcp port");
+    let args = goldboot_registry::cmd::start::StartArgs {
+        bind: format!("127.0.0.1:{port}"),
+        data_dir: dir.path().to_path_buf(),
+        no_accel: true,
+        ovmf_path: None,
+        goldboot_efi: None,
+        max_upload_size: 16 * 1024 * 1024,
+        pxe: false,
+        tftp_bind: "127.0.0.1:0".to_string(),
+        pxe_stub: vec![],
+    };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.spawn(async move {
+        if let Err(e) = goldboot_registry::cmd::start::run(args).await {
+            eprintln!("server exited: {e:#}");
+        }
+    });
+
+    let client = Client::new(&format!("http://127.0.0.1:{port}"), None)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.list_images().is_err() {
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok((dir, rt, client))
+}
+
+/// Archive a context directory holding a single config file.
+fn context(file: &str, content: &str) -> Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive.append_data(&mut header, file, content.as_bytes())?;
+    Ok(archive.into_inner()?)
+}
+
+#[test]
+fn os_types_configure_over_http() -> Result<()> {
+    let (_dir, _rt, client) = start_registry()?;
+
+    let os = client.list_os()?;
+    let alpine = os
+        .iter()
+        .find(|o| o.name == "AlpineLinux")
+        .expect("AlpineLinux is registered");
+    assert!(alpine.alloy);
+    assert!(!alpine.architectures.is_empty());
+
+    // The default config needs no answers
+    let OsConfigResponse::Config { ron } =
+        client.os_config("AlpineLinux", &OsConfigRequest::default())?
+    else {
+        panic!("expected a config");
+    };
+    assert!(ron.starts_with("AlpineLinux("));
+
+    // Prompting hands back one question at a time
+    let mut answers = Vec::new();
+    let OsConfigResponse::Question { question, .. } = client.os_config(
+        "AlpineLinux",
+        &OsConfigRequest {
+            prompt: true,
+            answers: answers.clone(),
+        },
+    )?
+    else {
+        panic!("expected a question");
+    };
+    assert!(matches!(question, PromptQuestion::Input { .. }));
+
+    // ... and the next request, carrying the answer, moves on to another
+    answers.push(PromptAnswer::Text("32G".into()));
+    let OsConfigResponse::Question { question: next, .. } = client.os_config(
+        "AlpineLinux",
+        &OsConfigRequest {
+            prompt: true,
+            answers,
+        },
+    )?
+    else {
+        panic!("expected a second question");
+    };
+    assert_ne!(question, next);
+
+    assert!(
+        client
+            .os_config("NotAnOs", &OsConfigRequest::default())
+            .is_err()
+    );
+
+    serde_json::from_str::<serde_json::Value>(&client.schema()?)?;
+    Ok(())
+}
+
+#[test]
+fn builds_are_started_and_observed_over_http() -> Result<()> {
+    let (dir, _rt, client) = start_registry()?;
+
+    // A context without a config is refused, with the reason
+    let error = client
+        .start_build(None, None, false, false, context("README", "hi")?)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("goldboot.ron"), "{error}");
+
+    // So is garbage that isn't an archive
+    assert!(
+        client
+            .start_build(Some("image"), None, false, false, b"not a tar".to_vec())
+            .is_err()
+    );
+    assert!(client.list_builds()?.is_empty());
+
+    // This build fails before it gets as far as a VM: the ISO is unreachable
+    let build = client.start_build(
+        None,
+        Some("v1"),
+        true,
+        false,
+        context(
+            "image.goldboot.ron",
+            r#"AlpineLinux(iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
+        )?,
+    )?;
+    assert_eq!(build.name, "image");
+    assert_eq!(build.tag, "v1");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let status = client.build_status(&build.id)?;
+        if status.state != BuildState::Running {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "build did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status.state, BuildState::Failed);
+    assert!(status.error.is_some());
+    assert!(status.vm.is_none());
+
+    let logs = client.build_logs(&build.id, 0)?;
+    assert!(logs.lines.iter().any(|l| l.contains("Starting build")));
+    assert!(client.build_logs(&build.id, logs.next)?.lines.is_empty());
+
+    // A finished build accepts no input and has no screen to show
+    let error = client
+        .input(
+            &build.id,
+            &InputRequest {
+                steps: vec![VmStep::Enter(None)],
+                timeout: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not held"), "{error}");
+    assert!(client.continue_build(&build.id, false).is_err());
+    assert!(client.checkpoint(&build.id, "boot").is_err());
+    assert!(client.screenshot(&build.id, None).is_err());
+    assert!(client.abort_build(&build.id).is_err());
+    assert!(client.history(&build.id)?.is_empty());
+    assert_eq!(client.serial(&build.id, 0)?.text, "");
+
+    assert_eq!(client.list_builds()?.len(), 1);
+    assert!(client.build_status("missing").is_err());
+
+    // Nothing was stored, and the build's scratch files are gone
+    assert!(client.list_images()?.is_empty());
+    assert_eq!(
+        std::fs::read_dir(dir.path().join(".build/contexts"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
+    let (dir, _rt, client) = start_registry()?;
+
+    let image_dir = dir.path().join("img");
+    std::fs::create_dir_all(&image_dir)?;
+    let blocks = vec![vec![0x42u8; 4096], vec![0x17u8; 4096]];
+    build_synthetic_image(&image_dir.join("v1.gb"), &blocks, 4096, None, None)?;
+
+    let images = client.list_images()?;
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        (images[0].name.as_str(), images[0].tag.as_str()),
+        ("img", "v1")
+    );
+    assert_eq!(client.resolve_tag("img", None)?, "v1");
+    assert!(client.resolve_tag("other", None).is_err());
+
+    // Deploy the image to a file by streaming it, then check for drift using
+    // only the manifest
+    let deployed = dir.path().join("disk.raw");
+    let (_primary, protected, digest) =
+        client.stream_write_to_dest("img", "v1", &deployed, |_, _| {})?;
+    assert_eq!(std::fs::read(&deployed)?, blocks.concat());
+
+    let mismatches = std::cell::Cell::new(0);
+    let count = |_, matched: Option<bool>| {
+        if matched == Some(false) {
+            mismatches.set(mismatches.get() + 1);
+        }
+    };
+    ImageHandle::verify_with(&protected, &digest, &deployed, count)?;
+    assert_eq!(mismatches.get(), 0);
+
+    let mut drifted = blocks.concat();
+    drifted[5000] ^= 0xff;
+    std::fs::write(&deployed, drifted)?;
+    ImageHandle::verify_with(&protected, &digest, &deployed, count)?;
+    assert_eq!(mismatches.get(), 1);
+
+    client.delete_image("img", "v1")?;
+    assert!(client.delete_image("img", "v1").is_err());
+    let error = client.fetch_manifest("img", "v1").unwrap_err().to_string();
+    assert!(error.contains("no image img:v1"), "{error}");
+    assert!(client.list_images()?.is_empty());
+    Ok(())
+}

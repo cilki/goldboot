@@ -127,9 +127,9 @@ pub async fn uki(state: Extension<Arc<PxeState>>, Path(mac): Path<String>) -> Re
         Err(e @ (PxeError::NoMapping(_) | PxeError::ImageNotFound(_))) => {
             error(StatusCode::NOT_FOUND, e.to_string())
         }
-        Err(
-            e @ (PxeError::Encrypted(_) | PxeError::NoNetboot(_) | PxeError::NoStub(_)),
-        ) => error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e @ (PxeError::Encrypted(_) | PxeError::NoNetboot(_) | PxeError::NoStub(_))) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         Err(PxeError::Internal(e)) => {
             warn!(error = ?e, "UKI assembly failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))

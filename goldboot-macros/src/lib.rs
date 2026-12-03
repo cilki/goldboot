@@ -46,21 +46,21 @@ fn impl_prompt(ast: &syn::DeriveInput) -> TokenStream {
         if is_option_type(ty) {
             quote! {
                 if let Some(ref mut value) = self.#field {
-                    value.prompt(builder)?;
+                    value.prompt(prompter)?;
                 }
             }
         } else {
             quote! {
-                self.#field.prompt(builder)?;
+                self.#field.prompt(prompter)?;
             }
         }
     });
 
     let syntax = quote! {
-        impl crate::cli::prompt::Prompt for #name {
+        impl crate::builder::prompt::Prompt for #name {
             fn prompt(
                 &mut self,
-                builder: &crate::builder::Builder,
+                prompter: &mut dyn crate::builder::prompt::Prompter,
             ) -> anyhow::Result<()> {
                 #(#prompt_calls)*
                 Ok(())

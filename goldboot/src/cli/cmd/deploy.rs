@@ -1,7 +1,8 @@
+use anyhow::Result;
 use byte_unit::{Byte, UnitType};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
-use goldboot_image::ImageHandle;
+use goldboot_image::{DigestTable, ImageHandle, PrimaryHeader, ProtectedHeader};
 use std::{fs::OpenOptions, io::IsTerminal, path::Path, process::ExitCode};
 use tracing::{error, info, warn};
 
@@ -11,11 +12,95 @@ use crate::{
     cli::progress::ProgressBar,
     fs::resize_partition_fs,
     gpt::{extend_last_partition, find_esp, fixup_backup_gpt},
-    library::ImageLibrary,
-    registry::ImageRef,
 };
 
-pub fn run(cmd: super::Commands) -> ExitCode {
+use super::registry::RemoteImage;
+
+/// Where the image being deployed comes from.
+enum Source {
+    /// A `.gb` file on this machine
+    File(ImageHandle),
+    /// An image streamed from the registry
+    Registry {
+        image: RemoteImage,
+        primary_header: PrimaryHeader,
+        protected_header: ProtectedHeader,
+        digest_table: DigestTable,
+        cluster_start: u64,
+    },
+}
+
+impl Source {
+    fn open(image: &str, registry: &super::RegistryArgs) -> Result<Self> {
+        if Path::new(image).exists() {
+            let mut handle = ImageHandle::open(image)?;
+            handle.load(None)?;
+            return Ok(Source::File(handle));
+        }
+
+        let image = RemoteImage::resolve(image, registry)?;
+        let (primary_header, protected_header, _directory, digest_table, cluster_start) =
+            image.client.fetch_manifest(&image.name, &image.tag)?;
+        Ok(Source::Registry {
+            image,
+            primary_header,
+            protected_header,
+            digest_table,
+            cluster_start,
+        })
+    }
+
+    /// The decompressed size of the image in bytes.
+    fn size(&self) -> u64 {
+        match self {
+            Source::File(handle) => handle.primary_header.size,
+            Source::Registry { primary_header, .. } => primary_header.size,
+        }
+    }
+
+    /// Write the image to `dest`.
+    fn write(&self, dest: &Path) -> Result<()> {
+        match self {
+            Source::File(handle) => {
+                let (total, block_size) = handle
+                    .protected_header
+                    .as_ref()
+                    .map(|h| (h.cluster_count as usize, h.block_size as u64))
+                    .unwrap_or((0, 0));
+                handle.write(
+                    dest,
+                    can_preload(handle.file_size),
+                    ProgressBar::Write.new_write(total, block_size),
+                )
+            }
+            Source::Registry {
+                image,
+                primary_header,
+                protected_header,
+                digest_table,
+                cluster_start,
+            } => {
+                let clusters = image
+                    .client
+                    .stream_clusters(&image.name, &image.tag, None)?;
+                ImageHandle::stream_write(
+                    primary_header,
+                    protected_header,
+                    digest_table,
+                    clusters,
+                    *cluster_start,
+                    dest,
+                    ProgressBar::Write.new_write(
+                        digest_table.digest_count as usize,
+                        protected_header.block_size as u64,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
     match cmd {
         super::Commands::Deploy {
             image,
@@ -29,31 +114,13 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                 ..ColorfulTheme::default()
             };
 
-            let mut image_handle = if Path::new(&image).exists() {
-                match ImageHandle::open(&image) {
-                    Ok(image_handle) => image_handle,
-                    Err(_) => return ExitCode::FAILURE,
-                }
-            } else {
-                let r = match ImageRef::parse(&image) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        error!("Invalid image reference '{image}': {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let library = ImageLibrary::open();
-                match library.find_by_ref(&r) {
-                    Ok(image_handle) => image_handle,
-                    Err(e) => {
-                        error!("{e}");
-                        return ExitCode::FAILURE;
-                    }
+            let source = match Source::open(&image, registry) {
+                Ok(source) => source,
+                Err(e) => {
+                    error!("Failed to open image '{image}': {e:#}");
+                    return ExitCode::FAILURE;
                 }
             };
-            if image_handle.load(None).is_err() {
-                return ExitCode::FAILURE;
-            }
 
             let output_path = Path::new(&output);
 
@@ -143,16 +210,10 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                     }
 
                     // Image write size for comparison.
-                    if let Some(size) = image_handle
-                        .protected_header
-                        .as_ref()
-                        .map(|_| image_handle.primary_header.size)
-                    {
-                        let image_size = Byte::from_u64(size)
-                            .get_appropriate_unit(UnitType::Binary)
-                            .to_string();
-                        eprintln!("  {} {}", dim.apply_to("writes:  "), image_size);
-                    }
+                    let image_size = Byte::from_u64(source.size())
+                        .get_appropriate_unit(UnitType::Binary)
+                        .to_string();
+                    eprintln!("  {} {}", dim.apply_to("writes:  "), image_size);
                     eprintln!();
 
                     if !Confirm::with_theme(&theme)
@@ -173,21 +234,7 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                 }
             }
 
-            let total = image_handle
-                .protected_header
-                .as_ref()
-                .map(|h| h.cluster_count as usize)
-                .unwrap_or(0);
-            let block_size = image_handle
-                .protected_header
-                .as_ref()
-                .map(|h| h.block_size as u64)
-                .unwrap_or(0);
-            if let Err(err) = image_handle.write(
-                output_path,
-                can_preload(image_handle.file_size),
-                ProgressBar::Write.new_write(total, block_size),
-            ) {
+            if let Err(err) = source.write(output_path) {
                 error!(error = ?err, "Failed to write image");
                 return ExitCode::FAILURE;
             }

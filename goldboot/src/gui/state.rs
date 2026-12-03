@@ -1,7 +1,6 @@
 use crate::boot::{DEFAULT_EFI_PATH, EspInfo, register_boot_entry};
 use crate::fs::resize_partition_fs;
 use crate::gpt::{extend_last_partition, find_esp, fixup_backup_gpt};
-use crate::library::ImageLibrary;
 use crate::registry::protocol::RegistryImageEntry;
 use crate::{can_preload, registry::Client};
 use goldboot_image::ImageHandle;
@@ -13,7 +12,7 @@ use tracing::{debug, info, warn};
 /// What the user picked on the SelectImage screen.
 #[derive(Debug, Clone)]
 pub enum SelectedImage {
-    /// An image in the local library, identified by its SHA256 id.
+    /// A `.gb` file on this machine, identified by its SHA256 id.
     Local(String),
     /// An image on a remote registry, identified by `host`, `name`, `tag`.
     Registry {
@@ -409,6 +408,42 @@ pub(crate) fn scan_block_devices() -> Vec<block_utils::Device> {
     filtered
 }
 
+/// Find `.gb` files that can be written without a registry, such as the ones
+/// `goldboot install --include` places on the ESP. Searches
+/// `$GOLDBOOT_IMAGE_DIR` (default `/var/lib/goldboot/images`).
+fn scan_local_images() -> Vec<ImageHandle> {
+    fn scan(dir: &Path, depth: usize, out: &mut Vec<ImageHandle>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                if depth > 0 {
+                    scan(&path, depth - 1, out);
+                }
+            } else if path.extension().and_then(|s| s.to_str()) == Some("gb") {
+                match ImageHandle::open(&path) {
+                    Ok(handle) => out.push(handle),
+                    Err(e) => {
+                        debug!(path = %path.display(), error = ?e, "Skipping unreadable image")
+                    }
+                }
+            }
+        }
+    }
+
+    let directory = std::env::var("GOLDBOOT_IMAGE_DIR")
+        .unwrap_or_else(|_| "/var/lib/goldboot/images".to_string());
+    let mut images = Vec::new();
+    scan(Path::new(&directory), 2, &mut images);
+    debug!(count = images.len(), directory, "Found local images");
+    images
+}
+
 impl AppState {
     pub fn new() -> Self {
         #[cfg(feature = "uki")]
@@ -418,12 +453,7 @@ impl AppState {
             .then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
 
         Self {
-            images: ImageLibrary::open()
-                .find_all()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_host, h)| h)
-                .collect(),
+            images: scan_local_images(),
             selected_image: None,
             devices: scan_block_devices(),
             selected_device: None,
@@ -476,7 +506,7 @@ impl AppState {
 
     /// Load the selected image and spawn a background thread that writes it to the selected
     /// device, updating `write_progress` per cluster. Dispatches between
-    /// local-library writes and streaming writes from a registry.
+    /// local-file writes and streaming writes from a registry.
     pub fn start_write(&mut self) -> Result<(), String> {
         match self.selected_image.clone().ok_or("No image selected")? {
             SelectedImage::Local(id) => self.start_local_write(&id),
@@ -598,7 +628,7 @@ impl AppState {
     }
 
     /// Spawn a background thread that verifies the written image by hashing each block.
-    /// Only supported for local-library images; registry-streamed images
+    /// Only supported for local image files; registry-streamed images
     /// rely on the per-block hash check already done during write.
     pub fn start_verify(&mut self) -> Result<(), String> {
         let image_id = match self.selected_image.clone().ok_or("No image selected")? {

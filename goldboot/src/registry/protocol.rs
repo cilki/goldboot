@@ -67,3 +67,284 @@ pub struct PxeMappingRequest {
     #[serde(default)]
     pub cmdline: Option<String>,
 }
+
+// ── Operating systems ───────────────────────────────────────────────────────
+
+/// An OS type the registry knows how to build. Served at `GET /v1/os`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct OsEntry {
+    /// The struct name used in `goldboot.ron` (e.g. `AlpineLinux`).
+    pub name: String,
+    pub architectures: Vec<ImageArch>,
+    /// Whether this OS can be an element of a multiboot (alloy) image.
+    pub alloy: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct OsListResponse {
+    pub os: Vec<OsEntry>,
+}
+
+/// A question the registry needs answered to finish configuring an OS.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptQuestion {
+    Input {
+        prompt: String,
+        default: Option<String>,
+        allow_empty: bool,
+    },
+    Password {
+        prompt: String,
+        confirm: bool,
+    },
+    Confirm {
+        prompt: String,
+        default: bool,
+    },
+    Select {
+        prompt: String,
+        items: Vec<String>,
+        default: usize,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptAnswer {
+    Text(String),
+    Bool(bool),
+    Index(usize),
+}
+
+/// `POST /v1/os/{name}/config` request body. The registry replays `answers`
+/// through the OS type's prompts, so the exchange is stateless: the client
+/// resends every answer so far and gets back the next question.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct OsConfigRequest {
+    /// When false, the default configuration is returned without prompting.
+    pub prompt: bool,
+    #[serde(default)]
+    pub answers: Vec<PromptAnswer>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum OsConfigResponse {
+    /// More input is needed.
+    Question {
+        question: PromptQuestion,
+        /// A message to show before asking (e.g. why the last answer was
+        /// rejected).
+        notice: Option<String>,
+    },
+    /// The finished configuration as a RON struct (`TypeName(...)`).
+    Config { ron: String },
+}
+
+// ── Builds ──────────────────────────────────────────────────────────────────
+
+pub const SCREEN_HASH_HEADER: &str = "x-goldboot-screen-hash";
+pub const SCREEN_WIDTH_HEADER: &str = "x-goldboot-screen-width";
+pub const SCREEN_HEIGHT_HEADER: &str = "x-goldboot-screen-height";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildState {
+    Running,
+    /// Paused with the VM alive, waiting for input, `continue`, or abort.
+    Held,
+    Succeeded,
+    Failed,
+}
+
+impl BuildState {
+    /// Whether the build still owns a VM.
+    pub fn is_active(&self) -> bool {
+        matches!(self, BuildState::Running | BuildState::Held)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HoldInfo {
+    /// Why the build is held: a `hold!()` marker or the error of the command
+    /// that failed.
+    pub reason: String,
+    /// Whether the hold was caused by a failed command.
+    pub failed: bool,
+}
+
+/// How to reach a build's VM from the registry host.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct VmInfo {
+    pub vnc_port: u16,
+    pub ssh_port: u16,
+    pub ssh_private_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BuildStatus {
+    pub id: String,
+    pub name: String,
+    pub tag: String,
+    pub state: BuildState,
+    /// Number of the VNC command being run (1-based, counted across the
+    /// whole build), or 0 before the first one.
+    pub command: usize,
+    pub hold: Option<HoldInfo>,
+    pub error: Option<String>,
+    pub vm: Option<VmInfo>,
+    /// Creation time (Unix seconds).
+    pub created: u64,
+    pub finished: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct BuildListResponse {
+    pub builds: Vec<BuildStatus>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct BuildLogResponse {
+    pub lines: Vec<String>,
+    /// Offset to pass to fetch only newer lines.
+    pub next: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SerialResponse {
+    pub text: String,
+    /// Byte offset to pass to fetch only newer output.
+    pub next: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct TextResponse {
+    pub text: String,
+}
+
+/// `POST /v1/builds/{id}/input` request body.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InputRequest {
+    pub steps: Vec<VmStep>,
+    /// Upper bound in seconds for each wait step.
+    #[serde(default)]
+    pub timeout: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CheckpointRequest {
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ContinueRequest {
+    /// Re-run the command that failed instead of skipping it.
+    #[serde(default)]
+    pub retry: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HistoryEntry {
+    /// The VNC command number the build was held at when this step was sent.
+    pub command: usize,
+    pub step: VmStep,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HistoryResponse {
+    pub entries: Vec<HistoryEntry>,
+}
+
+/// One interactive step sent to a held build. Each variant corresponds to a
+/// macro available to `BuildImage` implementations, so steps that worked
+/// interactively can be pasted into a `build()` as-is (see
+/// [`VmStep::to_macro`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VmStep {
+    /// Type optional text, then press enter.
+    Enter(Option<String>),
+    /// Type text without pressing enter.
+    Input(String),
+    /// Type optional text, then press tab.
+    Tab(Option<String>),
+    /// Press a named key or chord (e.g. `f12`, `up`, `ctrl+alt+delete`).
+    Key(String),
+    /// Wait the given number of seconds.
+    Wait(u64),
+    /// Wait for the screen to match the given hash.
+    WaitScreen(String),
+    /// Wait for a subsection of the screen to match the given hash.
+    WaitScreenRect {
+        hash: String,
+        top: u16,
+        left: u16,
+        width: u16,
+        height: u16,
+    },
+    /// Wait for text matching a regex to appear on screen (OCR).
+    WaitTextOcr(String),
+    /// Wait for text matching a regex to appear on the serial console.
+    WaitTextSerial(String),
+}
+
+impl VmStep {
+    /// Render the step as the equivalent macro invocation.
+    pub fn to_macro(&self) -> String {
+        match self {
+            VmStep::Enter(Some(text)) => format!("enter!({text:?})"),
+            VmStep::Enter(None) => "enter!()".to_string(),
+            VmStep::Input(text) => format!("input!({text:?})"),
+            VmStep::Tab(Some(text)) => format!("tab!({text:?})"),
+            VmStep::Tab(None) => "tab!()".to_string(),
+            VmStep::Key(chord) => format!("key!({chord:?})"),
+            VmStep::Wait(seconds) => format!("wait!({seconds})"),
+            VmStep::WaitScreen(hash) => format!("wait_screen!({hash:?})"),
+            VmStep::WaitScreenRect {
+                hash,
+                top,
+                left,
+                width,
+                height,
+            } => format!("wait_screen_rect!({hash:?}, {top}, {left}, {width}, {height})"),
+            VmStep::WaitTextOcr(pattern) => format!("wait_text_ocr!({pattern:?})"),
+            VmStep::WaitTextSerial(pattern) => format!("wait_text_serial!({pattern:?})"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_render_as_macros() {
+        assert_eq!(VmStep::Enter(None).to_macro(), "enter!()");
+        assert_eq!(
+            VmStep::Enter(Some("echo \"hi\"".into())).to_macro(),
+            r#"enter!("echo \"hi\"")"#
+        );
+        assert_eq!(VmStep::Input("root".into()).to_macro(), r#"input!("root")"#);
+        assert_eq!(
+            VmStep::Key("ctrl+alt+delete".into()).to_macro(),
+            r#"key!("ctrl+alt+delete")"#
+        );
+        assert_eq!(VmStep::Wait(30).to_macro(), "wait!(30)");
+        assert_eq!(
+            VmStep::WaitScreenRect {
+                hash: "abc".into(),
+                top: 1,
+                left: 2,
+                width: 3,
+                height: 4,
+            }
+            .to_macro(),
+            r#"wait_screen_rect!("abc", 1, 2, 3, 4)"#
+        );
+        assert_eq!(
+            VmStep::WaitTextSerial("login:".into()).to_macro(),
+            r#"wait_text_serial!("login:")"#
+        );
+    }
+}

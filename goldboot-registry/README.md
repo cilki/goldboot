@@ -1,10 +1,14 @@
 ## goldboot-registry
 
-HTTP service for storing and serving `goldboot` images.
+The daemon behind `goldboot`: an HTTP service that builds `goldboot` images in
+virtual machines, stores them, and serves them.
 
 The server speaks plain HTTP and performs no authentication of its own. TLS
 termination and access control are expected to be handled by a reverse proxy
-(typically nginx with HTTP Basic Auth).
+(typically nginx with HTTP Basic Auth). Because the API runs builds, anyone who
+can reach it can run VMs and (through build pre-steps) commands on the host —
+it binds to loopback by default, and should only be exposed through a proxy
+that authenticates.
 
 See the **Registry** section of the [top-level
 README](../README.md#registry) for the recommended deployment, an nginx
@@ -16,9 +20,37 @@ config snippet, and client usage examples.
 goldboot-registry \
   --bind 127.0.0.1:3000 \
   --data-dir /var/lib/goldboot-registry \
+  [--no-accel] [--ovmf-path PATH] [--goldboot-efi PATH] \
   [--max-upload-size <bytes>] \
   [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]...
 ```
+
+### Builds
+
+`goldboot build` uploads its context directory (the one holding
+`goldboot.ron`) and the registry builds it in a QEMU virtual machine on its
+own host. The finished image goes straight into the registry's storage.
+
+Requirements on the registry host:
+
+- `qemu-system-x86_64` / `qemu-system-aarch64` and `qemu-img`.
+- Access to `/dev/kvm` for hardware acceleration (builds fall back to slow
+  software emulation without it; `--no-accel` forces that).
+- `swtpm` for OS types that need a TPM, and `ansible-playbook` for configs
+  that use Ansible steps.
+
+Build state lives under `<data-dir>/.build/`: working disks (kept between
+builds of the same image so they can resume from a checkpoint) and downloaded
+install media. Deleting it is always safe when no build is running.
+
+A build started with `goldboot build --hold` pauses with its VM alive at
+`hold!()` markers and when a command fails. While it is held, the
+`goldboot vm` subcommands inspect the VM (`screenshot`, `text`, `serial`) and
+drive it (`enter`, `input`, `key`, `wait-ocr`, ...) before resuming it with
+`continue`. This is how new OS builders are developed; see `AGENTS.md`.
+
+The OS types themselves live only in this crate. The client's `goldboot init`
+and `goldboot lsp` are thin wrappers over `/v1/os` and `/v1/schema`.
 
 ### PXE netboot
 

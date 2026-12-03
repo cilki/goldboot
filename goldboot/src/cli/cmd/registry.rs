@@ -1,139 +1,125 @@
-use std::process::ExitCode;
+use anyhow::{Result, bail};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use tracing::info;
 
-use crate::{
-    library::ImageLibrary,
-    registry::{Client, ImageRef},
-};
+use crate::registry::{Client, DEFAULT_REGISTRY, ImageRef};
 
-pub(crate) fn resolve_auth(
-    username: Option<String>,
-    password: Option<String>,
-) -> Result<Option<(String, String)>, &'static str> {
-    match (username, password) {
-        (Some(u), Some(p)) => Ok(Some((u, p))),
-        (None, None) => Ok(None),
-        (Some(_), None) => Err("--username given without --password"),
-        (None, Some(_)) => Err("--password given without --username"),
+/// How to reach the registry. Every command that involves images needs one;
+/// an image reference that names a host overrides `--registry`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct RegistryArgs {
+    /// Registry address
+    #[clap(long, global = true, env = "GOLDBOOT_REGISTRY", default_value = DEFAULT_REGISTRY)]
+    pub registry: String,
+
+    /// HTTP Basic Auth username (if your registry's proxy requires auth)
+    #[clap(short = 'u', long, global = true, env = "GOLDBOOT_REGISTRY_USERNAME")]
+    pub username: Option<String>,
+
+    /// HTTP Basic Auth password
+    #[clap(short = 'p', long, global = true, env = "GOLDBOOT_REGISTRY_PASSWORD")]
+    pub password: Option<String>,
+}
+
+impl RegistryArgs {
+    fn auth(&self) -> Result<Option<(String, String)>> {
+        match (self.username.clone(), self.password.clone()) {
+            (Some(u), Some(p)) => Ok(Some((u, p))),
+            (None, None) => Ok(None),
+            (Some(_), None) => bail!("--username given without --password"),
+            (None, Some(_)) => bail!("--password given without --username"),
+        }
+    }
+
+    /// A client for the configured registry.
+    pub fn client(&self) -> Result<Client> {
+        Client::new(&self.registry, self.auth()?)
+    }
+
+    /// A client for the registry holding the given image: the reference's own
+    /// host if it names one, the configured registry otherwise.
+    pub fn client_for(&self, r: &ImageRef) -> Result<Client> {
+        match &r.host {
+            Some(host) => Client::new(host, self.auth()?),
+            None => self.client(),
+        }
     }
 }
 
-/// Pull `<host>/<name>:<tag>` from a remote registry into the local
-/// library at the corresponding `<host>/<name>/<tag>.gb` path.
-pub fn pull(reference: String, username: Option<String>, password: Option<String>) -> ExitCode {
-    let r = match ImageRef::parse(&reference) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Invalid reference: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(remote_host) = r.host.clone() else {
-        eprintln!("pull requires a host: <host>/<name>:<tag>");
-        return ExitCode::FAILURE;
-    };
-    let Some(tag) = r.tag.clone() else {
-        eprintln!(
-            "Tag is required for pull (no server-side 'latest' alias). Use {reference}:<tag>."
-        );
-        return ExitCode::FAILURE;
-    };
+/// An image on a registry, resolved to a concrete tag.
+pub struct RemoteImage {
+    pub client: Client,
+    pub name: String,
+    pub tag: String,
+}
 
-    let auth = match resolve_auth(username, password) {
-        Ok(a) => a,
+impl RemoteImage {
+    /// Parse an image reference and resolve a missing tag to the newest
+    /// image with that name.
+    pub fn resolve(reference: &str, registry: &RegistryArgs) -> Result<Self> {
+        let r = ImageRef::parse(reference)
+            .map_err(|e| anyhow::anyhow!("invalid image reference '{reference}': {e}"))?;
+        let client = registry.client_for(&r)?;
+        let tag = client.resolve_tag(&r.name, r.tag.as_deref())?;
+        Ok(Self {
+            client,
+            name: r.name,
+            tag,
+        })
+    }
+}
+
+/// Download `<name>:<tag>` from the registry into a `.gb` file.
+pub fn pull(reference: String, output: Option<PathBuf>, registry: &RegistryArgs) -> ExitCode {
+    let image = match RemoteImage::resolve(&reference, registry) {
+        Ok(i) => i,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
 
-    let client = match Client::new(&remote_host, auth) {
+    let output =
+        output.unwrap_or_else(|| PathBuf::from(format!("{}-{}.gb", image.name, image.tag)));
+    info!("Pulling {}:{}", image.name, image.tag);
+    if let Err(e) = image.client.pull_to_file(&image.name, &image.tag, &output) {
+        eprintln!("Pull failed: {e}");
+        let _ = std::fs::remove_file(&output);
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "Pulled {}:{} to {}",
+        image.name,
+        image.tag,
+        output.display()
+    );
+    ExitCode::SUCCESS
+}
+
+/// Upload a `.gb` file to the registry under the name and tag recorded in
+/// its header.
+pub fn push(file: &Path, registry: &RegistryArgs) -> ExitCode {
+    let image = match goldboot_image::ImageHandle::open(file) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Failed to open {}: {e}", file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = image.primary_header.name_str();
+    let tag = image.primary_header.tag_str();
+
+    let client = match registry.client() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Bad registry address: {e}");
             return ExitCode::FAILURE;
         }
     };
-
-    let library = ImageLibrary::open();
-    let tmp = library.temporary();
-    info!("Pulling {reference}");
-    if let Err(e) = client.pull_to_file(&r.name, &tag, &tmp) {
-        eprintln!("Pull failed: {e}");
-        let _ = std::fs::remove_file(&tmp);
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = library.add_built(&tmp, &r) {
-        eprintln!("Failed to add image to library: {e}");
-        let _ = std::fs::remove_file(&tmp);
-        return ExitCode::FAILURE;
-    }
-    println!("Pulled {reference}");
-    ExitCode::SUCCESS
-}
-
-/// Push a local image to a remote registry. The destination reference is
-/// `<dest_host>/<name>[:<tag>]`. When `:<tag>` is omitted, the image's
-/// in-header tag is used. The image is sourced from the local library —
-/// first under `local/<name>/<tag>`, then under `<dest_host>/<name>/<tag>`
-/// in case it was previously pulled from the destination.
-pub fn push(reference: String, username: Option<String>, password: Option<String>) -> ExitCode {
-    let dest = match ImageRef::parse(&reference) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Invalid reference: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(remote_host) = dest.host.clone() else {
-        eprintln!("push requires a host: <host>/<name>[:<tag>]");
-        return ExitCode::FAILURE;
-    };
-    let dest_host_bare = dest
-        .host_bare()
-        .expect("host present — checked above")
-        .to_string();
-    let auth = match resolve_auth(username, password) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let library = ImageLibrary::open();
-
-    // Find the source image. Prefer the hostless (locally-built) copy;
-    // fall back to the destination host in case the image was previously
-    // pulled from there.
-    let local_lookup = ImageRef {
-        host: None,
-        name: dest.name.clone(),
-        tag: dest.tag.clone(),
-    };
-    let image = match library.find_by_ref(&local_lookup) {
-        Ok(h) => h,
-        Err(_) => match library.find_by_ref(&dest) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("No local image matching {reference}: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
-    let resolved_tag = dest
-        .tag
-        .clone()
-        .unwrap_or_else(|| image.primary_header.tag_str());
-
-    let file_len = match std::fs::metadata(&image.path) {
-        Ok(m) => m.len(),
-        Err(e) => {
-            eprintln!("Failed to stat image: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let file = match std::fs::File::open(&image.path) {
+    let handle = match std::fs::File::open(file) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("Failed to open image: {e}");
@@ -141,23 +127,12 @@ pub fn push(reference: String, username: Option<String>, password: Option<String
         }
     };
 
-    let client = match Client::new(&remote_host, auth) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Bad registry address: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    info!("Pushing {} ({} bytes)", image.path.display(), file_len);
-    if let Err(e) = client.push_image(&dest.name, &resolved_tag, file, file_len) {
+    info!("Pushing {} ({} bytes)", file.display(), image.file_size);
+    if let Err(e) = client.push_image(&name, &tag, handle, image.file_size) {
         eprintln!("Push failed: {e}");
         return ExitCode::FAILURE;
     }
 
-    let printed = ImageRef::new(&dest.name)
-        .with_host(&dest_host_bare)
-        .with_tag(&resolved_tag);
-    println!("Pushed {}", printed);
+    println!("Pushed {name}:{tag}");
     ExitCode::SUCCESS
 }

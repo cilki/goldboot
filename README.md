@@ -61,8 +61,11 @@ These machine images (also known as _golden images_) contain your operating
 system(s), applications, software patches, and configuration all rolled into one
 easily deployable package.
 
-Like Docker images, your `goldboot` images can be stored in a registry and
-pulled onto real hardware.
+Like Docker, `goldboot` is split into a client and a daemon. The daemon
+(`goldboot-registry`) builds images in virtual machines and stores them; the
+`goldboot` command talks to it over HTTP to start builds, manage images, and
+pull them onto real hardware. Every command that involves images needs a
+running registry.
 
 ## Installation
 
@@ -172,7 +175,7 @@ steps:
 
 ## Registry
 
-`goldboot-registry` is a small HTTP server for storing and serving `goldboot`
+`goldboot-registry` is the daemon that builds, stores, and serves `goldboot`
 images. It intentionally does **not** terminate TLS and does **not** perform
 any authentication of its own — both jobs belong to a reverse proxy like
 nginx, which is already battle-tested and far more flexible (LDAP, mTLS,
@@ -186,7 +189,28 @@ goldboot-registry \
   --data-dir /var/lib/goldboot-registry
 ```
 
-Bind to loopback (or a private interface) and put nginx in front of it.
+Builds run on the registry's host, so it needs QEMU (`qemu-system-*` and
+`qemu-img`) and, for reasonable build times, access to `/dev/kvm`.
+
+> [!WARNING]
+> Anyone who can reach the registry's API can run virtual machines on its
+> host and, through build pre-steps, arbitrary commands. It binds to loopback
+> by default; only expose it through a proxy that authenticates.
+
+### Pointing the client at it
+
+`goldboot` looks for a registry at `http://127.0.0.1:3000` unless told
+otherwise:
+
+```sh
+goldboot --registry registry.example.com image list
+
+# or
+export GOLDBOOT_REGISTRY=registry.example.com
+```
+
+An image reference that names a host (`registry.example.com/archlinux:v1`)
+uses that registry instead.
 
 ### nginx in front of it
 
@@ -219,16 +243,14 @@ Create the htpasswd file with bcrypt-hashed passwords:
 htpasswd -B -c /etc/nginx/goldboot.htpasswd alice
 ```
 
-### Pushing and pulling
+### Authentication
 
-The `goldboot` client speaks HTTPS by default and can send HTTP Basic Auth
-credentials when the proxy requires them:
+The `goldboot` client speaks HTTPS by default (type `http://` explicitly to
+opt out) and can send HTTP Basic Auth credentials when the proxy requires
+them:
 
 ```sh
-goldboot image push registry.example.com/archlinux:v1 \
-  --username alice --password "$PASS"
-
-goldboot image pull registry.example.com/archlinux:v1 \
+goldboot image list --registry registry.example.com \
   --username alice --password "$PASS"
 ```
 
@@ -238,7 +260,17 @@ recommended way to run inside CI:
 ```sh
 export GOLDBOOT_REGISTRY_USERNAME=alice
 export GOLDBOOT_REGISTRY_PASSWORD=secret
-goldboot image push registry.example.com/archlinux:v1
+goldboot image list
+```
+
+### Moving images between registries
+
+Images are built directly into the registry. To copy one elsewhere, pull it
+into a `.gb` file and push that file to the other registry:
+
+```sh
+goldboot image pull archlinux:v1 --output archlinux.gb
+goldboot image push archlinux.gb --registry registry.example.com
 ```
 
 If your proxy uses a self-signed TLS certificate (homelab, internal CA),
@@ -263,15 +295,15 @@ architectures. They are built on a weekly schedule against the latest version of
 
 | Linux                                                                                                                                             | Windows                                                                                                                                           | macos                                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| ![Alpine](goldboot/src/builder/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/src/builder/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/src/builder/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| ![Arch Linux](goldboot/src/builder/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
-| ![Debian](goldboot/src/builder/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
-| ![Ubuntu](goldboot/src/builder/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
+| ![Alpine](goldboot/src/gui/resources/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/src/gui/resources/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/src/gui/resources/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
+| ![Arch Linux](goldboot/src/gui/resources/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
+| ![Debian](goldboot/src/gui/resources/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
+| ![Ubuntu](goldboot/src/gui/resources/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
 
 ## Example walkthrough
 
 Let's build a basic Arch Linux
-![ArchLinux](goldboot/src/builder/os/arch_linux/icon.png) image to prove we're
+![ArchLinux](goldboot/src/gui/resources/os/arch_linux/icon.png) image to prove we're
 _real_ Linux users.
 
 First, create a directory to hold our configuration (which can later be tracked
@@ -281,7 +313,8 @@ in version control):
 mkdir Test && cd Test
 ```
 
-Initialize the directory and choose `ArchLinux` to start with:
+Make sure a registry is running (see [Registry](#registry)), then initialize
+the directory and choose `ArchLinux` to start with:
 
 ```sh
 goldboot init \
@@ -309,9 +342,9 @@ There are many ways to customize the image, but for now just build it:
 goldboot build .
 ```
 
-Once the build succeeds, the image will be saved to the system's library
-directory. To deploy the image to the local machine, install goldboot along with
-the image to your boot partition:
+The registry runs the build and stores the resulting image, which shows up in
+`goldboot image list`. To deploy the image to the local machine, install
+goldboot along with the image to your boot partition:
 
 ```sh
 goldboot install --include Test

@@ -1490,18 +1490,28 @@ impl ImageHandle {
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        if self.protected_header.is_none() || self.digest_table.is_none() {
+        let (Some(protected_header), Some(digest_table)) =
+            (&self.protected_header, &self.digest_table)
+        else {
             bail!("Image not loaded");
-        }
+        };
 
-        let protected_header = self.protected_header.clone().unwrap();
-        let digest_table = self.digest_table.clone().unwrap().digest_table;
+        Self::verify_with(protected_header, digest_table, dest, progress)
+    }
 
+    /// Like [`Self::verify`], but against headers obtained without the image
+    /// file itself (e.g. a manifest fetched from a registry).
+    pub fn verify_with<F: Fn(usize, Option<bool>)>(
+        protected_header: &ProtectedHeader,
+        digest_table: &DigestTable,
+        dest: impl AsRef<Path>,
+        progress: F,
+    ) -> Result<()> {
         let mut dest = std::fs::OpenOptions::new().read(true).open(dest)?;
 
         let mut block = vec![0u8; protected_header.block_size as usize];
 
-        for (i, entry) in digest_table.iter().enumerate() {
+        for (i, entry) in digest_table.digest_table.iter().enumerate() {
             progress(i, None);
 
             dest.seek(SeekFrom::Start(entry.block_offset))?;

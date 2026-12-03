@@ -1,53 +1,33 @@
 use std::path::PathBuf;
 
-#[cfg(feature = "build")]
 pub mod build;
 pub mod deploy;
 pub mod drift;
 pub mod image;
-#[cfg(feature = "build")]
 pub mod init;
 pub mod install;
+pub mod lsp;
 pub mod registry;
+pub mod vm;
+
+pub use registry::RegistryArgs;
 
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum Commands {
-    /// Build a new image
-    #[cfg(feature = "build")]
+    /// Build a new image on the registry
     Build {
-        /// Save a screenshot to ./screenshots after each boot command for
-        /// debugging
+        /// Pause with the VM alive at `hold!()` markers and when a command
+        /// fails, so it can be inspected and driven with `goldboot vm`
         #[clap(long, num_args = 0)]
-        record: bool,
-
-        /// Insert a breakpoint after each boot command
-        #[clap(long, num_args = 0)]
-        debug: bool,
-
-        /// Read the encryption password from STDIN
-        #[clap(long, num_args = 0)]
-        read_password: bool,
-
-        /// Disable virtual machine acceleration even when available
-        #[clap(long, num_args = 0)]
-        no_accel: bool,
-
-        /// The optional output destination (defaults to image library)
-        #[clap(long)]
-        output: Option<String>,
-
-        #[clap(long)]
-        ovmf_path: Option<PathBuf>,
-
-        /// Path to goldboot.efi to embed as the chain-loader in multiboot
-        /// images. Falls back to $GOLDBOOT_EFI, then <image library
-        /// parent>/goldboot.efi. Only needed for multi-element configs.
-        #[clap(long)]
-        goldboot_efi: Option<PathBuf>,
+        hold: bool,
 
         /// Delete any cached build state and start fresh
         #[clap(long, num_args = 0)]
         clean: bool,
+
+        /// Return as soon as the build has started instead of following it
+        #[clap(long, num_args = 0)]
+        detach: bool,
 
         /// Tag for the resulting image. Defaults to a UTC timestamp like
         /// 20260606T143022.
@@ -64,7 +44,18 @@ pub enum Commands {
         path: String,
     },
 
-    /// Manage local images
+    /// Inspect and drive the VM of a build
+    Vm {
+        /// Build ID. Defaults to the only active build, or else the most
+        /// recent one.
+        #[clap(long, global = true)]
+        build: Option<String>,
+
+        #[clap(subcommand)]
+        command: VmCommands,
+    },
+
+    /// Manage images on the registry
     Image {
         #[clap(subcommand)]
         command: ImageCommands,
@@ -72,8 +63,8 @@ pub enum Commands {
 
     /// Write images to storage
     Deploy {
-        /// Image reference: `<host>/<name>[:<tag>]`. Tag defaults to the
-        /// newest image with that name.
+        /// Image reference `[<host>/]<name>[:<tag>]`, or the path of a `.gb`
+        /// file. Tag defaults to the newest image with that name.
         #[clap(index = 1)]
         image: String,
 
@@ -99,8 +90,8 @@ pub enum Commands {
 
     /// Check how much a device has drifted from an image
     Drift {
-        /// Image reference: `<host>/<name>[:<tag>]`. Tag defaults to the
-        /// newest image with that name.
+        /// Image reference `[<host>/]<name>[:<tag>]`, or the path of a `.gb`
+        /// file. Tag defaults to the newest image with that name.
         #[clap(index = 1)]
         image: String,
 
@@ -110,7 +101,6 @@ pub enum Commands {
     },
 
     /// Initialize the current directory as a new goldboot project
-    #[cfg(feature = "build")]
     Init {
         /// New image name
         #[clap(long)]
@@ -134,7 +124,8 @@ pub enum Commands {
         #[clap(long, default_value = "/boot")]
         dest: String,
 
-        /// Optional images to include
+        /// Optional images to include: references
+        /// `[<host>/]<name>[:<tag>]` or paths of `.gb` files
         #[clap(long, value_enum)]
         include: Vec<String>,
 
@@ -152,66 +143,177 @@ pub enum Commands {
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
-pub enum ImageCommands {
-    /// List images. Defaults to the local image library; pass a registry
-    /// address to list images from a remote registry instead.
-    List {
-        /// Optional remote registry to query (e.g. registry.example.com).
-        /// When omitted, lists the local image library.
-        #[clap(index = 1)]
-        registry: Option<String>,
+pub enum VmCommands {
+    /// List builds
+    List,
 
-        /// HTTP Basic Auth username (if your registry's proxy requires auth)
-        #[clap(short = 'u', long, env = "GOLDBOOT_REGISTRY_USERNAME")]
-        username: Option<String>,
+    /// Show the state of the build
+    Status,
 
-        /// HTTP Basic Auth password
-        #[clap(short = 'p', long, env = "GOLDBOOT_REGISTRY_PASSWORD")]
-        password: Option<String>,
+    /// Print the build log
+    Logs {
+        /// Skip this many lines
+        #[clap(long, default_value_t = 0)]
+        offset: usize,
     },
+
+    /// Save a screenshot of the VM as a PNG
+    Screenshot {
+        /// Output file (defaults to ./screenshots/<hash>.png)
+        #[clap(short, long)]
+        output: Option<PathBuf>,
+
+        /// Trim to a rectangle given as top,left,width,height
+        #[clap(long)]
+        rect: Option<String>,
+    },
+
+    /// Print the text on the VM's screen as OCR sees it
+    Text,
+
+    /// Print the VM's serial console output
+    Serial {
+        /// Skip this many bytes
+        #[clap(long, default_value_t = 0)]
+        offset: usize,
+
+        /// Only print the last N lines
+        #[clap(long)]
+        tail: Option<usize>,
+    },
+
+    /// Type optional text, then press enter (`enter!`)
+    Enter {
+        #[clap(index = 1)]
+        text: Option<String>,
+    },
+
+    /// Type text without pressing enter (`input!`)
+    Input {
+        #[clap(index = 1)]
+        text: String,
+    },
+
+    /// Type optional text, then press tab (`tab!`)
+    Tab {
+        #[clap(index = 1)]
+        text: Option<String>,
+    },
+
+    /// Press a key or chord such as f12, up, or ctrl+alt+delete (`key!`)
+    Key {
+        #[clap(index = 1)]
+        chord: String,
+    },
+
+    /// Wait the given number of seconds (`wait!`)
+    Wait {
+        #[clap(index = 1)]
+        seconds: u64,
+    },
+
+    /// Wait for text matching a regex to appear on screen (`wait_text_ocr!`)
+    WaitOcr {
+        #[clap(index = 1)]
+        pattern: String,
+
+        /// Give up after this many seconds
+        #[clap(long, default_value_t = 120)]
+        timeout: u64,
+    },
+
+    /// Wait for text matching a regex to appear on the serial console
+    /// (`wait_text_serial!`)
+    WaitSerial {
+        #[clap(index = 1)]
+        pattern: String,
+
+        /// Give up after this many seconds
+        #[clap(long, default_value_t = 120)]
+        timeout: u64,
+    },
+
+    /// Wait for the screen to match a hash (`wait_screen!` /
+    /// `wait_screen_rect!`)
+    WaitScreen {
+        #[clap(index = 1)]
+        hash: String,
+
+        /// Only compare a rectangle given as top,left,width,height
+        #[clap(long)]
+        rect: Option<String>,
+
+        /// Give up after this many seconds
+        #[clap(long, default_value_t = 120)]
+        timeout: u64,
+    },
+
+    /// Save a snapshot of the VM that later builds resume from
+    Checkpoint {
+        #[clap(index = 1)]
+        name: String,
+    },
+
+    /// Roll the VM back to a snapshot
+    Restore {
+        #[clap(index = 1)]
+        name: String,
+    },
+
+    /// Print the steps sent to the held build as macros for a `build()`
+    History,
+
+    /// Resume a held build
+    Continue {
+        /// Re-run the command that failed instead of skipping it
+        #[clap(long, num_args = 0)]
+        retry: bool,
+
+        /// Return immediately instead of following the build
+        #[clap(long, num_args = 0)]
+        detach: bool,
+    },
+
+    /// Stop the build and its VM
+    Abort,
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ImageCommands {
+    /// List images on the registry
+    List,
 
     /// Get detailed image info
     Info {
-        /// Image reference: `<host>/<name>[:<tag>]`. Tag defaults to the
+        /// Image reference: `[<host>/]<name>[:<tag>]`. Tag defaults to the
         /// newest image with that name.
         #[clap(index = 1)]
         image: String,
     },
 
-    /// Delete local images
+    /// Delete images from the registry
     Delete {
-        /// One or more image references: `<host>/<name>[:<tag>]`.
+        /// One or more image references: `[<host>/]<name>[:<tag>]`.
         #[clap(required = true)]
         images: Vec<String>,
     },
 
-    /// Upload a local image to a remote registry (e.g. registry.example.com/archlinux:v1)
+    /// Upload a `.gb` file to the registry
     Push {
-        /// Image reference in the form host/name[:tag]
+        /// Path of the image file
         #[clap(index = 1)]
-        reference: String,
-
-        /// HTTP Basic Auth username (if your registry's proxy requires auth)
-        #[clap(short = 'u', long, env = "GOLDBOOT_REGISTRY_USERNAME")]
-        username: Option<String>,
-
-        /// HTTP Basic Auth password
-        #[clap(short = 'p', long, env = "GOLDBOOT_REGISTRY_PASSWORD")]
-        password: Option<String>,
+        file: PathBuf,
     },
 
-    /// Download an image from a remote registry (e.g. registry.example.com/archlinux:latest)
+    /// Download an image from the registry into a `.gb` file
     Pull {
-        /// Image reference in the form host/name[:tag]
+        /// Image reference: `[<host>/]<name>[:<tag>]`. Tag defaults to the
+        /// newest image with that name.
         #[clap(index = 1)]
         reference: String,
 
-        /// HTTP Basic Auth username (if your registry's proxy requires auth)
-        #[clap(short = 'u', long, env = "GOLDBOOT_REGISTRY_USERNAME")]
-        username: Option<String>,
-
-        /// HTTP Basic Auth password
-        #[clap(short = 'p', long, env = "GOLDBOOT_REGISTRY_PASSWORD")]
-        password: Option<String>,
+        /// Output file (defaults to ./<name>-<tag>.gb)
+        #[clap(short, long)]
+        output: Option<PathBuf>,
     },
 }

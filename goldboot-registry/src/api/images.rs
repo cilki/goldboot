@@ -1,4 +1,4 @@
-//! Image endpoints: list, manifest, clusters (range-supported), push.
+//! Image endpoints: list, manifest, clusters (range-supported), push, delete.
 
 use crate::{cmd::start::ServerConfig, storage::Storage};
 use anyhow::Result;
@@ -55,25 +55,37 @@ pub async fn list(
 pub async fn manifest(
     storage: axum::extract::Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, super::ApiError> {
+    use super::ApiError;
+
     let storage = storage.0.clone();
-    let blob_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-        let path = storage.image_path(&name, &tag)?;
-        let mut handle = ImageHandle::open(&path)?;
-        if handle.directory.is_none() {
-            handle.load(None).map_err(|_| {
-                anyhow::anyhow!("encrypted images are not yet supported by the registry")
-            })?;
+    let blob_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let path = storage
+            .image_path(&name, &tag)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        if !path.exists() {
+            return Err(ApiError::not_found(format!(
+                "no image {name}:{tag} in the registry"
+            )));
         }
-        let blob = handle.read_manifest_blob()?;
-        Ok(blob.write_to())
+
+        let read = || -> Result<Vec<u8>> {
+            let mut handle = ImageHandle::open(&path)?;
+            if handle.directory.is_none() {
+                handle.load(None).map_err(|_| {
+                    anyhow::anyhow!("encrypted images are not yet supported by the registry")
+                })?;
+            }
+            let blob = handle.read_manifest_blob()?;
+            Ok(blob.write_to())
+        };
+        read().map_err(|e| {
+            warn!(error = ?e, "manifest failed");
+            ApiError::internal(format!("{e:#}"))
+        })
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(error = ?e, "manifest failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|_| ApiError::internal("task failed"))??;
 
     Ok((
         [(
@@ -191,8 +203,7 @@ pub async fn push(
     let cap = server_config.0.max_upload_size;
     let body = req.into_body();
     let body_stream = body.into_data_stream();
-    let async_read =
-        tokio_util::io::StreamReader::new(body_stream.map_err(std::io::Error::other));
+    let async_read = tokio_util::io::StreamReader::new(body_stream.map_err(std::io::Error::other));
 
     // Hop to a blocking task to write the file with the sync API.
     let storage_clone = storage.0.clone();
@@ -242,5 +253,22 @@ pub async fn push(
             warn!(error = ?e, "push failed");
             Err(StatusCode::BAD_REQUEST)
         }
+    }
+}
+
+/// `DELETE /v1/images/:name/tags/:tag`
+pub async fn delete(
+    storage: axum::extract::Extension<Arc<Storage>>,
+    Path((name, tag)): Path<(String, String)>,
+) -> Result<StatusCode, super::ApiError> {
+    match storage.delete(&name, &tag) {
+        Ok(true) => {
+            info!(event = "delete.ok", image = %name, tag = %tag);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(super::ApiError::not_found(format!(
+            "no image {name}:{tag} in the registry"
+        ))),
+        Err(e) => Err(super::ApiError::bad_request(format!("{e:#}"))),
     }
 }

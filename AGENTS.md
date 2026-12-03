@@ -1,14 +1,29 @@
 ## Project structure
 
-- `goldboot/src/builder/os/` — one module per supported OS
-- `goldboot/src/builder/options/` — shared config types (`Locale`, `Timezone`,
-  `Ntp`, `Packages`, `UnixUsers`, etc.)
+goldboot is split like Docker: `goldboot` is a client and `goldboot-registry` is
+the daemon that does the builds and stores the images. The client only talks to
+the registry over HTTP and never launches it.
+
+- `goldboot/` — the client (CLI, GUI, UKI mode) plus the HTTP protocol types
+  shared with the registry (`goldboot/src/registry/protocol.rs`)
+- `goldboot-registry/` — the daemon: HTTP API (`src/api/`), build manager
+  (`src/builds.rs`), image storage, PXE
+- `goldboot-registry/src/builder/` — everything that builds: QEMU, VNC, serial,
+  SSH, and the OS definitions
+- `goldboot-registry/src/builder/os/` — one module per supported OS
+- `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
+  `Timezone`, `Ntp`, `Packages`, `UnixUsers`, etc.)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 
+The OS types exist only in the registry crate. `goldboot init` and
+`goldboot lsp` get what they need from the registry (`/v1/os`, `/v1/schema`), so
+a prompt implemented on an OS or option type must go through the `Prompter` it
+is given (`builder/prompt.rs`) rather than touching the terminal.
+
 ## Adding a new OS
 
-1. Create `goldboot/src/builder/os/<name>/mod.rs`.
+1. Create `goldboot-registry/src/builder/os/<name>/mod.rs`.
 2. Annotate the struct with `#[goldboot_macros::Os(architectures(...))]` and
    derive
    `Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt`.
@@ -20,7 +35,57 @@
    the serial console (e.g. by piping installer output through
    `tee /dev/ttyS0`); fall back to `wait_text_ocr!`, which OCRs the screen and
    is much more compute intensive.
-5. Register the module in `goldboot/src/builder/os/mod.rs`.
+5. Register the module in `goldboot-registry/src/builder/os/mod.rs`.
+
+### Developing `build()` against a live VM
+
+The VNC commands of a `build()` are worked out by driving a real VM. Start with
+a `build()` that sets up the `QemuBuilder`, runs the commands known so far, and
+ends its `qemu.vnc.run(vec![...])` with `hold!()`:
+
+```rust
+let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
+    .with_iso(&self.iso)?
+    .prepare_ssh()?
+    .start()?;
+
+qemu.vnc.run(vec![
+    wait!(30),
+    hold!(),
+])?;
+```
+
+Then loop:
+
+1. Run the registry from the working tree in the background, on a scratch data
+   directory: `cargo run -p goldboot-registry -- --data-dir /tmp/goldboot-data`.
+   It must be restarted after every change to a builder, because the builders
+   are compiled into it.
+2. In a directory holding a `<name>.goldboot.ron` for the new OS, run
+   `goldboot build --hold .`. It returns once the build is held at the
+   `hold!()` (or at a command that failed).
+3. Look at the VM: `goldboot vm screenshot` writes a PNG to read,
+   `goldboot vm text` prints the screen as OCR sees it (write `wait_text_ocr!`
+   patterns against this, not against the picture), and `goldboot vm serial`
+   prints the serial console.
+4. Drive it: `goldboot vm enter 'text'`, `input`, `tab`, `key f12` /
+   `key ctrl+alt+delete`, `wait 10`, `wait-ocr 'regex'`, `wait-serial 'regex'`.
+   Each subcommand is one macro, and runs through the same code as a `build()`.
+5. `goldboot vm history` prints the steps that succeeded as macro lines. Paste
+   them into `build()` ahead of the `hold!()`.
+6. `goldboot vm checkpoint <name>` snapshots the VM; pair it with
+   `worker.has_checkpoint("<name>")` / `qemu.checkpoint("<name>")` in `build()`
+   (see `arch_linux`) so the next build resumes there instead of reinstalling.
+   `goldboot vm restore <name>` rolls a held VM back to retry a step.
+7. `goldboot vm abort`, restart the registry, and build again. Once the VM
+   reaches a shell with SSH, finish the install over SSH, remove the `hold!()`,
+   and run a plain `goldboot build .` — a `hold!()` left in a `build()` fails
+   builds that don't pass `--hold`.
+
+`goldboot vm continue` resumes a held build's script (`--retry` re-runs the
+command that failed), and `goldboot vm status` shows SSH details for the VM.
+Waits give up after a timeout (`--timeout` for the `vm wait-*` subcommands), so
+a pattern that never matches fails instead of hanging.
 
 ## Updating for a new upstream OS release
 
@@ -40,11 +105,9 @@
 > outlines our overall requirements in no particular order.
 
 - [x] Create "PreStep" facility that allows the context directory to be
-      customized before build (pre-steps run against an ephemeral copy of the
-      context directory — the "effective context dir" — so they're free to make
-      changes; the `AnsibleLocal` PreStep renders config templates there)
-  - TODO: replace the context-dir copy with an overlayfs mount (behind the same
-    `effective_context_dir` abstraction) to avoid copying large contexts
+      customized before build (pre-steps run on the registry against its own
+      copy of the uploaded context directory, so they're free to make changes;
+      the `AnsibleLocal` PreStep renders config templates there)
   - TODO: convert ISO (install media) download to a "built in" PreStep?
 - Figure out how to package goldboot.efi so it's available to `goldboot install`
 - Finish remaining builders
@@ -53,3 +116,6 @@
   - `goldboot vault` subcommand to add, list, or decrypt entries
   - optionally more than one to select among prod/dev?
 - Make it so agents can drive the install process
+  - Implemented as `goldboot build --hold` plus the `goldboot vm` subcommands,
+    but not yet exercised against a real VM
+- Bring back encrypted builds (the registry can't serve encrypted images yet)

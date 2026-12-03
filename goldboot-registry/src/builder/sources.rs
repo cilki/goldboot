@@ -1,0 +1,124 @@
+use anyhow::Result;
+use anyhow::bail;
+use sha1::{Digest, Sha1};
+use sha2::{Sha256, Sha512};
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use tracing::{debug, info};
+
+/// Adapts any [`sha2::Digest`] implementor to [`std::io::Write`] so a file
+/// can be hashed with [`std::io::copy`]. sha2 0.11 dropped the `Write` impl.
+struct DigestWriter<D: sha2::Digest>(D);
+
+impl<D: sha2::Digest> Write for DigestWriter<D> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Simple cache for source installation media like ISOs.
+pub struct SourceCache {
+    /// Cache location on disk
+    pub directory: PathBuf,
+}
+
+impl SourceCache {
+    /// Open the source cache in the given directory, creating it if needed.
+    pub fn open(directory: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&directory)?;
+        Ok(Self { directory })
+    }
+
+    pub fn get(&self, url: String, checksum: Option<String>) -> Result<String> {
+        let id = hex::encode(Sha1::new().chain_update(&url).finalize());
+        let path = self.directory.join(id);
+
+        // Delete file if the checksum doesn't match
+        if let Some(checksum) = checksum.clone() {
+            if path.is_file()
+                && Self::verify_checksum(path.to_string_lossy().to_string(), checksum.as_str())
+                    .is_err()
+            {
+                info!("Deleting corrupt cached file");
+                std::fs::remove_file(&path)?;
+            }
+        }
+
+        if !path.is_file() {
+            // Check for local URL
+            if !url.starts_with("http") && Path::new(&url).is_file() {
+                return Ok(url);
+            }
+
+            // Try to download it
+            let mut rs = reqwest::blocking::get(&url)?;
+            if rs.status().is_success() {
+                let mut file = File::create(&path)?;
+
+                info!(url, "Downloading install media");
+                let bytes = std::io::copy(&mut rs, &mut file)?;
+                info!(bytes, "Saved install media");
+            } else {
+                bail!("Failed to download");
+            }
+
+            if let Some(checksum) = checksum {
+                Self::verify_checksum(path.to_string_lossy().to_string(), checksum.as_str())?;
+            }
+        }
+
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    fn verify_checksum(path: String, checksum: &str) -> Result<()> {
+        // "None" shortcut
+        if checksum == "none" {
+            return Ok(());
+        }
+
+        let c: Vec<&str> = checksum.split(":").collect();
+        if c.len() != 2 {
+            bail!("Invalid checksum: {}", checksum);
+        }
+
+        let mut file = File::open(&path)?;
+
+        let hash = match c[0] {
+            "sha1" | "SHA1" => {
+                info!("Computing SHA1 checksum");
+                let mut hasher = DigestWriter(Sha1::new());
+                std::io::copy(&mut file, &mut hasher)?;
+                hex::encode(hasher.0.finalize())
+            }
+            "sha256" | "SHA256" => {
+                info!("Computing SHA256 checksum");
+                let mut hasher = DigestWriter(Sha256::new());
+                std::io::copy(&mut file, &mut hasher)?;
+                hex::encode(hasher.0.finalize())
+            }
+            "sha512" | "SHA512" => {
+                info!("Computing SHA512 checksum");
+                let mut hasher = DigestWriter(Sha512::new());
+                std::io::copy(&mut file, &mut hasher)?;
+                hex::encode(hasher.0.finalize())
+            }
+            _ => bail!("Unsupported hash"),
+        };
+
+        debug!("Computed: {}", &hash);
+        debug!("Expected: {}", &c[1]);
+
+        if hash != c[1] {
+            bail!("Hash mismatch");
+        }
+
+        Ok(())
+    }
+}

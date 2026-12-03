@@ -1,0 +1,343 @@
+//! State shared between a running build and the HTTP API that observes and
+//! drives it.
+//!
+//! The build thread owns the VM. While it is *held* (at a `hold!()` marker or
+//! after a failed command) it stops running its script and instead serves
+//! [`HoldRequest`]s sent by API handlers, executing them against the same VNC
+//! connection the script uses.
+
+use crate::builder::vnc::VncScreenshot;
+use anyhow::{Result, bail};
+use goldboot::registry::protocol::{BuildState, HistoryEntry, HoldInfo, VmStep};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+/// How to reach the VM of a build from the registry host.
+#[derive(Clone, Debug)]
+pub struct VmHandle {
+    pub pid: u32,
+    pub vnc_port: u16,
+    pub ssh_port: u16,
+    pub ssh_private_key: PathBuf,
+    pub qmp_socket: PathBuf,
+}
+
+/// Something an API handler asks a held build to do.
+pub enum HoldRequest {
+    /// Run interactive steps against the VM and report how it went.
+    Run {
+        steps: Vec<VmStep>,
+        /// Upper bound for each wait step
+        timeout: Option<Duration>,
+        reply: mpsc::Sender<std::result::Result<(), String>>,
+    },
+    /// Leave the hold and resume the build script.
+    Continue {
+        /// Re-run the command that failed instead of skipping it
+        retry: bool,
+    },
+}
+
+/// A point-in-time copy of a build's observable state.
+#[derive(Clone)]
+pub struct SessionSnapshot {
+    pub state: BuildState,
+    pub command: usize,
+    pub hold: Option<HoldInfo>,
+    pub error: Option<String>,
+    pub vm: Option<VmHandle>,
+}
+
+struct Inner {
+    state: BuildState,
+    hold: Option<HoldInfo>,
+    error: Option<String>,
+    vm: Option<VmHandle>,
+    history: Vec<HistoryEntry>,
+    /// The last screen seen before the VM went away
+    last_screen: Option<Arc<VncScreenshot>>,
+}
+
+pub struct BuildSession {
+    /// Whether the build pauses at `hold!()` markers and failed commands
+    /// instead of failing.
+    pub hold_enabled: bool,
+    inner: Mutex<Inner>,
+    /// Number of the VNC command being run (1-based across the whole build)
+    command: AtomicUsize,
+    aborted: AtomicBool,
+    requests_tx: Mutex<mpsc::Sender<HoldRequest>>,
+    requests_rx: Mutex<mpsc::Receiver<HoldRequest>>,
+    /// Everything the VM has written to its serial console
+    serial: Mutex<String>,
+    log: Mutex<Vec<String>>,
+}
+
+impl BuildSession {
+    pub fn new(hold_enabled: bool) -> Arc<Self> {
+        let (requests_tx, requests_rx) = mpsc::channel();
+        Arc::new(Self {
+            hold_enabled,
+            inner: Mutex::new(Inner {
+                state: BuildState::Running,
+                hold: None,
+                error: None,
+                vm: None,
+                history: Vec::new(),
+                last_screen: None,
+            }),
+            command: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+            requests_tx: Mutex::new(requests_tx),
+            requests_rx: Mutex::new(requests_rx),
+            serial: Mutex::new(String::new()),
+            log: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        let inner = self.inner.lock().unwrap();
+        SessionSnapshot {
+            state: inner.state,
+            command: self.command.load(Ordering::Relaxed),
+            hold: inner.hold.clone(),
+            error: inner.error.clone(),
+            vm: inner.vm.clone(),
+        }
+    }
+
+    pub fn state(&self) -> BuildState {
+        self.inner.lock().unwrap().state
+    }
+
+    // ── Build thread side ───────────────────────────────────────────────
+
+    /// Advance to the next VNC command and return its number.
+    pub fn next_command(&self) -> usize {
+        self.command.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn command(&self) -> usize {
+        self.command.load(Ordering::Relaxed)
+    }
+
+    pub fn attach_vm(&self, vm: VmHandle) {
+        self.inner.lock().unwrap().vm = Some(vm);
+    }
+
+    pub fn detach_vm(&self) {
+        self.inner.lock().unwrap().vm = None;
+    }
+
+    pub fn vm(&self) -> Option<VmHandle> {
+        self.inner.lock().unwrap().vm.clone()
+    }
+
+    pub fn enter_hold(&self, reason: String, failed: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = BuildState::Held;
+        inner.hold = Some(HoldInfo { reason, failed });
+    }
+
+    pub fn leave_hold(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state = BuildState::Running;
+        inner.hold = None;
+
+        // Requests that raced with the end of the hold must not be served by
+        // a later one. Dropping them unblocks whoever is waiting on a reply.
+        let requests = self.requests_rx.lock().unwrap();
+        while requests.try_recv().is_ok() {}
+    }
+
+    /// Block until an API handler sends a request. Fails once the build has
+    /// been aborted.
+    pub fn next_request(&self) -> Result<HoldRequest> {
+        let requests = self.requests_rx.lock().unwrap();
+        loop {
+            self.check_aborted()?;
+            match requests.recv_timeout(Duration::from_millis(250)) {
+                Ok(request) => return Ok(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("build session closed"),
+            }
+        }
+    }
+
+    pub fn check_aborted(&self) -> Result<()> {
+        if self.aborted.load(Ordering::Relaxed) {
+            bail!("build aborted");
+        }
+        Ok(())
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Relaxed)
+    }
+
+    /// Record an interactive step that ran successfully while held.
+    pub fn push_history(&self, step: VmStep) {
+        self.inner.lock().unwrap().history.push(HistoryEntry {
+            command: self.command(),
+            step,
+        });
+    }
+
+    pub fn set_last_screen(&self, screen: VncScreenshot) {
+        self.inner.lock().unwrap().last_screen = Some(Arc::new(screen));
+    }
+
+    pub fn append_serial(&self, text: &str) {
+        self.serial.lock().unwrap().push_str(text);
+    }
+
+    pub fn log_line(&self, line: String) {
+        self.log.lock().unwrap().push(line);
+    }
+
+    /// Record the outcome of the build.
+    pub fn finish(&self, result: &Result<()>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.hold = None;
+        inner.vm = None;
+        match result {
+            Ok(()) => inner.state = BuildState::Succeeded,
+            Err(e) => {
+                inner.state = BuildState::Failed;
+                inner.error = Some(if self.is_aborted() {
+                    "build aborted".to_string()
+                } else {
+                    format!("{e:#}")
+                });
+            }
+        }
+    }
+
+    // ── API side ────────────────────────────────────────────────────────
+
+    /// Send a request to the build thread. Only possible while held, because
+    /// otherwise the build script is using the VM.
+    pub fn send(&self, request: HoldRequest) -> Result<()> {
+        if self.state() != BuildState::Held {
+            bail!("build is not held");
+        }
+        self.requests_tx
+            .lock()
+            .unwrap()
+            .send(request)
+            .map_err(|_| anyhow::anyhow!("build session closed"))
+    }
+
+    /// Stop the build: wake a held build thread and kill the VM so that
+    /// anything blocked on it fails promptly.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Relaxed);
+        if let Some(vm) = self.vm() {
+            unsafe {
+                libc::kill(vm.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        self.inner.lock().unwrap().history.clone()
+    }
+
+    pub fn last_screen(&self) -> Option<Arc<VncScreenshot>> {
+        self.inner.lock().unwrap().last_screen.clone()
+    }
+
+    /// Serial console output starting at the given byte offset, plus the
+    /// offset to resume from.
+    pub fn serial(&self, offset: usize) -> (String, usize) {
+        let serial = self.serial.lock().unwrap();
+        let mut start = offset.min(serial.len());
+        while !serial.is_char_boundary(start) {
+            start += 1;
+        }
+        (serial[start..].to_string(), serial.len())
+    }
+
+    /// Log lines starting at the given offset, plus the offset to resume
+    /// from.
+    pub fn logs(&self, offset: usize) -> (Vec<String>, usize) {
+        let log = self.log.lock().unwrap();
+        let start = offset.min(log.len());
+        (log[start..].to_vec(), log.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_only_accepted_while_held() {
+        let session = BuildSession::new(true);
+        assert!(
+            session
+                .send(HoldRequest::Continue { retry: false })
+                .is_err()
+        );
+
+        session.enter_hold("hold!() marker".into(), false);
+        session.send(HoldRequest::Continue { retry: true }).unwrap();
+        assert!(matches!(
+            session.next_request().unwrap(),
+            HoldRequest::Continue { retry: true }
+        ));
+
+        session.leave_hold();
+        assert_eq!(session.state(), BuildState::Running);
+    }
+
+    #[test]
+    fn abort_wakes_a_held_build() {
+        let session = BuildSession::new(true);
+        session.enter_hold("hold!() marker".into(), false);
+        session.abort();
+        assert!(session.next_request().is_err());
+
+        session.finish(&Err(anyhow::anyhow!("VNC poll failed")));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.state, BuildState::Failed);
+        assert_eq!(snapshot.error.as_deref(), Some("build aborted"));
+    }
+
+    #[test]
+    fn serial_and_logs_page_by_offset() {
+        let session = BuildSession::new(false);
+        session.append_serial("héllo");
+        session.append_serial(" world");
+
+        let (text, next) = session.serial(0);
+        assert_eq!(text, "héllo world");
+        // An offset inside a multi-byte character rounds up to a boundary
+        assert_eq!(session.serial(2).0, "llo world");
+        assert_eq!(session.serial(next).0, "");
+
+        session.log_line("one".into());
+        session.log_line("two".into());
+        assert_eq!(session.logs(1), (vec!["two".to_string()], 2));
+        assert_eq!(session.logs(usize::MAX), (vec![], 2));
+    }
+
+    #[test]
+    fn history_records_the_held_command() {
+        let session = BuildSession::new(true);
+        session.next_command();
+        session.next_command();
+        session.push_history(VmStep::Enter(None));
+
+        let history = session.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].command, 2);
+    }
+}

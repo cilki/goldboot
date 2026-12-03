@@ -12,9 +12,6 @@ version = "0.0.10"
 
 [dependencies]
 anyhow = { workspace = true }
-# It seems the next LTS will have a clang version new enough for bindgen
-# aws-lc-rs = { version = "1", features = ["bindgen"]}
-axum = { version = "0.8.1", optional = true }
 # TODO replace with sysinfo once it can get unmounted block devices
 block-utils = { version = "0.11.1", optional = true }
 byte-unit = "5.1.2"
@@ -34,24 +31,17 @@ eframe = { version = "0.34.2", optional = true, default-features = false, featur
 ] }
 egui = { version = "0.34.2", optional = true }
 egui_term = { git = "https://github.com/Harzu/egui_term", branch = "main", optional = true }
-inventory = "0.3"
 libc = "0.2"
 fatfs = { version = "0.3.6", optional = true }
-flate2 = "1.0.28"
 fossable = { workspace = true }
 fscommon = { version = "0.1.1", optional = true }
 goldboot-image = { path = "../goldboot-image", version = "0.0.5" }
-goldboot-macros = { path = "../goldboot-macros", version = "0.0.3" }
-hex = { workspace = true }
 image = { version = "0.25", optional = true, default-features = false, features = [
   "png",
 ] }
 indicatif = { version = "0.18.0", optional = true }
-png = { version = "0.18.0", optional = true }
 poll-promise = { version = "0.3", optional = true }
-quick-xml = { version = "0.40.1", features = ["serialize"] }
 rand = { workspace = true }
-regex = { workspace = true }
 reqwest = { workspace = true, features = [
   "stream",
   "blocking",
@@ -60,90 +50,43 @@ reqwest = { workspace = true, features = [
 ] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
-ron = { version = "0.12", optional = true }
 rustls = { version = "0.23.23" }
 roniker = { workspace = true, features = ["lsp"], optional = true }
 serde_json = { version = "1.0.108" }
 serde = { workspace = true }
-serde_win_unattend = { version = "0.3.3", optional = true }
-smart-default = "0.7.1"
-sha1 = "0.11.0"
-sha2 = { workspace = true }
-# TODO russh
-ssh2 = { version = "0.9.4", optional = true }
-ssh-key = { version = "0.6.7", features = ["ed25519"], optional = true }
 strum = { workspace = true }
 sysinfo = { version = "0.39.2", optional = true }
-tar = "0.4.40"
-tempfile = "3.10.0"
+tar = { version = "0.4.40", optional = true }
 tokio = { version = "1.36.0", features = ["full"], optional = true }
-toml = "0.8"
-tower-http = { version = "0.6.6", features = ["fs", "trace"], optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 ubyte = "0.10.4"
 url = { version = "2.4.1", features = ["serde"] }
 uuid = { version = "1.7.0", features = ["v4"] }
-validator = { version = "0.20.0", features = ["derive"] }
-vnc = { version = "0.4.0", optional = true }
-ocrs = { version = "0.12.2", optional = true }
-rten = { version = "0.24.0", optional = true }
 whoami = "2.1.1"
-zeroize = "1.8"
-zstd = { workspace = true }
 efivar = "2.0.0"
 
 [dev-dependencies]
-
-[build-dependencies]
-built = { version = "0.8.0", features = [
-  "cargo-lock",
-  "dependency-tree",
-  "git2",
-  "chrono",
-  "semver",
-] }
-reqwest = { workspace = true, features = ["blocking"] }
-roniker = { workspace = true, features = ["analyze"] }
-serde_json = "1.0.134"
-walkdir = "2"
+fatfs = "0.3.6"
+fscommon = "0.1.1"
+tempfile = "3.10.0"
 
 [features]
-default = ["build", "include_ovmf", "gui", "cli"]
+default = ["gui", "cli"]
 
-# Support for registry server
-registry = []
-
-# Support for building images
-build = [
-  "cli",
-  "dep:ron",
-  "dep:fatfs",
-  "dep:fscommon",
-  "dep:png",
-  "dep:vnc",
-  "dep:ocrs",
-  "dep:rten",
-  "dep:serde_win_unattend",
-  "dep:axum",
-  "dep:ssh2",
-  "dep:ssh-key",
-  "dep:tokio",
-  "dep:tower-http",
-]
-
-# CLI support (commands, progress bars, prompts)
+# CLI support (commands, progress bars, prompts). Every command that involves
+# images talks to a goldboot-registry over HTTP.
 cli = [
+  "dep:block-utils",
   "dep:clap",
   "dep:console",
   "dep:dialoguer",
   "dep:indicatif",
   "dep:roniker",
   "dep:sysinfo",
+  "dep:tar",
+  "dep:tokio",
 ]
-
-# Bundled OVMF firmware
-include_ovmf = []
 
 # GUI support using egui/eframe
 gui = [

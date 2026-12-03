@@ -1,13 +1,60 @@
-use crate::{
-    boot::{EspInfo, describe_boot_entry, register_boot_entry},
-    library::ImageLibrary,
-};
+use crate::boot::{EspInfo, describe_boot_entry, register_boot_entry};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
-use std::{io::IsTerminal, path::Path, process::ExitCode};
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use tracing::{error, warn};
 
-pub fn run(cmd: super::Commands) -> ExitCode {
+use super::registry::RemoteImage;
+
+/// An image to place on the ESP next to goldboot.efi.
+enum Included {
+    /// A `.gb` file on this machine
+    File(PathBuf),
+    /// An image downloaded from the registry
+    Registry(RemoteImage),
+}
+
+impl Included {
+    fn file_name(&self) -> String {
+        match self {
+            Included::File(path) => path.file_name().unwrap().to_string_lossy().to_string(),
+            Included::Registry(image) => format!("{}-{}.gb", image.name, image.tag),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Included::File(path) => path.display().to_string(),
+            Included::Registry(image) => format!("{}:{} (registry)", image.name, image.tag),
+        }
+    }
+
+    fn install(&self, dest: &Path) -> anyhow::Result<()> {
+        match self {
+            Included::File(path) => {
+                std::fs::copy(path, dest)?;
+            }
+            Included::Registry(image) => {
+                image.client.pull_to_file(&image.name, &image.tag, dest)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where goldboot.efi is installed on this machine.
+fn goldboot_efi_path() -> PathBuf {
+    match std::env::var("GOLDBOOT_EFI") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => PathBuf::from("/var/lib/goldboot/goldboot.efi"),
+    }
+}
+
+pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
     match cmd {
         super::Commands::Install {
             dest,
@@ -50,29 +97,25 @@ pub fn run(cmd: super::Commands) -> ExitCode {
             }
 
             // Gather all requested images
-            let mut images = Vec::new();
+            let mut images: Vec<Included> = Vec::new();
 
-            // Find goldboot.efi in the lib directory
-            let library = ImageLibrary::open();
-            let efi_src = library.directory.parent().unwrap().join("goldboot.efi");
+            let efi_src = goldboot_efi_path();
             if !dryrun && !efi_src.exists() {
-                error!(path = %efi_src.display(), "goldboot.efi not found in lib directory");
+                error!(path = %efi_src.display(), "goldboot.efi not found (set $GOLDBOOT_EFI to override its location)");
                 return ExitCode::FAILURE;
             }
 
-            // Find any explicitly requested images by reference.
+            // Find any explicitly requested images: files on this machine,
+            // or references to images on the registry.
             for reference in &include {
-                let r = match crate::registry::ImageRef::parse(reference) {
-                    Ok(r) => r,
+                if Path::new(reference).is_file() {
+                    images.push(Included::File(PathBuf::from(reference)));
+                    continue;
+                }
+                match RemoteImage::resolve(reference, registry) {
+                    Ok(image) => images.push(Included::Registry(image)),
                     Err(err) => {
-                        error!(reference = %reference, error = ?err, "Invalid image reference");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match library.find_by_ref(&r) {
-                    Ok(handle) => images.push(handle.path),
-                    Err(err) => {
-                        error!(reference = %reference, error = ?err, "Failed to find image");
+                        error!(reference = %reference, "Failed to find image: {err:#}");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -102,11 +145,11 @@ pub fn run(cmd: super::Commands) -> ExitCode {
                     "new"
                 }
             ));
-            for image_path in &images {
-                let dest_path = gb_dir.join(image_path.file_name().unwrap());
+            for image in &images {
+                let dest_path = gb_dir.join(image.file_name());
                 plan_lines.push(format!(
                     "  {} -> {}  ({})",
-                    image_path.display(),
+                    image.describe(),
                     dest_path.display(),
                     if dest_path.exists() {
                         "overwrite"
@@ -172,9 +215,9 @@ pub fn run(cmd: super::Commands) -> ExitCode {
             }
 
             // Copy .gb image files to goldboot directory
-            for image_path in &images {
-                let dest_path = gb_dir.join(image_path.file_name().unwrap());
-                if let Err(err) = std::fs::copy(image_path, &dest_path) {
+            for image in &images {
+                let dest_path = gb_dir.join(image.file_name());
+                if let Err(err) = image.install(&dest_path) {
                     error!(error = ?err, dest = %dest_path.display(), "Failed to copy image");
                     return ExitCode::FAILURE;
                 }

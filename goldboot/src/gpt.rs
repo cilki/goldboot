@@ -10,6 +10,10 @@ use uuid::Uuid;
 /// EFI System Partition type GUID.
 pub const ESP_TYPE_GUID: Uuid = Uuid::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C93EC93B);
 
+/// GPT partition name of the ESP created for goldboot.efi on multiboot
+/// (alloy) disks.
+pub const GOLDBOOT_ESP_NAME: &str = "goldboot-esp";
+
 /// Lookup table for the IEEE CRC32 polynomial, built once at compile time
 /// rather than rebuilt on every `crc32` call.
 const CRC32_TABLE: [u32; 256] = {

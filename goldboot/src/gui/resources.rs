@@ -12,31 +12,31 @@ pub const ICON_RAM: &[u8] = include_bytes!("resources/icons/ram.png");
 const OS_ICONS_2X: &[(&str, &[u8])] = &[
     (
         "AlpineLinux",
-        include_bytes!("../builder/os/alpine_linux/icon@2x.png"),
+        include_bytes!("resources/os/alpine_linux/icon@2x.png"),
     ),
     (
         "ArchLinux",
-        include_bytes!("../builder/os/arch_linux/icon@2x.png"),
+        include_bytes!("resources/os/arch_linux/icon@2x.png"),
     ),
-    ("Debian", include_bytes!("../builder/os/debian/icon@2x.png")),
-    ("Fedora", include_bytes!("../builder/os/fedora/icon@2x.png")),
+    ("Debian", include_bytes!("resources/os/debian/icon@2x.png")),
+    ("Fedora", include_bytes!("resources/os/fedora/icon@2x.png")),
     (
         "LinuxMint",
-        include_bytes!("../builder/os/linux_mint/icon@2x.png"),
+        include_bytes!("resources/os/linux_mint/icon@2x.png"),
     ),
-    ("MacOs", include_bytes!("../builder/os/mac_os/icon@2x.png")),
+    ("MacOs", include_bytes!("resources/os/mac_os/icon@2x.png")),
     (
         "OpenSuse",
-        include_bytes!("../builder/os/open_suse/icon@2x.png"),
+        include_bytes!("resources/os/open_suse/icon@2x.png"),
     ),
     (
         "Slackware",
-        include_bytes!("../builder/os/slackware/icon@2x.png"),
+        include_bytes!("resources/os/slackware/icon@2x.png"),
     ),
-    ("Ubuntu", include_bytes!("../builder/os/ubuntu/icon@2x.png")),
+    ("Ubuntu", include_bytes!("resources/os/ubuntu/icon@2x.png")),
     (
         "Windows10",
-        include_bytes!("../builder/os/windows_10/icon@2x.png"),
+        include_bytes!("resources/os/windows_10/icon@2x.png"),
     ),
 ];
 
