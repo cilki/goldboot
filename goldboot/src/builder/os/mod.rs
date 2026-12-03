@@ -16,11 +16,19 @@ pub mod ubuntu;
 pub mod windows_10;
 pub mod windows_11;
 
+/// Artifacts a builder hands back to the pipeline after its VM work is done.
+#[derive(Default)]
+pub struct BuildOutput {
+    /// Netboot payload collected from the installed system, when the element
+    /// opted in via its `netboot` option.
+    pub netboot: Option<goldboot_image::NetbootAssets>,
+}
+
 /// "Building" is the process of generating an immutable goldboot image from raw
 /// configuration data.
 pub trait BuildImage {
     /// Build an image.
-    fn build(&self, builder: &Builder) -> Result<()>;
+    fn build(&self, builder: &Builder) -> Result<BuildOutput>;
 }
 
 /// Combined trait for OS types that can be used as image elements.

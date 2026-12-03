@@ -1,4 +1,4 @@
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 use crate::builder::http::HttpServer;
 use crate::builder::options::arch::Arch;
 use crate::builder::options::hostname::Hostname;
@@ -120,7 +120,7 @@ pub struct ArchLinux {
 }
 
 impl BuildImage for ArchLinux {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             .prepare_ssh()?
@@ -184,7 +184,7 @@ impl BuildImage for ArchLinux {
         // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

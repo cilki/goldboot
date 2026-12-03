@@ -170,6 +170,90 @@ steps:
 
 </details>
 
+## Registry
+
+`goldboot-registry` is a small HTTP server for storing and serving `goldboot`
+images. It intentionally does **not** terminate TLS and does **not** perform
+any authentication of its own — both jobs belong to a reverse proxy like
+nginx, which is already battle-tested and far more flexible (LDAP, mTLS,
+oauth2-proxy, IP allowlists, etc.).
+
+### Running the server
+
+```sh
+goldboot-registry \
+  --bind 127.0.0.1:3000 \
+  --data-dir /var/lib/goldboot-registry
+```
+
+Bind to loopback (or a private interface) and put nginx in front of it.
+
+### nginx in front of it
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name registry.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/registry.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/registry.example.com/privkey.pem;
+
+    client_max_body_size 32G;
+
+    auth_basic           "goldboot registry";
+    auth_basic_user_file /etc/nginx/goldboot.htpasswd;
+
+    location / {
+        proxy_pass         http://127.0.0.1:3000;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Forwarded-For   $remote_addr;
+        proxy_request_buffering off;   # stream large image uploads
+        proxy_read_timeout 30m;
+    }
+}
+```
+
+Create the htpasswd file with bcrypt-hashed passwords:
+
+```sh
+htpasswd -B -c /etc/nginx/goldboot.htpasswd alice
+```
+
+### Pushing and pulling
+
+The `goldboot` client speaks HTTPS by default and can send HTTP Basic Auth
+credentials when the proxy requires them:
+
+```sh
+goldboot image push registry.example.com/archlinux:v1 \
+  --username alice --password "$PASS"
+
+goldboot image pull registry.example.com/archlinux:v1 \
+  --username alice --password "$PASS"
+```
+
+Credentials can also be supplied via environment variables, which is the
+recommended way to run inside CI:
+
+```sh
+export GOLDBOOT_REGISTRY_USERNAME=alice
+export GOLDBOOT_REGISTRY_PASSWORD=secret
+goldboot image push registry.example.com/archlinux:v1
+```
+
+If your proxy uses a self-signed TLS certificate (homelab, internal CA),
+drop the CA bundle at `~/.config/goldboot/registry-cas.pem` and the client
+will trust it without disabling certificate verification.
+
+### PXE netboot
+
+The registry can netboot machines directly: build an image with
+`netboot: true` in its OS config, map the machine's MAC address to the
+image, and the registry serves a bootable UKI (kernel + initrd + cmdline in
+a single EFI binary) over TFTP. See the
+[goldboot-registry README](goldboot-registry/README.md#pxe-netboot) for
+setup details and a dnsmasq example.
+
 ## Examples
 
 The [goldboot-examples](https://github.com/fossable/goldboot-examples) repo
@@ -211,8 +295,8 @@ can be tweaked to suit your needs. For example:
 ```ron
 ArchLinux(
     arch: Arch(Amd64),
-    minimum_size: MinimumSize("16G"),
-    iso: Iso(
+    minimum_size: MinimumSize("20 GiB"),
+    iso: (
         url: "http://mirrors.edge.kernel.org/archlinux/iso/latest/archlinux-2026.03.01-x86_64.iso",
         checksum: None,
     ),

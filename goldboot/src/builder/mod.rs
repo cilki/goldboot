@@ -15,12 +15,13 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
-use tracing::info;
+use tracing::{info, warn};
 use validator::Validate;
 
 pub mod alloy;
 pub mod config;
 pub mod http;
+pub mod netboot;
 pub mod options;
 pub mod os;
 pub mod ovmf;
@@ -228,6 +229,7 @@ impl Builder {
                     }
                 }
 
+                let mut netboot = None;
                 for (i, path) in qcow_paths.iter().enumerate() {
                     // Discard a snapshotless qcow left behind by a failed run
                     if path.exists() {
@@ -256,7 +258,10 @@ impl Builder {
                         }
                     }
 
-                    self.elements[i].0.build(self)?;
+                    let output = self.elements[i].0.build(self)?;
+                    if netboot.is_none() {
+                        netboot = output.netboot;
+                    }
                 }
 
                 // Combine per-element disks into a single multiboot disk
@@ -295,6 +300,13 @@ impl Builder {
                     .map(|e| ElementHeader::new(e.0.os_name(), e.0.os_name()))
                     .collect::<Result<_>>()?;
 
+                // Multiboot disks have no single boot element, so a netboot
+                // payload would be ambiguous.
+                if netboot.is_some() && self.elements.len() > 1 {
+                    warn!("netboot payloads are not supported for multiboot images; dropping");
+                    netboot = None;
+                }
+
                 ImageHandle::from_qcow(
                     ImageConfig {
                         name: self.name.clone(),
@@ -302,6 +314,7 @@ impl Builder {
                         arch,
                         metadata: element_headers,
                         password,
+                        netboot,
                     },
                     self.qcow.as_ref().unwrap(),
                     &path,

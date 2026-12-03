@@ -21,7 +21,7 @@ use crate::{
     enter, input, wait_screen, wait_screen_rect,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Debian is a Linux distribution composed of free and open-source software and
 /// optionally non-free firmware or software developed by the community-supported
@@ -182,7 +182,7 @@ d-i preseed/late_command string {late_command}
 }
 
 impl BuildImage for Debian {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .vga("cirrus")
             .with_iso(&self.iso)?
@@ -229,7 +229,7 @@ impl BuildImage for Debian {
         // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

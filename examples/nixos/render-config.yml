@@ -1,0 +1,9 @@
+---
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Render configuration.nix from template
+      ansible.builtin.template:
+        src: configuration.nix.j2
+        dest: configuration.nix
+        mode: "0644"

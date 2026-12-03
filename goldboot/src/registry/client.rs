@@ -209,6 +209,11 @@ impl Client {
 
         out.write_all(&blob.digest_table_bytes)?;
         out.write_all(&blob.directory_bytes)?;
+        // The netboot section trails the directory in the original file, so
+        // appending it here reproduces the offsets recorded in the header.
+        if let Some(netboot) = &blob.netboot_bytes {
+            out.write_all(netboot)?;
+        }
         out.flush()?;
         drop(out);
 

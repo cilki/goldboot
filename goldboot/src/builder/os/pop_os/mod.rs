@@ -18,7 +18,7 @@ use crate::{
     enter, input, spacebar, tab, wait, wait_screen_rect,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Pop!\_OS is a Linux distribution developed by System76, based on Ubuntu.
 ///
@@ -66,7 +66,7 @@ pub struct PopOs {
 }
 
 impl BuildImage for PopOs {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             .prepare_ssh()?
@@ -154,7 +154,7 @@ impl BuildImage for PopOs {
         // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

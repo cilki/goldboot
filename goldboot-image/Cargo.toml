@@ -23,6 +23,10 @@ strum = { workspace = true }
 tracing = { workspace = true }
 zstd = { workspace = true }
 
+[features]
+# Expose the synthetic-image test helpers to downstream crates' tests.
+test-fixtures = []
+
 [dev-dependencies]
 tempfile = "3.8.1"
 test-log = { version = "0.2.16", features = ["trace"] }

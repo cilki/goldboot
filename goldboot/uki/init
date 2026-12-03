@@ -1,0 +1,154 @@
+#!/bin/busybox sh
+
+set -e
+
+# Create busybox symlinks (but don't overwrite kmod's modprobe/insmod)
+/bin/busybox --install -s /bin
+
+# Set up library path for kmod
+export LD_LIBRARY_PATH=/lib/xz
+
+# Mount essential filesystems
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+
+# Mount /dev/shm for shared memory (required by wlroots for keymaps)
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+
+# Mount /dev/pts for pseudo-terminals (required by debug shell)
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+
+# Mount EFI variables for Boot####/BootNext manipulation
+# (chain-loading and post-deploy boot entries); no-op on BIOS boots
+modprobe efivarfs || true
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars || true
+
+# Redirect all output to a log
+exec >/init.log 2>&1
+set -x
+
+# Create necessary directories
+mkdir -p /tmp /run /var /etc
+
+# Create minimal passwd for PTY allocation
+echo "root:x:0:0:root:/:/bin/sh" > /etc/passwd
+
+# Load all kernel modules upfront
+modprobe virtio_pci
+modprobe virtio_blk
+modprobe virtio_gpu
+modprobe virtio_input
+# Storage drivers
+modprobe ahci || true
+modprobe sd_mod || true
+modprobe nvme || true
+modprobe usb_storage || true
+# Filesystems
+modprobe nls_cp437
+modprobe nls_iso8859_1
+modprobe vfat
+modprobe ext4
+modprobe btrfs || true
+modprobe xfs || true
+modprobe ntfs3 || true
+modprobe iso9660 || true
+# USB host controllers
+modprobe xhci_pci
+modprobe ehci_pci
+# USB HID
+modprobe hid
+modprobe usbhid
+modprobe hid_generic
+# PS/2 keyboard (most laptop integrated keyboards)
+modprobe i8042 || true
+modprobe atkbd || true
+# I2C HID (newer laptops)
+modprobe i2c_hid || true
+modprobe i2c_hid_acpi || true
+# Input event interface
+modprobe evdev
+# Graphics
+modprobe drm
+modprobe drm_kms_helper
+# Networking - core socket families and ethernet drivers
+modprobe af_packet || true
+for mod in virtio_net e1000 e1000e igb igc tg3 bnxt_en r8169 r8152 8139cp; do
+  modprobe "$mod" || true
+done
+
+# Set up udev directories
+mkdir -p /run/udev
+
+# Compile the udev hardware database (required for input device detection)
+udevadm hwdb --update
+
+# Start udev daemon
+udevd --daemon
+
+# Trigger udev to process devices and wait for them to settle
+udevadm trigger --action=add
+sleep 2
+udevadm settle --timeout=30
+
+# Mount goldboot images to /var/lib/goldboot/images
+mkdir -p /var/lib/goldboot/images
+ls /dev
+for dev in /dev/sd?* /dev/vd?* /dev/hd?* /dev/nvme*; do
+  [ -e "$dev" ] || continue
+  if mount -o ro "$dev" /var/lib/goldboot/images; then
+    # Check for .gb files at root
+    if ls /var/lib/goldboot/images/*.gb; then
+      break
+    fi
+    umount /var/lib/goldboot/images
+  fi
+done
+
+# Set up networking
+ip link set lo up
+
+# Bring up all non-loopback interfaces
+for iface in /sys/class/net/*; do
+  iface=$(basename "$iface")
+  [ "$iface" = "lo" ] && continue
+  ip link set "$iface" up
+done
+
+# Poll for carrier on any interface (some PHYs take several seconds
+# to negotiate) and DHCP on the first one that comes up.
+got_lease=0
+for attempt in $(seq 1 6); do
+  for iface in /sys/class/net/*; do
+    iface=$(basename "$iface")
+    [ "$iface" = "lo" ] && continue
+    carrier=$(cat "/sys/class/net/$iface/carrier" 2>/dev/null || echo 0)
+    [ "$carrier" = "1" ] || continue
+    if udhcpc -i "$iface" -n -q -s /etc/udhcpc.script; then
+      got_lease=1
+      break
+    fi
+  done
+  [ "$got_lease" = "1" ] && break
+  sleep 1
+done
+
+export XDG_RUNTIME_DIR=/tmp/xdg-runtime
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+export WLR_BACKENDS=drm,libinput
+# Bypass udev enumeration — directly specify the DRM device
+export WLR_DRM_DEVICES=/dev/dri/card0
+# Use libseat embedded backend (root-capable, no daemon required)
+export LIBSEAT_BACKEND=builtin
+# Use pixman renderer for the compositor (no GL needed for cage itself)
+export WLR_RENDERER=pixman
+# virtio-gpu-pci has no hardware cursor planes
+export WLR_NO_HARDWARE_CURSORS=1
+# Allow starting without input devices (they may enumerate later)
+export WLR_LIBINPUT_NO_DEVICES=1
+
+exec /sbin/cage -- /sbin/goldboot-launch

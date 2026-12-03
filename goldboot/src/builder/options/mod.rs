@@ -4,6 +4,7 @@ pub mod iso;
 pub mod locale;
 pub mod luks;
 pub mod minimum_size;
+pub mod netboot;
 pub mod ntp;
 pub mod packages;
 pub mod partition_layout;

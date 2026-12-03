@@ -11,8 +11,8 @@ use crate::{
         Builder,
         options::{
             hostname::Hostname, iso::Iso, locale::Locale, luks::Luks, minimum_size::MinimumSize,
-            ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
-            unix_users::UnixUsers,
+            netboot::Netboot, ntp::Ntp, packages::Packages, root_password::RootPassword,
+            timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{OsCategory, QemuBuilder},
     },
@@ -20,7 +20,7 @@ use crate::{
     enter, wait, wait_text_serial,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Produces [Alpine Linux](https://www.alpinelinux.org) images.
 #[goldboot_macros::Os(architectures(Amd64, Arm64), alloy)]
@@ -53,6 +53,10 @@ pub struct AlpineLinux {
     #[serde(default)]
     pub ntp: Ntp,
 
+    /// Capture a netboot payload for PXE booting from a registry
+    #[serde(default)]
+    pub netboot: Netboot,
+
     /// LUKS disk encryption
     pub luks: Option<Luks>,
 
@@ -64,7 +68,7 @@ pub struct AlpineLinux {
 }
 
 impl BuildImage for AlpineLinux {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             // Forward the host SSH port to the installed system's sshd so
@@ -107,7 +111,8 @@ iface eth0 inet dhcp
 			enter!("export DNSOPTS='1.1.1.1'"),
 			enter!(format!("export TIMEZONEOPTS='-z {}'", self.timezone.0)),
 			enter!("export PROXYOPTS='none'"),
-			enter!("export APKREPOSOPTS='-r'"),
+			// First mirror = the official CDN; random mirrors (-r) fail often
+			enter!("export APKREPOSOPTS='-1'"),
 			enter!("export SSHDOPTS='-c openssh'"),
 			enter!(format!("export NTPOPTS='{ntp_opts}'")),
 			enter!(format!("export DISKOPTS='{disk_opts}'")),
@@ -128,6 +133,25 @@ iface eth0 inet dhcp
 
         // Wait for SSH
         let mut ssh = qemu.ssh("root")?;
+
+        // Rebuild the GRUB core image with a filesystem-UUID search prefix.
+        // grub-install embeds a partition-index prefix like
+        // "(,gpt3)/boot/grub", which breaks when the multiboot merge
+        // renumbers partitions; searching by UUID is index-independent.
+        let code = ssh.exec(
+            r#"set -e
+ROOT_DEV=$(awk '$2=="/"{print $1}' /proc/mounts)
+ROOT_UUID=$(blkid "$ROOT_DEV" | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
+ESP=$(awk '$3=="vfat"{print $2; exit}' /proc/mounts)
+[ -n "$ESP" ] || { mount -a; ESP=$(awk '$3=="vfat"{print $2; exit}' /proc/mounts); }
+printf 'search.fs_uuid %s root\nset prefix=($root)/boot/grub\n' "$ROOT_UUID" > /tmp/load.cfg
+grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.efi" \
+    disk part_gpt fat ext2 search search_fs_uuid normal configfile linux echo test sleep
+[ ! -f "$ESP/EFI/boot/bootx64.efi" ] || cp "$ESP/EFI/alpine/grubx64.efi" "$ESP/EFI/boot/bootx64.efi""#,
+        )?;
+        if code != 0 {
+            anyhow::bail!("Failed to rebuild GRUB core image (exit code {code})");
+        }
 
         // Install extra packages
         if let Some(packages) = &self.packages {
@@ -150,10 +174,17 @@ iface eth0 inet dhcp
             }
         }
 
+        // Capture the netboot payload from the installed system
+        let netboot = if self.netboot.0 {
+            Some(crate::builder::netboot::collect(&mut ssh)?)
+        } else {
+            None
+        };
+
         // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput { netboot })
     }
 }
 

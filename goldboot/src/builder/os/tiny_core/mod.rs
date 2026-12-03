@@ -18,7 +18,7 @@ use crate::{
     enter, wait, wait_screen_rect,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images.
 ///
@@ -49,7 +49,7 @@ pub struct TinyCore {
 }
 
 impl BuildImage for TinyCore {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             .prepare_ssh()?
@@ -115,7 +115,7 @@ impl BuildImage for TinyCore {
         // Shutdown
         ssh.shutdown("sudo poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

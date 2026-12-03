@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use strum::{Display, EnumIter};
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 pub mod qcow;
 
@@ -23,7 +23,8 @@ impl ReadSeek for Cursor<Vec<u8>> {}
 
 /// Supported system architectures for goldboot images.
 #[derive(
-    BinRead, BinWrite, Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, EnumIter, Display,
+    BinRead, BinWrite, Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Hash, EnumIter,
+    Display,
 )]
 #[brw(repr(u8))]
 pub enum ImageArch {
@@ -384,7 +385,7 @@ impl ElementHeader {
 #[brw(magic = b"\xc0\x1d\xb0\x01", big)]
 pub struct PrimaryHeader {
     /// Format version
-    #[br(assert(version == 2))]
+    #[br(assert(version == 2 || version == 3))]
     pub version: u8,
 
     /// Total size of all blocks combined in bytes
@@ -434,6 +435,16 @@ pub struct PrimaryHeader {
 
     /// The size of the directory in bytes
     pub directory_size: u32,
+
+    /// Byte offset of the optional netboot section (format v3+; 0 = absent).
+    /// `Option` so v2 headers round-trip byte-identically: binrw skips the
+    /// field on read for v2 and writes nothing for `None`.
+    #[br(if(version >= 3))]
+    pub netboot_offset: Option<u64>,
+
+    /// Size in bytes of the optional netboot section (format v3+; 0 = absent).
+    #[br(if(version >= 3))]
+    pub netboot_size: Option<u64>,
 }
 
 impl PrimaryHeader {
@@ -466,6 +477,18 @@ impl PrimaryHeader {
     pub fn read_from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(bytes);
         Ok(cursor.read_be()?)
+    }
+
+    /// Byte range `(offset, size)` of the netboot section, or `None` if the
+    /// image has none (v2 image, or v3 built without netboot data).
+    pub fn netboot_region(&self) -> Option<(u64, u64)> {
+        let offset = self.netboot_offset.unwrap_or(0);
+        let size = self.netboot_size.unwrap_or(0);
+        if offset == 0 || size == 0 {
+            None
+        } else {
+            Some((offset, size))
+        }
     }
 }
 
@@ -563,6 +586,76 @@ pub struct Cluster {
     pub data: Vec<u8>,
 }
 
+/// Optional trailing section holding everything needed to netboot the image:
+/// the kernel, initrd, and kernel command line captured from the installed
+/// system during the build. Stored after the directory, always plaintext
+/// (netboot data is only written for unencrypted images), with kernel and
+/// initrd zstd-compressed individually.
+#[derive(BinRead, BinWrite, Debug, Eq, PartialEq, Clone)]
+#[brw(magic = b"GBNB", big)]
+pub struct NetbootSection {
+    /// Length of the cmdline field in bytes
+    pub cmdline_length: u16,
+
+    /// Kernel command line (UTF-8)
+    #[br(count = cmdline_length)]
+    pub cmdline: Vec<u8>,
+
+    /// Size of the compressed kernel in bytes
+    pub kernel_size: u32,
+
+    /// zstd-compressed kernel image
+    #[br(count = kernel_size)]
+    pub kernel: Vec<u8>,
+
+    /// Size of the compressed initrd in bytes
+    pub initrd_size: u32,
+
+    /// zstd-compressed initrd
+    #[br(count = initrd_size)]
+    pub initrd: Vec<u8>,
+}
+
+/// Decompressed netboot payload: what goes in (from the build) and comes out
+/// (to the PXE server) of a [`NetbootSection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetbootAssets {
+    /// Raw kernel image (e.g. bzImage)
+    pub kernel: Vec<u8>,
+
+    /// Raw initrd/initramfs image
+    pub initrd: Vec<u8>,
+
+    /// Kernel command line
+    pub cmdline: String,
+}
+
+impl NetbootSection {
+    /// Compress assets into their on-disk section form.
+    pub fn from_assets(assets: &NetbootAssets) -> Result<Self> {
+        let kernel = zstd::encode_all(Cursor::new(assets.kernel.as_slice()), 0)?;
+        let initrd = zstd::encode_all(Cursor::new(assets.initrd.as_slice()), 0)?;
+        Ok(Self {
+            cmdline_length: u16::try_from(assets.cmdline.len())
+                .context("kernel cmdline too long")?,
+            cmdline: assets.cmdline.as_bytes().to_vec(),
+            kernel_size: u32::try_from(kernel.len()).context("kernel too large")?,
+            kernel,
+            initrd_size: u32::try_from(initrd.len()).context("initrd too large")?,
+            initrd,
+        })
+    }
+
+    /// Decompress the section back into usable assets.
+    pub fn into_assets(self) -> Result<NetbootAssets> {
+        Ok(NetbootAssets {
+            kernel: zstd::decode_all(Cursor::new(self.kernel))?,
+            initrd: zstd::decode_all(Cursor::new(self.initrd))?,
+            cmdline: String::from_utf8_lossy(&self.cmdline).into_owned(),
+        })
+    }
+}
+
 /// Build an encryption key from the given password.
 fn new_key(password: String) -> Aes256Gcm {
     let hash: [u8; 32] = Sha256::new()
@@ -619,6 +712,12 @@ fn decode_cluster(
 pub const MANIFEST_MAGIC: &[u8; 4] = b"GBMF";
 pub const MANIFEST_VERSION: u8 = 1;
 pub const MANIFEST_FLAG_HEADERS_ENCRYPTED: u8 = 0x01;
+pub const MANIFEST_FLAG_HAS_NETBOOT: u8 = 0x02;
+
+/// Size cap for the four metadata sections in a manifest blob.
+const MANIFEST_SECTION_CAP: usize = 32 * 1024 * 1024;
+/// Size cap for the netboot section (carries a compressed kernel + initrd).
+const NETBOOT_SECTION_CAP: usize = 1024 * 1024 * 1024;
 
 /// Parsed manifest in raw byte form: each section is the bytes as they
 /// appear on disk (encrypted if the source `.gb` is encrypted). Decrypted
@@ -629,6 +728,10 @@ pub struct ManifestBlob {
     pub protected_bytes: Vec<u8>,
     pub directory_bytes: Vec<u8>,
     pub digest_table_bytes: Vec<u8>,
+    /// Raw netboot section bytes (always plaintext), present when the image
+    /// carries netboot data. Written as an optional fifth section; parsers
+    /// that predate it stop after four sections and ignore it.
+    pub netboot_bytes: Option<Vec<u8>>,
 }
 
 impl ManifestBlob {
@@ -645,17 +748,24 @@ impl ManifestBlob {
             bail!("unsupported manifest version: {}", hdr[0]);
         }
         let headers_encrypted = hdr[1] & MANIFEST_FLAG_HEADERS_ENCRYPTED != 0;
+        let has_netboot = hdr[1] & MANIFEST_FLAG_HAS_NETBOOT != 0;
 
-        let primary_bytes = read_length_prefixed(reader)?;
-        let protected_bytes = read_length_prefixed(reader)?;
-        let directory_bytes = read_length_prefixed(reader)?;
-        let digest_table_bytes = read_length_prefixed(reader)?;
+        let primary_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
+        let protected_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
+        let directory_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
+        let digest_table_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
+        let netboot_bytes = if has_netboot {
+            Some(read_length_prefixed(reader, NETBOOT_SECTION_CAP)?)
+        } else {
+            None
+        };
         Ok(Self {
             headers_encrypted,
             primary_bytes,
             protected_bytes,
             directory_bytes,
             digest_table_bytes,
+            netboot_bytes,
         })
     }
 
@@ -664,26 +774,32 @@ impl ManifestBlob {
         let mut out = Vec::new();
         out.extend_from_slice(MANIFEST_MAGIC);
         out.push(MANIFEST_VERSION);
-        out.push(if self.headers_encrypted {
-            MANIFEST_FLAG_HEADERS_ENCRYPTED
-        } else {
-            0
-        });
+        let mut flags = 0u8;
+        if self.headers_encrypted {
+            flags |= MANIFEST_FLAG_HEADERS_ENCRYPTED;
+        }
+        if self.netboot_bytes.is_some() {
+            flags |= MANIFEST_FLAG_HAS_NETBOOT;
+        }
+        out.push(flags);
         out.extend_from_slice(&[0u8; 2]); // reserved
         write_length_prefixed(&mut out, &self.primary_bytes);
         write_length_prefixed(&mut out, &self.protected_bytes);
         write_length_prefixed(&mut out, &self.directory_bytes);
         write_length_prefixed(&mut out, &self.digest_table_bytes);
+        if let Some(netboot) = &self.netboot_bytes {
+            write_length_prefixed(&mut out, netboot);
+        }
         out
     }
 }
 
-fn read_length_prefixed<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+fn read_length_prefixed<R: Read>(reader: &mut R, cap: usize) -> Result<Vec<u8>> {
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes)?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > 32 * 1024 * 1024 {
-        bail!("manifest section length {} exceeds 32 MiB cap", len);
+    if len > cap {
+        bail!("manifest section length {} exceeds {} byte cap", len, cap);
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
@@ -805,6 +921,10 @@ pub struct ImageConfig {
 
     /// Optional password; when set, the header and clusters are encrypted.
     pub password: Option<String>,
+
+    /// Optional netboot payload captured during the build. Only written for
+    /// unencrypted images (netboot serving requires plaintext access).
+    pub netboot: Option<NetbootAssets>,
 }
 
 impl ImageHandle {
@@ -962,6 +1082,16 @@ impl ImageHandle {
         file.seek(SeekFrom::Start(self.primary_header.directory_offset))?;
         file.read_exact(&mut directory_bytes)?;
 
+        let netboot_bytes = match self.primary_header.netboot_region() {
+            Some((offset, size)) => {
+                let mut buf = vec![0u8; size as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut buf)?;
+                Some(buf)
+            }
+            None => None,
+        };
+
         Ok(ManifestBlob {
             headers_encrypted: matches!(
                 self.primary_header.encryption_type,
@@ -971,7 +1101,42 @@ impl ImageHandle {
             protected_bytes,
             directory_bytes,
             digest_table_bytes,
+            netboot_bytes,
         })
+    }
+
+    /// Read and decompress the image's netboot payload, if any. Returns
+    /// `None` for images without one; a present-but-unreadable section
+    /// (e.g. truncated by a client that predates the format) is also
+    /// treated as absent, with a warning.
+    pub fn read_netboot(&self) -> Result<Option<NetbootAssets>> {
+        let (offset, size) = match self.primary_header.netboot_region() {
+            Some(region) => region,
+            None => return Ok(None),
+        };
+        if size > NETBOOT_SECTION_CAP as u64 {
+            warn!(size, "netboot section exceeds size cap; ignoring");
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let file_len = file.metadata()?.len();
+        if offset.checked_add(size).is_none_or(|end| end > file_len) {
+            warn!(
+                offset,
+                size, "netboot section extends past end of file; ignoring"
+            );
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size as usize];
+        file.read_exact(&mut buf)?;
+        match Cursor::new(buf).read_be::<NetbootSection>() {
+            Ok(section) => Ok(Some(section.into_assets()?)),
+            Err(e) => {
+                warn!(error = %e, "invalid netboot section; ignoring");
+                Ok(None)
+            }
+        }
     }
 
     /// Compute the byte range `[start, end)` within the underlying `.gb`
@@ -1370,6 +1535,7 @@ impl ImageHandle {
             arch,
             metadata,
             password,
+            netboot,
         } = config;
 
         info!(qcow = ?source, "Converting qcow image to goldboot image");
@@ -1407,7 +1573,7 @@ impl ImageHandle {
         // Prepare primary header (content_id starts as zeros and is patched
         // in after the cluster region is written).
         let mut primary_header = PrimaryHeader {
-            version: 2,
+            version: 3,
             arch,
             size: source.header.size, // TODO this is aligned to the cluster size?
             directory_nonce: {
@@ -1430,6 +1596,8 @@ impl ImageHandle {
             tag_length: u8::try_from(tag_bytes.len()).context("tag too long")?,
             tag: tag_bytes,
             content_id: [0u8; 32],
+            netboot_offset: Some(0),
+            netboot_size: Some(0),
         };
 
         // Prepare protected header
@@ -1654,6 +1822,20 @@ impl ImageHandle {
             dest_file.write_all(&directory_bytes)?;
         }
 
+        // Append the netboot section, if any. Always plaintext, so it is
+        // skipped (with a warning) for encrypted images.
+        if let Some(assets) = &netboot {
+            if password.is_some() {
+                warn!("netboot data cannot be stored in an encrypted image; skipping");
+            } else {
+                let section = NetbootSection::from_assets(assets)?;
+                let offset = dest_file.stream_position()?;
+                section.write(&mut dest_file)?;
+                primary_header.netboot_offset = Some(offset);
+                primary_header.netboot_size = Some(dest_file.stream_position()? - offset);
+            }
+        }
+
         // Write the completed primary header
         dest_file.seek(SeekFrom::Start(0))?;
         primary_header.write(&mut dest_file)?;
@@ -1670,27 +1852,41 @@ impl ImageHandle {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-pub(crate) mod test_support {
+/// Test helpers. Also compiled into the library when the `test-fixtures`
+/// feature is enabled so downstream crates (e.g. the registry's integration
+/// tests) can build deterministic fixture images.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_support {
     use super::*;
     use rand::Rng;
 
     /// Build a synthetic .gb image from a list of raw blocks, deduplicating by
     /// content hash so duplicate blocks share a cluster (and thus a nonce).
-    /// Encryption + zstd compression always on. Used to deterministically
-    /// exercise the dedup/nonce code paths without depending on qemu-img.
-    pub(crate) fn build_synthetic_image(
+    /// Clusters are always zstd-compressed; headers and clusters are encrypted
+    /// when a password is given. Used to deterministically exercise the
+    /// dedup/nonce code paths without depending on qemu-img.
+    pub fn build_synthetic_image(
         path: &Path,
         blocks: &[Vec<u8>],
         block_size: u32,
-        password: &str,
+        password: Option<&str>,
+        netboot: Option<&NetbootAssets>,
     ) -> Result<()> {
-        let header_cipher = new_key(password.to_string());
+        let encrypted = password.is_some();
+        let header_cipher = new_key(password.unwrap_or("").to_string());
         let mut rng = rand::rng();
+
+        // Encrypt with the header cipher, or pass through for unencrypted
+        // images (mirroring how from_qcow treats each metadata section).
+        let seal = |plain: Vec<u8>, nonce: &[u8; 12], label: &str| -> Result<Vec<u8>> {
+            if encrypted {
+                header_cipher
+                    .encrypt(Nonce::from_slice(nonce), plain.as_slice())
+                    .map_err(|e| anyhow::anyhow!("encrypt {label}: {e}"))
+            } else {
+                Ok(plain)
+            }
+        };
 
         // Compute digests and figure out unique clusters (first-seen order)
         let mut unique_block_data: Vec<Vec<u8>> = Vec::new();
@@ -1715,13 +1911,17 @@ pub(crate) mod test_support {
         let total_size: u64 = blocks.iter().map(|b| b.len() as u64).sum();
 
         // Build per-cluster nonces and the cluster encryption key
-        let nonce_table: Vec<[u8; 12]> = (0..unique_cluster_count)
-            .map(|_| {
-                let mut b = [0u8; 12];
-                rng.fill_bytes(&mut b);
-                b
-            })
-            .collect();
+        let nonce_table: Vec<[u8; 12]> = if encrypted {
+            (0..unique_cluster_count)
+                .map(|_| {
+                    let mut b = [0u8; 12];
+                    rng.fill_bytes(&mut b);
+                    b
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let mut cluster_key = [0u8; 32];
         rng.fill_bytes(&mut cluster_key);
         let cluster_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&cluster_key));
@@ -1730,12 +1930,15 @@ pub(crate) mod test_support {
             block_size,
             cluster_count: unique_cluster_count as u32,
             cluster_compression: ClusterCompressionType::Zstd,
-            cluster_encryption: ClusterEncryptionType::Aes256,
+            cluster_encryption: if encrypted {
+                ClusterEncryptionType::Aes256
+            } else {
+                ClusterEncryptionType::None
+            },
             nonce_table: nonce_table.clone(),
             cluster_key,
         };
 
-        // Encode the protected header (will be encrypted)
         let mut protected_bytes = Cursor::new(Vec::new());
         protected_header.write(&mut protected_bytes)?;
         let protected_nonce = {
@@ -1743,12 +1946,7 @@ pub(crate) mod test_support {
             rng.fill_bytes(&mut b);
             b
         };
-        let protected_enc = header_cipher
-            .encrypt(
-                Nonce::from_slice(&protected_nonce),
-                protected_bytes.into_inner().as_slice(),
-            )
-            .map_err(|e| anyhow::anyhow!("encrypt protected: {e}"))?;
+        let protected_enc = seal(protected_bytes.into_inner(), &protected_nonce, "protected")?;
 
         let directory_nonce = {
             let mut b = [0u8; 12];
@@ -1764,10 +1962,14 @@ pub(crate) mod test_support {
         // Build a placeholder primary header so we can compute its serialised
         // length (the cluster region starts immediately after).
         let mut primary_header = PrimaryHeader {
-            version: 2,
+            version: 3,
             size: total_size,
             timestamp: 0,
-            encryption_type: HeaderEncryptionType::Aes256,
+            encryption_type: if encrypted {
+                HeaderEncryptionType::Aes256
+            } else {
+                HeaderEncryptionType::None
+            },
             element_count: 1,
             elements: vec![ElementHeader::new("test", "synthetic")?],
             arch: ImageArch::Amd64,
@@ -1779,6 +1981,8 @@ pub(crate) mod test_support {
             directory_nonce,
             directory_offset: 0,
             directory_size: 0,
+            netboot_offset: Some(0),
+            netboot_size: Some(0),
         };
 
         // Write the file
@@ -1795,12 +1999,16 @@ pub(crate) mod test_support {
             cluster_offsets.push(off);
 
             let compressed = zstd::encode_all(Cursor::new(block_data.as_slice()), 0)?;
-            let encrypted = cluster_cipher
-                .encrypt(Nonce::from_slice(&nonce_table[i]), compressed.as_slice())
-                .map_err(|e| anyhow::anyhow!("encrypt cluster: {e}"))?;
+            let data = if encrypted {
+                cluster_cipher
+                    .encrypt(Nonce::from_slice(&nonce_table[i]), compressed.as_slice())
+                    .map_err(|e| anyhow::anyhow!("encrypt cluster: {e}"))?
+            } else {
+                compressed
+            };
             let cluster = Cluster {
-                size: encrypted.len() as u32,
-                data: encrypted,
+                size: data.len() as u32,
+                data,
             };
             cluster.write(&mut dest)?;
             content_hasher.update(cluster.size.to_be_bytes());
@@ -1822,12 +2030,7 @@ pub(crate) mod test_support {
         };
         let mut digest_bytes = Cursor::new(Vec::new());
         digest_table.write(&mut digest_bytes)?;
-        let digest_enc = header_cipher
-            .encrypt(
-                Nonce::from_slice(&digest_table_nonce),
-                digest_bytes.into_inner().as_slice(),
-            )
-            .map_err(|e| anyhow::anyhow!("encrypt digest_table: {e}"))?;
+        let digest_enc = seal(digest_bytes.into_inner(), &digest_table_nonce, "digest_table")?;
 
         let digest_table_offset = dest.stream_position()?;
         dest.write_all(&digest_enc)?;
@@ -1842,15 +2045,21 @@ pub(crate) mod test_support {
         };
         let mut dir_bytes = Cursor::new(Vec::new());
         directory.write(&mut dir_bytes)?;
-        let dir_enc = header_cipher
-            .encrypt(
-                Nonce::from_slice(&directory_nonce),
-                dir_bytes.into_inner().as_slice(),
-            )
-            .map_err(|e| anyhow::anyhow!("encrypt directory: {e}"))?;
+        let dir_enc = seal(dir_bytes.into_inner(), &directory_nonce, "directory")?;
 
         let directory_offset = dest.stream_position()?;
         dest.write_all(&dir_enc)?;
+
+        // Append the netboot section (plaintext only, like from_qcow)
+        if let Some(assets) = netboot {
+            if !encrypted {
+                let section = NetbootSection::from_assets(assets)?;
+                let offset = dest.stream_position()?;
+                section.write(&mut dest)?;
+                primary_header.netboot_offset = Some(offset);
+                primary_header.netboot_size = Some(dest.stream_position()? - offset);
+            }
+        }
 
         // Patch the primary header's directory_offset/size
         primary_header.directory_offset = directory_offset;
@@ -1883,7 +2092,7 @@ mod tests {
         let block_b = vec![0xBBu8; block_size as usize];
         let blocks = vec![block_a.clone(), block_b.clone(), block_a.clone()];
 
-        build_synthetic_image(&img_path, &blocks, block_size, "test")?;
+        build_synthetic_image(&img_path, &blocks, block_size, Some("test"), None)?;
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("test".to_string()))?;
@@ -1923,7 +2132,7 @@ mod tests {
             block_a.clone(),
         ];
 
-        build_synthetic_image(&img_path, &blocks, block_size, "pw")?;
+        build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
 
         // Load the image normally so we have the parsed headers
         let mut handle = ImageHandle::open(&img_path)?;
@@ -1974,7 +2183,7 @@ mod tests {
         let img_path = dir.path().join("image.gb");
         let block_size: u32 = 4096;
         let blocks = vec![vec![0x33u8; block_size as usize]];
-        build_synthetic_image(&img_path, &blocks, block_size, "pw")?;
+        build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("pw".to_string()))?;
@@ -2105,7 +2314,7 @@ mod tests {
             vec![0xEEu8; block_size as usize],
             vec![0xFFu8; block_size as usize],
         ];
-        build_synthetic_image(&img_path, &blocks, block_size, "pw")?;
+        build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("pw".to_string()))?;
@@ -2137,7 +2346,7 @@ mod tests {
             block_a.clone(),
         ];
 
-        build_synthetic_image(&img_path, &blocks, block_size, "secret")?;
+        build_synthetic_image(&img_path, &blocks, block_size, Some("secret"), None)?;
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("secret".to_string()))?;
@@ -2153,6 +2362,145 @@ mod tests {
             all_verified.get(),
             "all blocks must verify after a fresh write"
         );
+        Ok(())
+    }
+
+    /// Unencrypted images must round-trip through open/load(None)/write.
+    #[test]
+    fn write_unencrypted_round_trip() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+
+        let block_size: u32 = 4096;
+        let block_a = vec![0x44u8; block_size as usize];
+        let block_b = vec![0x55u8; block_size as usize];
+        let blocks = vec![block_a.clone(), block_b.clone(), block_a.clone()];
+
+        build_synthetic_image(&img_path, &blocks, block_size, None, None)?;
+
+        let mut handle = ImageHandle::open(&img_path)?;
+        assert!(handle.directory.is_some(), "unencrypted open loads directory");
+        handle.load(None)?;
+        handle.write(&dest_path, false, |_, _| {})?;
+
+        let mut actual = Vec::new();
+        File::open(&dest_path)?.read_to_end(&mut actual)?;
+        let mut expected = Vec::new();
+        for b in &blocks {
+            expected.extend_from_slice(b);
+        }
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    fn sample_netboot() -> NetbootAssets {
+        NetbootAssets {
+            kernel: b"KERNEL-MARKER-BYTES".repeat(100),
+            initrd: b"INITRD-MARKER-BYTES".repeat(200),
+            cmdline: "root=UUID=1234 rw quiet".to_string(),
+        }
+    }
+
+    /// A netboot payload written at build time must come back identical
+    /// through read_netboot, and must not affect the disk contents.
+    #[test]
+    fn netboot_section_round_trip() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let block_size: u32 = 4096;
+        let blocks = vec![vec![0x66u8; block_size as usize]];
+        let assets = sample_netboot();
+
+        build_synthetic_image(&img_path, &blocks, block_size, None, Some(&assets))?;
+
+        let handle = ImageHandle::open(&img_path)?;
+        assert_eq!(handle.primary_header.version, 3);
+        assert!(handle.primary_header.netboot_region().is_some());
+        let read_back = handle.read_netboot()?.expect("netboot section present");
+        assert_eq!(read_back, assets);
+
+        // Absent for images built without one
+        let plain_path = dir.path().join("plain.gb");
+        build_synthetic_image(&plain_path, &blocks, block_size, None, None)?;
+        let plain = ImageHandle::open(&plain_path)?;
+        assert!(plain.primary_header.netboot_region().is_none());
+        assert!(plain.read_netboot()?.is_none());
+        Ok(())
+    }
+
+    /// The manifest blob must carry the netboot section (flagged, fifth
+    /// section) and round-trip through write_to/read_from.
+    #[test]
+    fn manifest_blob_carries_netboot() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let block_size: u32 = 4096;
+        let blocks = vec![vec![0x77u8; block_size as usize]];
+        let assets = sample_netboot();
+
+        build_synthetic_image(&img_path, &blocks, block_size, None, Some(&assets))?;
+
+        let handle = ImageHandle::open(&img_path)?;
+        let blob = handle.read_manifest_blob()?;
+        assert!(blob.netboot_bytes.is_some());
+
+        let bytes = blob.write_to();
+        let parsed = ManifestBlob::read_from(&mut Cursor::new(&bytes))?;
+        assert_eq!(parsed.netboot_bytes, blob.netboot_bytes);
+
+        // The section parses back to the original assets
+        let section: NetbootSection =
+            Cursor::new(parsed.netboot_bytes.unwrap()).read_be()?;
+        assert_eq!(section.into_assets()?, assets);
+        Ok(())
+    }
+
+    /// v2 headers (no netboot fields) must round-trip byte-identically —
+    /// the whole codebase computes offsets by re-serialising the header,
+    /// so a parsed v2 header must not grow v3 fields on write.
+    #[test]
+    fn v2_primary_header_round_trips_byte_identically() -> Result<()> {
+        let header = PrimaryHeader {
+            version: 2,
+            size: 8192,
+            timestamp: 0,
+            encryption_type: HeaderEncryptionType::None,
+            element_count: 0,
+            elements: vec![],
+            arch: ImageArch::Amd64,
+            name_length: 1,
+            name: b"a".to_vec(),
+            tag_length: 1,
+            tag: b"b".to_vec(),
+            content_id: [0u8; 32],
+            directory_nonce: [0u8; 12],
+            directory_offset: 0,
+            directory_size: 0,
+            netboot_offset: None,
+            netboot_size: None,
+        };
+        let mut v2_bytes = Cursor::new(Vec::new());
+        header.write(&mut v2_bytes)?;
+        let v2_bytes = v2_bytes.into_inner();
+
+        let parsed: PrimaryHeader = Cursor::new(&v2_bytes).read_be()?;
+        assert_eq!(parsed.version, 2);
+        assert_eq!(parsed.netboot_offset, None);
+        assert_eq!(parsed.netboot_region(), None);
+
+        let mut reserialized = Cursor::new(Vec::new());
+        parsed.write(&mut reserialized)?;
+        assert_eq!(reserialized.into_inner(), v2_bytes);
+
+        // And a v3 header is exactly 16 bytes longer
+        let mut v3 = header;
+        v3.version = 3;
+        v3.netboot_offset = Some(0);
+        v3.netboot_size = Some(0);
+        let mut v3_bytes = Cursor::new(Vec::new());
+        v3.write(&mut v3_bytes)?;
+        assert_eq!(v3_bytes.into_inner().len(), v2_bytes.len() + 16);
         Ok(())
     }
 }

@@ -1,0 +1,31 @@
+#!/bin/busybox sh
+[ -n "$1" ] || exit 1
+
+RESOLV_CONF="/etc/resolv.conf"
+
+case "$1" in
+  deconfig)
+    ifconfig "$interface" 0.0.0.0
+    ;;
+  renew|bound)
+    NETMASK=""
+    [ -n "$subnet" ] && NETMASK="netmask $subnet"
+    BROADCAST="broadcast +"
+    [ -n "$broadcast" ] && BROADCAST="broadcast $broadcast"
+    ifconfig "$interface" "$ip" $NETMASK $BROADCAST
+
+    if [ -n "$router" ]; then
+      while route del default gw 0.0.0.0 dev "$interface" 2>/dev/null; do :; done
+      for r in $router; do
+        route add default gw "$r" dev "$interface"
+      done
+    fi
+
+    : > "$RESOLV_CONF"
+    [ -n "$domain" ] && echo "search $domain" >> "$RESOLV_CONF"
+    for ns in $dns; do
+      echo "nameserver $ns" >> "$RESOLV_CONF"
+    done
+    ;;
+esac
+exit 0

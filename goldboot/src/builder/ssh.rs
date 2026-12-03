@@ -149,6 +149,48 @@ impl SshConnection {
         Ok(exit)
     }
 
+    /// Download a file from the VM.
+    pub fn download(&self, path: &str) -> Result<Vec<u8>> {
+        debug!(path, "Downloading file with scp");
+        let (mut channel, stat) = self.session.scp_recv(Path::new(path))?;
+
+        let mut contents = Vec::with_capacity(stat.size().try_into()?);
+        (&mut channel).take(stat.size()).read_to_end(&mut contents)?;
+        if contents.len() as u64 != stat.size() {
+            bail!(
+                "short scp read for {path}: expected {} bytes, got {}",
+                stat.size(),
+                contents.len()
+            );
+        }
+
+        channel.send_eof()?;
+        channel.wait_eof()?;
+        channel.close()?;
+        channel.wait_close()?;
+
+        Ok(contents)
+    }
+
+    /// Run a command on the VM and return its trimmed stdout. Unlike
+    /// [`Self::exec`], a non-zero exit code is an error.
+    pub fn exec_capture(&mut self, cmdline: &str) -> Result<String> {
+        debug!(cmdline, "Executing command over ssh (capturing stdout)");
+
+        let mut channel = self.session.channel_session()?;
+        channel.exec(cmdline)?;
+
+        let mut stdout = String::new();
+        channel.read_to_string(&mut stdout)?;
+
+        channel.wait_close()?;
+        let exit = channel.exit_status()?;
+        if exit != 0 {
+            bail!("command '{cmdline}' exited with code {exit}");
+        }
+        Ok(stdout.trim().to_string())
+    }
+
     pub fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
         debug!(bytes = source.len(), dest, "Uploading file with scp");
         let mut channel =

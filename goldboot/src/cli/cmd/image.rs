@@ -160,6 +160,13 @@ fn info(reference: String) -> ExitCode {
     );
     println!("Arch:        {:?}", image.primary_header.arch);
     println!("Encryption:  {:?}", image.primary_header.encryption_type);
+    println!(
+        "Netboot:     {}",
+        match image.primary_header.netboot_region() {
+            Some((_, size)) => format!("yes ({})", size.bytes()),
+            None => "no".to_string(),
+        }
+    );
     println!("Elements:    {}", image.primary_header.element_count);
     for (i, element) in image.primary_header.elements.iter().enumerate() {
         println!("  [{}] os={} name={}", i, element.os(), element.name());

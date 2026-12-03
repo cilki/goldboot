@@ -1,0 +1,31 @@
+{ config, lib, pkgs, ... }:
+
+{
+  boot.loader.systemd-boot.enable = true;
+  boot.loader.efi.canTouchEfiVariables = true;
+
+  fileSystems."/" = {
+    device = "/dev/disk/by-label/nixos";
+    fsType = "ext4";
+  };
+
+  fileSystems."/boot" = {
+    device = "/dev/disk/by-label/boot";
+    fsType = "vfat";
+  };
+
+  networking.hostName = "{{ hostname }}";
+
+  users.users.root.initialPassword = "nixos";
+
+  services.openssh = {
+    enable = true;
+    settings.PermitRootLogin = "yes";
+  };
+
+  environment.systemPackages = with pkgs; [
+    python3
+  ];
+
+  system.stateVersion = "24.11";
+}

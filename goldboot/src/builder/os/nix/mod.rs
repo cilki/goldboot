@@ -20,7 +20,7 @@ use crate::{
     enter, wait, wait_text_ocr,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// NixOS is a free and open source Linux distribution based on the Nix package
 /// manager. NixOS uses an immutable design and an atomic update model. Its use
@@ -61,7 +61,7 @@ pub struct Nix {
 }
 
 impl BuildImage for Nix {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let has_post_steps = !self.post_steps.is_empty();
 
         // TODO enable serial instead of VNC
@@ -126,7 +126,7 @@ impl BuildImage for Nix {
         }
 
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

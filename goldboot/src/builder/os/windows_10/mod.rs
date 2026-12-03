@@ -19,7 +19,7 @@ use crate::{
     enter, wait,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Windows 10 is a major release of Microsoft's Windows NT operating system.
 ///
@@ -220,7 +220,7 @@ impl Windows10 {
 }
 
 impl BuildImage for Windows10 {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let unattended_xml = self.generate_unattend()?;
         debug!(xml = unattended_xml, "Generated Autounattend.xml");
 
@@ -246,7 +246,7 @@ impl BuildImage for Windows10 {
         // Shutdown
         // ssh.shutdown("shutdown /s /t 0 /f /d p:4:1")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

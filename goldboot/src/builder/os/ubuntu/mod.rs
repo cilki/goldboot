@@ -21,7 +21,7 @@ use crate::{
     enter, wait_screen_rect,
 };
 
-use super::BuildImage;
+use super::{BuildImage, BuildOutput};
 
 /// Ubuntu is a Linux distribution derived from Debian and composed mostly of
 /// free and open-source software.
@@ -156,7 +156,7 @@ autoinstall:
 }
 
 impl BuildImage for Ubuntu {
-    fn build(&self, worker: &Builder) -> Result<()> {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             .prepare_ssh()?
@@ -190,7 +190,7 @@ impl BuildImage for Ubuntu {
         // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
-        Ok(())
+        Ok(BuildOutput::default())
     }
 }
 

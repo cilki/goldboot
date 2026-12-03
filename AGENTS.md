@@ -39,18 +39,17 @@
 > move toward a MVP and then a stable 1.0 release afterwards. This roadmap
 > outlines our overall requirements in no particular order.
 
-- [x] Rename "Provisioners" to "PostSteps" (split into `PreStep`/`PostStep` in
-  `builder/steps/`)
-- [x] Get ansible PostStep working again
-  - PostSteps run over SSH after the initial build has completed (see the
-    `nix` builder for the reference wiring)
 - [x] Create "PreStep" facility that allows the context directory to be
-  customized before build (pre-steps run against an ephemeral copy of the
-  context directory — the "effective context dir" — so they're free to make
-  changes; the `AnsibleLocal` PreStep renders config templates there)
-  - TODO: replace the context-dir copy with an overlayfs mount (behind the
-    same `effective_context_dir` abstraction) to avoid copying large contexts
+      customized before build (pre-steps run against an ephemeral copy of the
+      context directory — the "effective context dir" — so they're free to make
+      changes; the `AnsibleLocal` PreStep renders config templates there)
+  - TODO: replace the context-dir copy with an overlayfs mount (behind the same
+    `effective_context_dir` abstraction) to avoid copying large contexts
   - TODO: convert ISO (install media) download to a "built in" PreStep?
 - Figure out how to package goldboot.efi so it's available to `goldboot install`
 - Finish remaining builders
 - Finish multiboot builds
+- "Vault" to store encrypted secrets directly inline in `goldboot.ron`
+  - `goldboot vault` subcommand to add, list, or decrypt entries
+  - optionally more than one to select among prod/dev?
+- Make it so agents can drive the install process

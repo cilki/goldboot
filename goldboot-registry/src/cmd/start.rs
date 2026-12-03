@@ -1,21 +1,28 @@
-//! `start` command — serve the HTTP API.
+//! `start` command — serve the HTTP API (and optionally PXE/TFTP).
 //!
-//! The server intentionally does not terminate TLS or perform any
+//! The HTTP server intentionally does not terminate TLS or perform any
 //! authentication. Operators are expected to put nginx (or another reverse
-//! proxy) in front of it to handle both. See the project README.
+//! proxy) in front of it to handle both. See the project README. The TFTP
+//! server (when enabled with `--pxe`) is served directly — TFTP cannot sit
+//! behind an HTTP proxy — so every request is logged with its peer address.
 
-use crate::{api, storage::Storage};
+use crate::{api, pxe::PxeState, storage::Storage};
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
     routing::{get, put},
 };
 use clap::Args;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use goldboot_image::ImageArch;
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+};
 use tower_http::{
     limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 pub const DEFAULT_MAX_UPLOAD: u64 = 32 * 1024 * 1024 * 1024;
 
@@ -33,6 +40,23 @@ pub struct StartArgs {
     /// Maximum upload size in bytes (default 32 GiB).
     #[clap(long, default_value_t = DEFAULT_MAX_UPLOAD)]
     pub max_upload_size: u64,
+
+    /// Enable PXE netboot: a TFTP server plus the /v1/pxe mapping API.
+    #[clap(long)]
+    pub pxe: bool,
+
+    /// UDP bind address for the TFTP server. PXE firmware always dials
+    /// port 69, so production deployments must bind it (grant
+    /// CAP_NET_BIND_SERVICE or run in a container with -p 69:69/udp).
+    #[clap(long, default_value = "0.0.0.0:69")]
+    pub tftp_bind: String,
+
+    /// systemd-boot EFI stub used to assemble UKIs, as [ARCH=]PATH; a bare
+    /// path means amd64. Repeat for more architectures, e.g.
+    /// --pxe-stub /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+    /// --pxe-stub arm64=/usr/lib/systemd/boot/efi/linuxaa64.efi.stub
+    #[clap(long = "pxe-stub", value_name = "[ARCH=]PATH")]
+    pub pxe_stub: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -40,18 +64,48 @@ pub struct ServerConfig {
     pub max_upload_size: u64,
 }
 
+/// Parse a `[ARCH=]PATH` stub argument; a bare path means amd64.
+fn parse_stub_arg(arg: &str) -> Result<(ImageArch, PathBuf)> {
+    match arg.split_once('=') {
+        Some((arch, path)) => {
+            let arch = ImageArch::try_from(arch.to_string())
+                .with_context(|| format!("in --pxe-stub '{arg}'"))?;
+            Ok((arch, PathBuf::from(path)))
+        }
+        None => Ok((ImageArch::Amd64, PathBuf::from(arg))),
+    }
+}
+
 pub async fn run(args: StartArgs) -> Result<()> {
     let bind: SocketAddr = args
         .bind
         .parse()
         .with_context(|| format!("invalid bind address '{}'", args.bind))?;
+    let data_dir = args.data_dir.clone();
     let storage = Arc::new(Storage::new(args.data_dir)?);
     let server_config = ServerConfig {
         max_upload_size: args.max_upload_size,
     };
     let max_upload = args.max_upload_size as usize;
 
-    let app: Router = Router::new()
+    let pxe_state = if args.pxe {
+        let stubs = args
+            .pxe_stub
+            .iter()
+            .map(|arg| parse_stub_arg(arg))
+            .collect::<Result<Vec<_>>>()?;
+        if stubs.is_empty() {
+            warn!(
+                "--pxe enabled without any --pxe-stub; every netboot request \
+                 will fail until a stub is configured"
+            );
+        }
+        Some(Arc::new(PxeState::new(storage.clone(), &data_dir, stubs)?))
+    } else {
+        None
+    };
+
+    let mut app: Router = Router::new()
         .route("/v1/images", get(api::images::list))
         .route(
             "/v1/images/{name}/tags/{tag}/manifest",
@@ -61,7 +115,13 @@ pub async fn run(args: StartArgs) -> Result<()> {
             "/v1/images/{name}/tags/{tag}/clusters",
             get(api::images::clusters),
         )
-        .route("/v1/images/{name}/tags/{tag}", put(api::images::push))
+        .route("/v1/images/{name}/tags/{tag}", put(api::images::push));
+    if let Some(pxe) = &pxe_state {
+        app = app
+            .merge(api::pxe::router())
+            .layer(axum::Extension(pxe.clone()));
+    }
+    let app = app
         .layer(SetResponseHeaderLayer::overriding(
             axum::http::header::SERVER,
             axum::http::HeaderValue::from_static("goldboot-registry"),
@@ -76,11 +136,42 @@ pub async fn run(args: StartArgs) -> Result<()> {
         "Starting HTTP server"
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(
+    let http = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    );
 
-    bail!("server exited");
+    match pxe_state {
+        None => {
+            http.await?;
+            bail!("server exited");
+        }
+        Some(pxe) => {
+            let tftp_bind: SocketAddr = args
+                .tftp_bind
+                .parse()
+                .with_context(|| format!("invalid TFTP bind address '{}'", args.tftp_bind))?;
+            // Build (and thus bind) before select! so a permission error on
+            // port 69 fails startup loudly instead of racing the HTTP task.
+            let tftpd = async_tftp::server::TftpServerBuilder::with_handler(
+                crate::pxe::tftp::TftpHandler::new(pxe),
+            )
+            .bind(tftp_bind)
+            .build()
+            .await
+            .with_context(|| format!("bind TFTP server on {tftp_bind}"))?;
+            info!(addr = %tftp_bind, "Starting TFTP server");
+
+            tokio::select! {
+                result = http => {
+                    result?;
+                    bail!("HTTP server exited");
+                }
+                result = tftpd.serve() => {
+                    result?;
+                    bail!("TFTP server exited");
+                }
+            }
+        }
+    }
 }
