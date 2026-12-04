@@ -32,6 +32,15 @@ pub mod ssh;
 pub mod steps;
 pub mod vnc;
 
+/// A random alphanumeric name for a temporary file.
+pub(crate) fn random_name() -> String {
+    rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
+        .take(12)
+        .map(char::from)
+        .collect()
+}
+
 /// Find a random open TCP port in the given range.
 pub fn find_open_port(lower: u16, upper: u16) -> u16 {
     loop {

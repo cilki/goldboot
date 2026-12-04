@@ -72,35 +72,15 @@ impl std::fmt::Display for Accel {
 
 /// Detect the best acceleration type for the current hardware.
 pub fn detect_accel() -> Accel {
-    if std::env::var("CI").is_ok() {
-        return Accel::Tcg;
-    }
-    if cfg!(target_arch = "x86_64") {
-        if cfg!(target_os = "linux") {
-            match Command::new("grep")
-                .arg("-Eq")
-                .arg("vmx|svm|0xc0f")
-                .arg("/proc/cpuinfo")
-                .status()
-            {
-                Ok(status) => {
-                    if let Some(code) = status.code() {
-                        if code == 0 { Accel::Kvm } else { Accel::Tcg }
-                    } else {
-                        Accel::Tcg
-                    }
-                }
-                Err(_) => Accel::Tcg,
-            }
-        } else {
-            Accel::Tcg
-        }
-    } else {
-        Accel::Tcg
-    }
+    let kvm = std::env::var("CI").is_err()
+        && cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|cpuinfo| {
+            ["vmx", "svm", "0xc0f"]
+                .iter()
+                .any(|flag| cpuinfo.contains(flag))
+        });
+    if kvm { Accel::Kvm } else { Accel::Tcg }
 }
-
-pub fn mimic_hardware() {}
 
 /// Command line that starts sshdog on a Windows guest from the drive attached
 /// by [`QemuBuilder::prepare_ssh`], whatever letter the drive got.
@@ -115,12 +95,10 @@ const SSHDOG_PORT: u16 = 2222;
 
 /// Wraps a qemu process and provides easy access to VNC and SSH.
 pub struct QemuProcess {
-    pub arch: ImageArch,
     pub process: Child,
     pub tpm_process: Option<Child>,
     pub ssh_port: u16,
     pub private_key: PathBuf,
-    pub host_key: PathBuf,
     pub vnc: VncConnection,
     pub os_category: OsCategory,
     pub qmp_socket: PathBuf,
@@ -246,9 +224,7 @@ impl QemuProcess {
     }
 
     pub fn ssh(&mut self, username: &str) -> Result<SshConnection> {
-        let mut ssh = SshConnection::new(username, &self.private_key, self.ssh_port)?;
-        ssh.os = self.os_category;
-        Ok(ssh)
+        SshConnection::new(username, &self.private_key, self.ssh_port, self.os_category)
     }
 
     /// Save a qcow2 snapshot of the current VM state with the given name.
@@ -299,100 +275,37 @@ pub struct QemuArgs {
 
 impl From<QemuArgs> for Vec<String> {
     fn from(val: QemuArgs) -> Self {
-        let mut cmdline = vec![
-            String::from("-name"),
-            val.name.clone(),
-            String::from("-m"),
-            val.memory.clone(),
-            String::from("-boot"),
-            val.boot.clone(),
-            String::from("-display"),
-            val.display.clone(),
-            String::from("-smp"),
-            val.smp.clone(),
-            String::from("-machine"),
-            val.machine.clone(),
-            String::from("-rtc"),
-            String::from("base=utc"),
-        ];
+        let mut cmdline = Vec::new();
+        let mut push = |flag: &str, values: Vec<String>| {
+            for value in values {
+                cmdline.push(format!("-{flag}"));
+                cmdline.push(value);
+            }
+        };
 
-        if let Some(loadvm) = &val.loadvm {
-            cmdline.push(String::from("-loadvm"));
-            cmdline.push(loadvm.clone());
-        }
-
-        if let Some(bios) = &val.bios {
-            cmdline.push(String::from("-bios"));
-            cmdline.push(bios.clone());
-        }
-
-        if let Some(cpu) = &val.cpu {
-            cmdline.push(String::from("-cpu"));
-            cmdline.push(cpu.clone());
-        }
-
-        if let Some(smbios) = &val.smbios {
-            cmdline.push(String::from("-smbios"));
-            cmdline.push(smbios.clone());
-        }
-
-        for usbdevice in &val.usbdevice {
-            cmdline.push(String::from("-usbdevice"));
-            cmdline.push(usbdevice.clone());
-        }
-
-        for global in &val.global {
-            cmdline.push(String::from("-global"));
-            cmdline.push(global.to_string());
-        }
-
-        for drive in &val.drive {
-            cmdline.push(String::from("-drive"));
-            cmdline.push(drive.to_string());
-        }
-
-        for netdev in &val.netdev {
-            cmdline.push(String::from("-netdev"));
-            cmdline.push(netdev.to_string());
-        }
-
-        for vnc in &val.vnc {
-            cmdline.push(String::from("-vnc"));
-            cmdline.push(vnc.to_string());
-        }
-
-        for blockdev in &val.blockdev {
-            cmdline.push(String::from("-blockdev"));
-            cmdline.push(blockdev.to_string());
-        }
-
-        for chardev in &val.chardev {
-            cmdline.push(String::from("-chardev"));
-            cmdline.push(chardev.to_string());
-        }
-
-        for serial in &val.serial {
-            cmdline.push(String::from("-serial"));
-            cmdline.push(serial.to_string());
-        }
-
-        for mon in &val.mon {
-            cmdline.push(String::from("-mon"));
-            cmdline.push(mon.to_string());
-        }
-
-        for tpmdev in &val.tpmdev {
-            cmdline.push(String::from("-tpmdev"));
-            cmdline.push(tpmdev.to_string());
-        }
-
-        for device in &val.device {
-            cmdline.push(String::from("-device"));
-            cmdline.push(device.to_string());
-        }
-
-        cmdline.push(String::from("-vga"));
-        cmdline.push(val.vga.to_string());
+        push("name", vec![val.name]);
+        push("m", vec![val.memory]);
+        push("boot", vec![val.boot]);
+        push("display", vec![val.display]);
+        push("smp", vec![val.smp]);
+        push("machine", vec![val.machine]);
+        push("rtc", vec![String::from("base=utc")]);
+        push("loadvm", val.loadvm.into_iter().collect());
+        push("bios", val.bios.into_iter().collect());
+        push("cpu", val.cpu.into_iter().collect());
+        push("smbios", val.smbios.into_iter().collect());
+        push("usbdevice", val.usbdevice);
+        push("global", val.global);
+        push("drive", val.drive);
+        push("netdev", val.netdev);
+        push("vnc", val.vnc);
+        push("blockdev", val.blockdev);
+        push("chardev", val.chardev);
+        push("serial", val.serial);
+        push("mon", val.mon);
+        push("tpmdev", val.tpmdev);
+        push("device", val.device);
+        push("vga", vec![val.vga]);
 
         trace!("QEMU cmdline: {:?}", &cmdline);
         cmdline
@@ -561,14 +474,6 @@ impl QemuBuilder {
         Ok(self)
     }
 
-    /// Append a "-drive" argument to the invocation.
-    pub fn drive(mut self, arg: &str) -> Self {
-        // TODO validate
-        // arg.split(',')
-        self.args.drive.push(arg.to_string());
-        self
-    }
-
     /// Update -vga
     pub fn vga(mut self, arg: &str) -> Self {
         self.args.vga = arg.to_string();
@@ -584,7 +489,7 @@ impl QemuBuilder {
     /// Create a temporary FAT filesystem with the given contents and append it
     /// to the invocation.
     pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.fat_image(files)?;
+        let fs_path = self.sized_fat_image(files)?;
         self.args.drive.push(format!(
             "file={},if=virtio,read-only=on,format=raw",
             fs_path.display()
@@ -598,7 +503,7 @@ impl QemuBuilder {
     /// answer file (`Autounattend.xml`). Paths may contain `/` to create
     /// directories.
     pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.fat_image(files)?;
+        let fs_path = self.sized_fat_image(files)?;
         let id = format!("usb{}", self.args.drive.len());
         self.args.drive.push(format!(
             "file={},if=none,id={id},format=raw,read-only=on",
@@ -613,62 +518,57 @@ impl QemuBuilder {
         Ok(self)
     }
 
-    /// Format a FAT filesystem image holding the given files.
-    fn fat_image(&self, files: HashMap<String, Vec<u8>>) -> Result<PathBuf> {
-        let fs_name: String = rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect();
-        let fs_path = self.temp.join(fs_name);
+    /// Format a FAT filesystem image of the given size holding the given
+    /// files. Paths may contain `/` to create directories.
+    fn fat_image(
+        &self,
+        files: HashMap<String, Vec<u8>>,
+        fs_size: u64,
+        options: fatfs::FormatVolumeOptions,
+    ) -> Result<PathBuf> {
+        let fs_path = self.temp.join(super::random_name());
+        debug!(fs_path = ?fs_path, fs_size, "Formatting FAT filesystem");
 
-        // Add a buffer of extra space for the filesystem's own structures
-        let mut fs_size: u64 = files.values().map(|c| c.len() as u64).sum();
-        fs_size += fs_size / 8 + 1024 * 1024;
+        let fs_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&fs_path)?;
+        fs_file.set_len(fs_size)?;
+        fatfs::format_volume(fscommon::BufStream::new(fs_file), options)?;
 
-        debug!(
-            fs_path = ?fs_path,
-            fs_size, "Formatting FAT filesystem"
-        );
-        {
-            let fs_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&fs_path)?;
-            fs_file.set_len(fs_size)?;
+        let fs_file = OpenOptions::new().read(true).write(true).open(&fs_path)?;
+        let fs = fatfs::FileSystem::new(fs_file, fatfs::FsOptions::new())?;
+        let root_dir = fs.root_dir();
 
-            fatfs::format_volume(
-                fscommon::BufStream::new(fs_file),
-                fatfs::FormatVolumeOptions::new(),
-            )?;
-
-            let fs_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(false)
-                .open(&fs_path)?;
-            let fs = fatfs::FileSystem::new(fs_file, fatfs::FsOptions::new())?;
-            let root_dir = fs.root_dir();
-
-            for (path, content) in &files {
-                debug!(path = ?path, size = content.len(), "Copying file to temporary filesystem");
-                if let Some((dir, _)) = path.rsplit_once('/') {
-                    let mut parent = root_dir.clone();
-                    for component in dir.split('/') {
-                        parent = match parent.open_dir(component) {
-                            Ok(existing) => existing,
-                            Err(_) => parent.create_dir(component)?,
-                        };
-                    }
+        for (path, content) in &files {
+            debug!(path = ?path, size = content.len(), "Copying file to temporary filesystem");
+            if let Some((dir, _)) = path.rsplit_once('/') {
+                let mut parent = root_dir.clone();
+                for component in dir.split('/') {
+                    parent = match parent.open_dir(component) {
+                        Ok(existing) => existing,
+                        Err(_) => parent.create_dir(component)?,
+                    };
                 }
-                let mut file = root_dir.create_file(path)?;
-                file.write_all(content)?;
             }
+            let mut file = root_dir.create_file(path)?;
+            file.write_all(content)?;
         }
 
         Ok(fs_path)
+    }
+
+    /// Format a FAT filesystem sized for the given files, with a buffer of
+    /// extra space for the filesystem's own structures.
+    fn sized_fat_image(&self, files: HashMap<String, Vec<u8>>) -> Result<PathBuf> {
+        let size: u64 = files.values().map(|c| c.len() as u64).sum();
+        self.fat_image(
+            files,
+            size + size / 8 + 1024 * 1024,
+            fatfs::FormatVolumeOptions::new(),
+        )
     }
 
     /// Create a temporary FAT filesystem with the given contents and append it
@@ -676,52 +576,16 @@ impl QemuBuilder {
     pub fn floppy_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
         const FLOPPY_SIZE: u64 = 1474560;
 
-        let fs_name: String = rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect();
-        let fs_path = self.temp.join(fs_name);
-
-        let fs_size: u64 = files.values().map(|c| c.len() as u64).sum();
-        if fs_size > FLOPPY_SIZE {
+        if files.values().map(|c| c.len() as u64).sum::<u64>() > FLOPPY_SIZE {
             bail!("Too large for floppy drive");
         }
-
-        debug!(
-            fs_path = ?fs_path,
-            fs_size, "Formatting FAT filesystem"
-        );
-        {
-            let fs_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&fs_path)?;
-
-            fs_file.set_len(FLOPPY_SIZE)?;
-
-            fatfs::format_volume(
-                fscommon::BufStream::new(fs_file),
-                fatfs::FormatVolumeOptions::new()
-                    .fat_type(fatfs::FatType::Fat12)
-                    .sectors_per_track(18),
-            )?;
-
-            let fs_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(false)
-                .open(&fs_path)?;
-            let fs = fatfs::FileSystem::new(fs_file, fatfs::FsOptions::new())?;
-            let root_dir = fs.root_dir();
-
-            for (path, content) in &files {
-                let mut file = root_dir.create_file(path)?;
-                file.write_all(content)?;
-            }
-        }
+        let fs_path = self.fat_image(
+            files,
+            FLOPPY_SIZE,
+            fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat12)
+                .sectors_per_track(18),
+        )?;
 
         // TODO dynamic f0
         self.args.device.push("floppy,drive=f0".to_string());
@@ -934,12 +798,10 @@ impl QemuBuilder {
         });
 
         Ok(QemuProcess {
-            arch: self.arch,
             process,
             tpm_process,
             ssh_port: self.ssh_port,
             private_key: self.ssh_private_key,
-            host_key: self.ssh_host_key,
             vnc,
             os_category: self.os_category,
             qmp_socket: self.qmp_socket,

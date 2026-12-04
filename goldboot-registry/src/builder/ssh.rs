@@ -1,6 +1,5 @@
 use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
-use rand::RngExt;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use ssh2::Session;
 use std::{
@@ -84,7 +83,12 @@ pub struct SshConnection {
 }
 
 impl SshConnection {
-    pub fn new(username: &str, private_key: &Path, port: u16) -> Result<SshConnection> {
+    pub fn new(
+        username: &str,
+        private_key: &Path,
+        port: u16,
+        os: OsCategory,
+    ) -> Result<SshConnection> {
         info!(username, port, "Waiting for SSH");
         let deadline = Instant::now() + SSH_WAIT;
         Ok(loop {
@@ -96,7 +100,7 @@ impl SshConnection {
                         username: username.to_string(),
                         private_key: private_key.to_path_buf(),
                         port,
-                        os: query_os(&session)?,
+                        os,
                         session,
                     };
                 }
@@ -158,11 +162,7 @@ impl SshConnection {
     }
 
     pub fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
-        let id: String = rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect();
+        let id = super::random_name();
         let path = format!("/tmp/gb_{id}");
 
         self.upload(source, &path)?;
@@ -232,11 +232,7 @@ impl SshConnection {
             return Ok(None);
         }
 
-        let id: String = rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect();
+        let id = super::random_name();
         let mut script = String::from("@echo off\r\n");
         for (var, val) in env {
             script.push_str(&format!("set \"{var}={val}\"\r\n"));
@@ -349,9 +345,4 @@ impl SshConnection {
             code => bail!("command '{cmdline}' exited with code {code}"),
         }
     }
-}
-
-/// Figure out what kind of OS we're connected to
-fn query_os(_session: &ssh2::Session) -> Result<OsCategory> {
-    Ok(OsCategory::Linux)
 }
