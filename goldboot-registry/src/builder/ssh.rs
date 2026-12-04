@@ -148,9 +148,11 @@ impl SshConnection {
         match self.os {
             OsCategory::Darwin => todo!(),
             OsCategory::Linux => {
-                self.exec("sh -c 'cat /dev/zero >/zero 2>/dev/null; rm -f /zero'")?
+                self.exec("sh -c 'cat /dev/zero >/zero 2>/dev/null; rm -f /zero'")?;
             }
-            OsCategory::Windows => todo!(),
+            // Windows has no quick way to zero free space (cipher /w makes
+            // three passes), so leave it be
+            OsCategory::Windows => {}
         };
         Ok(())
     }
@@ -201,18 +203,60 @@ impl SshConnection {
     pub fn exec_capture(&mut self, cmdline: &str) -> Result<String> {
         debug!(cmdline, "Executing command over ssh (capturing stdout)");
 
-        let mut channel = self.session.channel_session()?;
-        channel.exec(cmdline)?;
+        let script = self.windows_script(cmdline, &[])?;
+        let result = (|| {
+            let mut channel = self.session.channel_session()?;
+            channel.exec(script.as_deref().unwrap_or(cmdline))?;
 
-        let mut stdout = String::new();
-        channel.read_to_string(&mut stdout)?;
+            let mut stdout = String::new();
+            channel.read_to_string(&mut stdout)?;
 
-        channel.wait_close()?;
-        let exit = channel.exit_status()?;
-        if exit != 0 {
-            bail!("command '{cmdline}' exited with code {exit}");
+            channel.wait_close()?;
+            let exit = channel.exit_status()?;
+            if exit != 0 {
+                bail!("command '{cmdline}' exited with code {exit}");
+            }
+            Ok(stdout.trim().to_string())
+        })();
+        self.remove_windows_script(script);
+        result
+    }
+
+    /// On Windows, write the command to a batch file on the VM and return
+    /// the command that runs it. sshdog hands commands to `cmd.exe` through
+    /// Go's argument quoting, which escapes double quotes in a way cmd.exe
+    /// doesn't understand, and it replaces the whole environment with
+    /// whatever variables the client sets. A script sidesteps both.
+    fn windows_script(&self, cmdline: &str, env: &[(&str, &str)]) -> Result<Option<String>> {
+        if !matches!(self.os, OsCategory::Windows) {
+            return Ok(None);
         }
-        Ok(stdout.trim().to_string())
+
+        let id: String = rand::rng()
+            .sample_iter(&rand::distr::Alphanumeric)
+            .take(12)
+            .map(char::from)
+            .collect();
+        let mut script = String::from("@echo off\r\n");
+        for (var, val) in env {
+            script.push_str(&format!("set \"{var}={val}\"\r\n"));
+        }
+        script.push_str(cmdline);
+        script.push_str("\r\nexit /b %errorlevel%\r\n");
+
+        // scp paths go through sshdog's shell-style parsing, which would eat
+        // backslashes
+        self.upload(script.as_bytes(), &format!("C:/Windows/Temp/gb_{id}.cmd"))?;
+        Ok(Some(format!(r"C:\Windows\Temp\gb_{id}.cmd")))
+    }
+
+    fn remove_windows_script(&self, script: Option<String>) {
+        if let Some(script) = script {
+            if let Ok(mut channel) = self.session.channel_session() {
+                let _ = channel.exec(&format!("del {script}"));
+                let _ = channel.wait_close();
+            }
+        }
     }
 
     pub fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
@@ -234,6 +278,16 @@ impl SshConnection {
     pub fn exec_env(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
         debug!(cmdline, environment = ?env, "Executing command over ssh");
 
+        let script = self.windows_script(cmdline, &env)?;
+        let result = match &script {
+            Some(script) => self.exec_channel(script, Vec::new()),
+            None => self.exec_channel(cmdline, env),
+        };
+        self.remove_windows_script(script);
+        result
+    }
+
+    fn exec_channel(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
         let mut channel = self.session.channel_session()?;
 
         // Set environment

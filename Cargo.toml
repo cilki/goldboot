@@ -23,3 +23,8 @@ tracing = "0.1.40"
 zstd = "0.13.0"
 reqwest = "0.13.4"
 roniker = { version = "0.3.0" }
+
+# Unreleased serde_win_unattend changes the Windows builders need; drop once
+# 0.4.0 is published
+[patch.crates-io]
+serde_win_unattend = { path = "../serde_win_unattend" }

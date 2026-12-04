@@ -109,6 +109,17 @@ command that failed), and `goldboot vm status` shows SSH details for the VM.
 Waits give up after a timeout (`--timeout` for the `vm wait-*` subcommands), so
 a pattern that never matches fails instead of hanging.
 
+### Windows guests
+
+Windows has no virtio drivers, so `OsCategory::Windows` VMs get an e1000e NIC
+and an IDE disk, and files reach the guest on USB drives
+(`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
+`prepare_ssh()` puts sshdog and `goldboot\start.cmd` on a USB drive; run
+`WINDOWS_START_SSH` at the first logon (see `windows_11`) and wait for
+`WINDOWS_SSH_READY` on the serial console before connecting. Commands sent
+over SSH run in `cmd.exe` through a temporary batch file, so they can contain
+double quotes. The unattend types come from the `serde_win_unattend` crate.
+
 ## Firmware
 
 The registry doesn't bundle UEFI firmware. `builder/ovmf.rs` finds it for each

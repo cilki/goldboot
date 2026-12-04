@@ -7,7 +7,7 @@ use validator::Validate;
 
 /// Minimum on-disk size of an image element. Images may expand beyond this at deployment time.
 #[derive(Clone, Serialize, Deserialize, Debug, SmartDefault)]
-pub struct MinimumSize(#[default("16G".to_string())] String);
+pub struct MinimumSize(#[default("16G".to_string())] pub String);
 
 impl Prompt for MinimumSize {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {

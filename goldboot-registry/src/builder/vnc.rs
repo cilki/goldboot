@@ -147,7 +147,14 @@ fn ocr_engine() -> Result<&'static ocrs::OcrEngine> {
 /// connection of its own, leaving the build's connection undisturbed. This
 /// works whether or not the build is held.
 pub fn capture(port: u16) -> Result<VncScreenshot> {
-    VncConnection::new("127.0.0.1", port, BuildSession::new(false))?.screenshot()
+    let mut vnc = VncConnection::new("127.0.0.1", port, BuildSession::new(false))?;
+
+    // QEMU only refreshes its VNC copy of the display while a client is
+    // connected, so a new connection's first frame shows the screen as it
+    // was when the previous client left. Let it refresh before capturing.
+    vnc.screenshot()?;
+    std::thread::sleep(Duration::from_millis(500));
+    vnc.screenshot()
 }
 
 /// Map a key name to its X11 keysym.

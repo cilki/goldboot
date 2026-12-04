@@ -4942,9 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "serde_win_unattend"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b989ab8e18226bde74f6da5340732350df5f5ea7e5c0005c532a00eef6db0163"
+version = "0.4.0"
 dependencies = [
  "quick-xml 0.31.0",
  "serde",

@@ -101,6 +101,13 @@ pub fn detect_accel() -> Accel {
 
 pub fn mimic_hardware() {}
 
+/// Command line that starts sshdog on a Windows guest from the drive attached
+/// by [`QemuBuilder::prepare_ssh`], whatever letter the drive got.
+pub const WINDOWS_START_SSH: &str = r"cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\goldboot\start.cmd call %d:\goldboot\start.cmd";
+
+/// What a Windows guest writes to the serial console once sshdog is up.
+pub const WINDOWS_SSH_READY: &str = "goldboot: ssh ready";
+
 /// Port sshdog listens on inside the guest. It's fixed so a VM resumed from
 /// a checkpoint is still reachable; only the host side of the forward varies.
 const SSHDOG_PORT: u16 = 2222;
@@ -238,7 +245,9 @@ impl QemuProcess {
     }
 
     pub fn ssh(&mut self, username: &str) -> Result<SshConnection> {
-        SshConnection::new(username, &self.private_key, self.ssh_port)
+        let mut ssh = SshConnection::new(username, &self.private_key, self.ssh_port)?;
+        ssh.os = self.os_category;
+        Ok(ssh)
     }
 
     /// Save a qcow2 snapshot of the current VM state with the given name.
@@ -466,7 +475,23 @@ impl QemuBuilder {
                     String::from("usb-kbd"),
                 ],
             ),
-            _ => ("pc", None, "std", vec![]),
+            // QEMU's default CPU model lacks instructions current OSes
+            // require (e.g. POPCNT and SSE4.2 for Windows 11 24H2)
+            _ => (
+                "pc",
+                match worker.accel {
+                    Accel::Kvm => Some("host"),
+                    Accel::Tcg => None,
+                },
+                "std",
+                vec![],
+            ),
+        };
+
+        // Windows has no virtio drivers out of the box
+        let nic = match os_category {
+            OsCategory::Windows => "e1000e,netdev=user.0",
+            _ => "virtio-net,netdev=user.0",
         };
 
         Self {
@@ -482,7 +507,7 @@ impl QemuBuilder {
                 tpmdev: vec![],
                 boot: String::from("once=d"),
                 cpu: cpu.map(String::from),
-                device: [String::from("virtio-net,netdev=user.0")]
+                device: [String::from(nic)]
                     .into_iter()
                     .chain(device)
                     .collect(),
@@ -558,6 +583,37 @@ impl QemuBuilder {
     /// Create a temporary FAT filesystem with the given contents and append it
     /// to the invocation.
     pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+        let fs_path = self.fat_image(files)?;
+        self.args.drive.push(format!(
+            "file={},if=virtio,read-only=on,format=raw",
+            fs_path.display()
+        ));
+        Ok(self)
+    }
+
+    /// Create a temporary FAT filesystem with the given contents and attach
+    /// it as a USB drive. Unlike a virtio drive, every OS can read it without
+    /// extra drivers, and Windows Setup searches removable drives for its
+    /// answer file (`Autounattend.xml`). Paths may contain `/` to create
+    /// directories.
+    pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+        let fs_path = self.fat_image(files)?;
+        let id = format!("usb{}", self.args.drive.len());
+        self.args.drive.push(format!(
+            "file={},if=none,id={id},format=raw,read-only=on",
+            fs_path.display()
+        ));
+        if !self.args.device.iter().any(|d| d == "qemu-xhci") {
+            self.args.device.push(String::from("qemu-xhci"));
+        }
+        self.args
+            .device
+            .push(format!("usb-storage,drive={id},removable=on"));
+        Ok(self)
+    }
+
+    /// Format a FAT filesystem image holding the given files.
+    fn fat_image(&self, files: HashMap<String, Vec<u8>>) -> Result<PathBuf> {
         let fs_name: String = rand::rng()
             .sample_iter(&rand::distr::Alphanumeric)
             .take(12)
@@ -565,9 +621,9 @@ impl QemuBuilder {
             .collect();
         let fs_path = self.temp.join(fs_name);
 
-        // Add a buffer of extra space
+        // Add a buffer of extra space for the filesystem's own structures
         let mut fs_size: u64 = files.values().map(|c| c.len() as u64).sum();
-        fs_size += 320000;
+        fs_size += fs_size / 8 + 1024 * 1024;
 
         debug!(
             fs_path = ?fs_path,
@@ -597,16 +653,21 @@ impl QemuBuilder {
 
             for (path, content) in &files {
                 debug!(path = ?path, size = content.len(), "Copying file to temporary filesystem");
+                if let Some((dir, _)) = path.rsplit_once('/') {
+                    let mut parent = root_dir.clone();
+                    for component in dir.split('/') {
+                        parent = match parent.open_dir(component) {
+                            Ok(existing) => existing,
+                            Err(_) => parent.create_dir(component)?,
+                        };
+                    }
+                }
                 let mut file = root_dir.create_file(path)?;
                 file.write_all(content)?;
             }
         }
 
-        self.args.drive.push(format!(
-            "file={},if=virtio,read-only=on,format=raw",
-            fs_path.display()
-        ));
-        Ok(self)
+        Ok(fs_path)
     }
 
     /// Create a temporary FAT filesystem with the given contents and append it
@@ -688,6 +749,14 @@ impl QemuBuilder {
         self
     }
 
+    /// Attach a drive holding sshdog and its keys, and forward the host's
+    /// SSH port to it.
+    ///
+    /// On Linux the drive is virtio, and [`QemuProcess::install_ssh`] starts
+    /// sshdog from a shell. On Windows it's a USB drive that also carries
+    /// `goldboot\start.cmd`, which opens the firewall, starts sshdog, and
+    /// writes [`WINDOWS_SSH_READY`] to the serial console; run it with
+    /// [`WINDOWS_START_SSH`] (e.g. as a `FirstLogonCommands` entry).
     pub fn prepare_ssh(mut self) -> Result<Self> {
         let sshdog = crate::builder::ssh::download_sshdog(self.arch, self.os_category)?;
         let host_key = std::fs::read(&self.ssh_host_key)?;
@@ -699,11 +768,27 @@ impl QemuBuilder {
             self.ssh_port
         ));
 
-        self.drive_files(HashMap::from([
-            ("sshdog".to_string(), sshdog),
-            ("host_key".to_string(), host_key),
-            ("public_key".to_string(), public_key),
-        ]))
+        match self.os_category {
+            OsCategory::Windows => {
+                let start = format!(
+                    "@echo off\r\n\
+                     netsh advfirewall firewall add rule name=goldboot dir=in action=allow protocol=TCP localport={SSHDOG_PORT}\r\n\
+                     start \"goldboot\" %~dp0sshdog.exe {SSHDOG_PORT} %~dp0host_key %~dp0public_key\r\n\
+                     echo {WINDOWS_SSH_READY}> COM1\r\n"
+                );
+                self.usb_files(HashMap::from([
+                    ("goldboot/sshdog.exe".to_string(), sshdog),
+                    ("goldboot/host_key".to_string(), host_key),
+                    ("goldboot/public_key".to_string(), public_key),
+                    ("goldboot/start.cmd".to_string(), start.into_bytes()),
+                ]))
+            }
+            _ => self.drive_files(HashMap::from([
+                ("sshdog".to_string(), sshdog),
+                ("host_key".to_string(), host_key),
+                ("public_key".to_string(), public_key),
+            ])),
+        }
     }
 
     /// Enable TPM emulation.
@@ -736,7 +821,23 @@ impl QemuBuilder {
             let mut command = Command::new("swtpm");
             command.args(args);
             die_with_parent(&mut command);
-            Some(command.spawn()?)
+            let mut tpm = command
+                .spawn()
+                .map_err(|e| anyhow::anyhow!("Failed to start swtpm (is it installed?): {e}"))?;
+
+            // QEMU fails if the TPM's socket doesn't exist yet
+            let socket = self.temp.join("tpm.sock");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !socket.exists() {
+                if let Some(status) = tpm.try_wait()? {
+                    bail!("swtpm exited early ({status})");
+                }
+                if Instant::now() > deadline {
+                    bail!("swtpm didn't create its socket");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(tpm)
         } else {
             None
         };
@@ -823,8 +924,9 @@ impl QemuBuilder {
                             bail!("Qemu exited early")
                         }
                         Ok(None) => {
-                            // Wait before trying again
-                            std::thread::sleep(Duration::from_secs(5));
+                            // Wait before trying again. Keep it short: some
+                            // boot loaders only wait a few seconds for a key.
+                            std::thread::sleep(Duration::from_secs(1));
                         }
                         Err(e) => break Err(e.into()),
                     }

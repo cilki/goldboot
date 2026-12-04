@@ -137,12 +137,14 @@ impl Windows10 {
                                                 Size: Some("100".into()),
                                                 Extend: None,
                                                 Type: "Primary".into(),
+                                                action: None,
                                             },
                                             CreatePartition {
                                                 Order: "2".into(),
                                                 Size: None,
                                                 Extend: None,
                                                 Type: "Primary".into(),
+                                                action: None,
                                             },
                                         ],
                                     },
@@ -153,6 +155,9 @@ impl Windows10 {
                                                 Label: "System".into(),
                                                 Order: "1".into(),
                                                 PartitionID: "1".into(),
+                                                Active: None,
+                                                TypeID: None,
+                                                action: None,
                                                 Letter: None,
                                             },
                                             ModifyPartition {
@@ -160,16 +165,21 @@ impl Windows10 {
                                                 Label: "OS".into(),
                                                 Order: "2".into(),
                                                 PartitionID: "2".into(),
+                                                Active: None,
+                                                TypeID: None,
+                                                action: None,
                                                 Letter: Some("C".into()),
                                             },
                                         ],
                                     },
                                     WillWipeDisk: "false".into(),
+                                    action: None,
                                     DiskID: "0".into(),
                                 },
                             }),
                             ImageInstall: Some(ImageInstall {
                                 OSImage: OSImage {
+                                    InstallFrom: None,
                                     InstallTo: Some(InstallTo {
                                         DiskID: "0".into(),
                                         PartitionID: "2".into(),
@@ -182,10 +192,10 @@ impl Windows10 {
                                 AcceptEula: "true".into(),
                                 FullName: "goldboot".into(),
                                 Organization: "goldboot".into(),
-                                ProductKey: ProductKey {
+                                ProductKey: Some(ProductKey {
                                     Key: product_key,
                                     WillShowUI: Some("Never".into()),
-                                },
+                                }),
                             }),
                             ..Default::default()
                         },

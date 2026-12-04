@@ -37,6 +37,22 @@ impl SourceCache {
     }
 
     pub fn get(&self, url: String, checksum: Option<String>) -> Result<String> {
+        // Local media (e.g. an ISO that can't be downloaded) is used in place
+        if let Ok(parsed) = url::Url::parse(&url) {
+            if parsed.scheme() == "file" {
+                let path = parsed
+                    .to_file_path()
+                    .map_err(|_| anyhow::anyhow!("Invalid file URL: {url}"))?;
+                if !path.is_file() {
+                    bail!("Install media not found at {}", path.display());
+                }
+                if let Some(checksum) = checksum {
+                    Self::verify_checksum(path.to_string_lossy().to_string(), &checksum)?;
+                }
+                return Ok(path.to_string_lossy().to_string());
+            }
+        }
+
         let id = hex::encode(Sha1::new().chain_update(&url).finalize());
         let path = self.directory.join(id);
 

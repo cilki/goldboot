@@ -5,8 +5,9 @@ ARG TARGETARCH
 ARG TARGETVARIANT
 
 # Builds run in QEMU virtual machines on the registry itself. These packages
-# also provide the UEFI firmware (and its descriptors) the build VMs boot.
-RUN apk add --no-cache qemu-img qemu-system-aarch64 qemu-system-arm qemu-system-x86_64
+# also provide the UEFI firmware (and its descriptors) the build VMs boot;
+# swtpm emulates the TPM Windows 11 requires.
+RUN apk add --no-cache qemu-img qemu-system-aarch64 qemu-system-arm qemu-system-x86_64 swtpm
 
 COPY ${TARGETOS}-${TARGETARCH}${TARGETVARIANT}/goldboot-registry /usr/bin/goldboot-registry
 RUN chmod +x /usr/bin/goldboot-registry
