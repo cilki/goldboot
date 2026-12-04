@@ -17,6 +17,14 @@ use tempfile::TempDir;
 
 /// Start a registry on a free port and return a client for it.
 fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
+    start_registry_with_web_dir(None).map(|(dir, rt, client, _)| (dir, rt, client))
+}
+
+/// Start a registry, optionally serving a web UI, and return a client for it
+/// along with its base URL.
+fn start_registry_with_web_dir(
+    web_dir: Option<std::path::PathBuf>,
+) -> Result<(TempDir, tokio::runtime::Runtime, Client, String)> {
     // Per-build logs are collected by a tracing layer, which the binary
     // installs at startup
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -36,6 +44,7 @@ fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
         pxe: false,
         tftp_bind: "127.0.0.1:0".to_string(),
         pxe_stub: vec![],
+        web_dir,
     };
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -45,13 +54,14 @@ fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
         }
     });
 
-    let client = Client::new(&format!("http://127.0.0.1:{port}"), None)?;
+    let url = format!("http://127.0.0.1:{port}");
+    let client = Client::new(&url, None)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while client.list_images().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok((dir, rt, client))
+    Ok((dir, rt, client, url))
 }
 
 /// Archive a context directory holding a single config file.
@@ -168,6 +178,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     assert_eq!(status.state, BuildState::Failed);
     assert!(status.error.is_some());
     assert!(status.vm.is_none());
+    assert!(status.cpu_usage.is_none());
 
     let logs = client.build_logs(&build.id, 0)?;
     assert!(logs.lines.iter().any(|l| l.contains("Starting build")));
@@ -249,5 +260,30 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let error = client.fetch_manifest("img", "v1").unwrap_err().to_string();
     assert!(error.contains("no image img:v1"), "{error}");
     assert!(client.list_images()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn web_ui_is_served_beside_the_api() -> Result<()> {
+    let web = TempDir::new()?;
+    std::fs::write(web.path().join("index.html"), "<canvas id=\"canvas\">")?;
+    std::fs::write(web.path().join("app.js"), "start()")?;
+    let (_dir, _rt, client, url) = start_registry_with_web_dir(Some(web.path().into()))?;
+    let http = reqwest::blocking::Client::new();
+
+    let index = http.get(format!("{url}/")).send()?;
+    assert_eq!(index.status(), 200);
+    assert_eq!(index.text()?, "<canvas id=\"canvas\">");
+    assert_eq!(http.get(format!("{url}/app.js")).send()?.text()?, "start()");
+    assert_eq!(http.get(format!("{url}/missing.js")).send()?.status(), 404);
+
+    // The API still answers ahead of the UI
+    assert!(client.list_builds()?.is_empty());
+    assert_eq!(
+        http.get(format!("{url}/v1/builds/missing"))
+            .send()?
+            .status(),
+        404
+    );
     Ok(())
 }

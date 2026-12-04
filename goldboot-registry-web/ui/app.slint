@@ -1,0 +1,123 @@
+import { ScrollView, StandardTableView } from "std-widgets.slint";
+
+export struct BuildRow {
+    image: string,
+    state: string,
+    // Hold reason, error, or the VNC command being run
+    detail: string,
+    cpu: string,
+    has-screen: bool,
+    screen: image,
+}
+
+component BuildCard inherits Rectangle {
+    in property <BuildRow> build;
+
+    border-width: 1px;
+    border-color: #8888;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 12px;
+        alignment: start;
+
+        Rectangle {
+            width: 400px;
+            height: 300px;
+            background: #000;
+
+            if build.has-screen: Image {
+                width: parent.width;
+                height: parent.height;
+                source: build.screen;
+                image-fit: contain;
+            }
+            if !build.has-screen: Text {
+                text: "No screen";
+                color: #aaa;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            alignment: start;
+
+            Text {
+                text: build.image;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            Text {
+                text: "State: " + build.state;
+            }
+            Text {
+                text: "CPU: " + build.cpu;
+            }
+            Text {
+                text: build.detail;
+                wrap: word-wrap;
+                max-width: 480px;
+            }
+        }
+    }
+}
+
+export component App inherits Window {
+    title: "goldboot registry";
+    preferred-width: 1000px;
+    preferred-height: 800px;
+
+    in property <[BuildRow]> builds;
+    // name:tag, architecture, size, created
+    in property <[[StandardListViewItem]]> images;
+    in property <string> error;
+
+    ScrollView {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            alignment: start;
+
+            Text {
+                text: "goldboot registry";
+                font-size: 24px;
+                font-weight: 700;
+            }
+
+            if root.error != "": Text {
+                text: root.error;
+                color: #d33;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: "Builds";
+                font-size: 18px;
+                font-weight: 700;
+            }
+            if root.builds.length == 0: Text {
+                text: "No builds";
+            }
+            for build in root.builds: BuildCard {
+                build: build;
+            }
+
+            Text {
+                text: "Library";
+                font-size: 18px;
+                font-weight: 700;
+            }
+            StandardTableView {
+                min-height: 240px;
+                columns: [
+                    { title: "Image" },
+                    { title: "Architecture" },
+                    { title: "Size" },
+                    { title: "Created" },
+                ];
+                rows: root.images;
+            }
+        }
+    }
+}

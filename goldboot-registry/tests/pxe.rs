@@ -236,6 +236,7 @@ fn http_pxe_api_end_to_end() -> Result<()> {
         pxe: true,
         tftp_bind: format!("127.0.0.1:{tftp_port}"),
         pxe_stub: vec![stub_path.to_string_lossy().into_owned()],
+        web_dir: None,
     };
 
     let rt = tokio::runtime::Runtime::new()?;

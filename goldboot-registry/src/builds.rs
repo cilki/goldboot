@@ -11,6 +11,7 @@ use crate::{
         session::BuildSession,
         vnc::{self, VncScreenshot},
     },
+    cpu::CpuSampler,
     storage::Storage,
 };
 use anyhow::{Context, Result, anyhow};
@@ -97,11 +98,16 @@ pub struct Build {
     pub created: u64,
     finished: Mutex<Option<u64>>,
     pub session: Arc<BuildSession>,
+    cpu: Mutex<CpuSampler>,
 }
 
 impl Build {
     pub fn status(&self) -> BuildStatus {
         let snapshot = self.session.snapshot();
+        let cpu_usage = snapshot.vm.as_ref().and_then(|vm| {
+            // The VM may exit between the snapshot and the sample
+            self.cpu.lock().unwrap().sample(vm.pid).ok()
+        });
         BuildStatus {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -115,6 +121,7 @@ impl Build {
                 ssh_port: vm.ssh_port,
                 ssh_private_key: vm.ssh_private_key.display().to_string(),
             }),
+            cpu_usage,
             created: self.created,
             finished: *self.finished.lock().unwrap(),
         }
@@ -252,6 +259,7 @@ impl BuildManager {
             created: unix_now(),
             finished: Mutex::new(None),
             session: BuildSession::new(request.hold),
+            cpu: Mutex::new(CpuSampler::default()),
         });
 
         {

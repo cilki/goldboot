@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>goldboot registry</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      #canvas { display: block; width: 100%; height: 100%; outline: none; }
+    </style>
+  </head>
+  <body>
+    <!-- The Slint window renders into the canvas with this id -->
+    <canvas id="canvas"></canvas>
+    <script type="module">
+      import init from "./goldboot_registry_web.js";
+      init();
+    </script>
+  </body>
+</html>

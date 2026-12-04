@@ -194,6 +194,11 @@ pub struct BuildStatus {
     pub hold: Option<HoldInfo>,
     pub error: Option<String>,
     pub vm: Option<VmInfo>,
+    /// CPU used by the build's VM, in percent of one host CPU (a VM keeping
+    /// two vCPUs busy reads 200), averaged since the previous status request.
+    /// Absent while the build has no VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage: Option<f32>,
     /// Creation time (Unix seconds).
     pub created: u64,
     pub finished: Option<u64>,

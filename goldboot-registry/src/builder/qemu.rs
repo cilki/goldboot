@@ -6,6 +6,7 @@ use crate::{
         ssh::SshConnection,
         vnc::VncConnection,
     },
+    cpu::CpuSampler,
     enter,
 };
 use anyhow::{Result, bail};
@@ -860,35 +861,17 @@ impl QemuBuilder {
             let pid = process.id();
             let stop = cpu_logger_stop.clone();
             std::thread::spawn(move || {
-                let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-                let mut prev_ticks: Option<u64> = None;
-                let mut prev_time = Instant::now();
+                let mut sampler = CpuSampler::default();
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(30));
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                        Ok(s) => s,
-                        Err(_) => break, // process has exited
-                    };
-                    let fields: Vec<&str> = stat.split_whitespace().collect();
-                    if fields.len() <= 15 {
-                        continue;
-                    }
-                    if let (Ok(utime), Ok(stime)) =
-                        (fields[13].parse::<u64>(), fields[14].parse::<u64>())
-                    {
-                        let total_ticks = utime + stime;
-                        let now = Instant::now();
-                        if let Some(prev) = prev_ticks {
-                            let delta_ticks = total_ticks.saturating_sub(prev) as f64;
-                            let delta_secs = now.duration_since(prev_time).as_secs_f64();
-                            let cpu_pct = (delta_ticks / clk_tck) / delta_secs * 100.0;
-                            info!(pid, cpu_pct = format!("{:.1}%", cpu_pct), "QEMU CPU usage");
+                    match sampler.sample(pid) {
+                        Ok(cpu_pct) => {
+                            info!(pid, cpu_pct = format!("{:.1}%", cpu_pct), "QEMU CPU usage")
                         }
-                        prev_ticks = Some(total_ticks);
-                        prev_time = now;
+                        Err(_) => break, // process has exited
                     }
                 }
             });

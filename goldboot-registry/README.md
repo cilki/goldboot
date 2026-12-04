@@ -22,7 +22,8 @@ goldboot-registry \
   --data-dir /var/lib/goldboot-registry \
   [--no-accel] [--ovmf-path [ARCH=]CODE[,VARS]]... [--goldboot-efi PATH] \
   [--max-upload-size <bytes>] \
-  [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]...
+  [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]... \
+  [--web-dir DIR]
 ```
 
 ### Builds
@@ -59,6 +60,27 @@ drive it (`enter`, `input`, `key`, `wait-ocr`, ...) before resuming it with
 
 The OS types themselves live only in this crate. The client's `goldboot init`
 and `goldboot lsp` are thin wrappers over `/v1/os` and `/v1/schema`.
+
+### Web UI
+
+`goldboot-registry-web` is a browser UI, written with Slint and compiled to
+WebAssembly, that shows the images in the library and the registry's builds,
+each with its VM's screen and CPU usage, refreshed every two seconds. Build it
+(this needs the `wasm32-unknown-unknown` Rust target and a `wasm-bindgen` CLI
+matching the `wasm-bindgen` version in `Cargo.lock`) and point the registry at
+the output:
+
+```sh
+goldboot-registry-web/build.sh target/web
+goldboot-registry --web-dir target/web
+```
+
+The UI is then served at `/`, next to the API under `/v1` it reads from, so the
+same reverse proxy covers both. Without `--web-dir`, only the API is served.
+
+`GET /v1/builds` reports each build's `cpu_usage`: the CPU its VM used since
+the previous request, in percent of one host CPU (a VM keeping two vCPUs busy
+reads 200).
 
 ### PXE netboot
 

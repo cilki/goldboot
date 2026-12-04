@@ -13,6 +13,8 @@ the registry over HTTP and never launches it.
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
   `Timezone`, `Ntp`, `Packages`, `UnixUsers`, etc.)
+- `goldboot-registry-web/` — the registry's web UI (Slint, built for wasm by
+  its `build.sh` and served by the registry with `--web-dir`)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 

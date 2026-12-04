@@ -21,7 +21,8 @@ use clap::Args;
 use goldboot_image::ImageArch;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tower_http::{
-    limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
+    limit::RequestBodyLimitLayer, services::ServeDir, set_header::SetResponseHeaderLayer,
+    trace::TraceLayer,
 };
 use tracing::{info, warn};
 
@@ -74,6 +75,11 @@ pub struct StartArgs {
     /// --pxe-stub arm64=/usr/lib/systemd/boot/efi/linuxaa64.efi.stub
     #[clap(long = "pxe-stub", value_name = "[ARCH=]PATH")]
     pub pxe_stub: Vec<String>,
+
+    /// Serve the web UI (the output of `goldboot-registry-web/build.sh`) from
+    /// this directory at `/`.
+    #[clap(long, value_name = "DIR")]
+    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -155,6 +161,12 @@ pub async fn run(args: StartArgs) -> Result<()> {
         app = app
             .merge(api::pxe::router())
             .layer(axum::Extension(pxe.clone()));
+    }
+    if let Some(web_dir) = &args.web_dir {
+        if !web_dir.join("index.html").is_file() {
+            warn!(dir = %web_dir.display(), "--web-dir has no index.html");
+        }
+        app = app.fallback_service(ServeDir::new(web_dir));
     }
     let app = app
         .layer(SetResponseHeaderLayer::overriding(
