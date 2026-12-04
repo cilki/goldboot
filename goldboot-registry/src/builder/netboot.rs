@@ -13,9 +13,10 @@ use super::ssh::SshConnection;
 /// finalized — `/proc/cmdline` there is the ground truth for what the
 /// deployed disk boots with.
 pub fn collect(ssh: &mut SshConnection) -> Result<NetbootAssets> {
-    let cmdline = ssh
-        .exec_capture("cat /proc/cmdline")
-        .context("reading /proc/cmdline")?;
+    let cmdline = strip_bootloader_args(
+        &ssh.exec_capture("cat /proc/cmdline")
+            .context("reading /proc/cmdline")?,
+    );
 
     let kernel_path = ssh.exec_capture("ls -1 /boot/vmlinuz* 2>/dev/null | head -n1")?;
     if kernel_path.is_empty() {
@@ -45,4 +46,27 @@ pub fn collect(ssh: &mut SshConnection) -> Result<NetbootAssets> {
         initrd,
         cmdline,
     })
+}
+
+/// Drop the arguments a bootloader adds on its own (GRUB's `BOOT_IMAGE`),
+/// which name a path on the disk rather than anything in the netboot payload.
+fn strip_bootloader_args(cmdline: &str) -> String {
+    cmdline
+        .split_whitespace()
+        .filter(|arg| !arg.starts_with("BOOT_IMAGE="))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_boot_image() {
+        assert_eq!(
+            strip_bootloader_args("BOOT_IMAGE=/boot/vmlinuz-lts root=UUID=abc ro quiet\n"),
+            "root=UUID=abc ro quiet"
+        );
+    }
 }

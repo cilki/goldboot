@@ -42,9 +42,12 @@ pub struct StartArgs {
     #[clap(long, num_args = 0)]
     pub no_accel: bool,
 
-    /// OVMF firmware for build VMs (defaults to the bundled firmware)
-    #[clap(long)]
-    pub ovmf_path: Option<PathBuf>,
+    /// UEFI firmware for build VMs, as [ARCH=]CODE[,VARS]; a bare path means
+    /// amd64. Without VARS, CODE is a combined image. Repeat for more
+    /// architectures. By default, firmware is found through the QEMU firmware
+    /// descriptors installed by QEMU and the distribution's edk2 packages.
+    #[clap(long, value_name = "[ARCH=]CODE[,VARS]")]
+    pub ovmf_path: Vec<String>,
 
     /// goldboot.efi to embed as the chain-loader in multiboot images. Falls
     /// back to $GOLDBOOT_EFI, then <data-dir>/goldboot.efi.
@@ -106,7 +109,11 @@ pub async fn run(args: StartArgs) -> Result<()> {
         storage.clone(),
         BuildConfig {
             no_accel: args.no_accel,
-            ovmf_path: args.ovmf_path.clone(),
+            firmware: args
+                .ovmf_path
+                .iter()
+                .map(|arg| crate::builder::ovmf::parse_override(arg))
+                .collect::<Result<_>>()?,
             goldboot_efi: args.goldboot_efi.clone(),
         },
     )?;

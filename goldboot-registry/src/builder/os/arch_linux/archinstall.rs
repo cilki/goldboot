@@ -9,10 +9,7 @@ use crate::builder::options::partition_layout::PartitionLayout;
 pub struct ArchinstallCredentials {
     #[serde(rename = "!root-password")]
     pub root_password: String,
-    #[serde(
-        rename = "!encryption-password",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption_password: Option<String>,
     #[serde(rename = "!users", skip_serializing_if = "Option::is_none")]
     pub users: Option<Vec<User>>,
@@ -151,6 +148,7 @@ pub struct Profile {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiskEncryption {
     pub partitions: Vec<String>,
+    pub lvm_volumes: Vec<String>,
     pub encryption_type: String,
 }
 
@@ -191,7 +189,17 @@ pub struct ArchinstallConfig {
 /// disk_encryption structures. The root partition's obj_id is shared between
 /// both so that archinstall correctly associates the encryption entry with the
 /// right partition.
-fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Option<DiskEncryption>) {
+///
+/// archinstall wants every partition MiB-aligned with an explicit length, so
+/// the root partition is sized to fill the disk (`disk_bytes`) up to the
+/// 1 MiB archinstall reserves for the backup GPT.
+fn disk_config_from(
+    layout: &PartitionLayout,
+    disk_bytes: u64,
+) -> (DiskLayoutConfiguration, Option<DiskEncryption>) {
+    let disk_mib = (disk_bytes / (1024 * 1024)) as i64;
+    let rest = |start: i64| disk_mib - 1 - start;
+
     fn sector_size() -> SectorSize {
         SectorSize {
             value: 512,
@@ -231,7 +239,7 @@ fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Optio
 
     match layout {
         PartitionLayout::Uefi => {
-            let (root_start, root_size) = mib(-1, 513);
+            let (root_start, root_size) = mib(rest(513), 513);
             let root_part = PartitionModification {
                 btrfs: vec![],
                 flags: vec![],
@@ -263,7 +271,7 @@ fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Optio
             let swap_part = PartitionModification {
                 btrfs: vec![],
                 flags: vec!["swap".to_string()],
-                fs_type: "swap".to_string(),
+                fs_type: "linux-swap".to_string(),
                 obj_id: Uuid::new_v4().to_string(),
                 size: swap_size,
                 mount_options: vec![],
@@ -273,7 +281,7 @@ fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Optio
                 type_field: "primary".to_string(),
                 dev_path: Some("/dev/vda2".to_string()),
             };
-            let (root_start, root_size) = mib(-1, 513 + swap_size_mib);
+            let (root_start, root_size) = mib(rest(513 + swap_size_mib), 513 + swap_size_mib);
             let root_part = PartitionModification {
                 btrfs: vec![],
                 flags: vec![],
@@ -301,7 +309,7 @@ fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Optio
         }
         PartitionLayout::UefiLuks { .. } => {
             let root_obj_id = Uuid::new_v4().to_string();
-            let (root_start, root_size) = mib(-1, 513);
+            let (root_start, root_size) = mib(rest(513), 513);
             let root_part = PartitionModification {
                 btrfs: vec![],
                 flags: vec![],
@@ -326,7 +334,8 @@ fn disk_config_from(layout: &PartitionLayout) -> (DiskLayoutConfiguration, Optio
                 },
                 Some(DiskEncryption {
                     partitions: vec![root_obj_id],
-                    encryption_type: "luks2".to_string(),
+                    lvm_volumes: vec![],
+                    encryption_type: "luks".to_string(),
                 }),
             )
         }
@@ -337,7 +346,8 @@ impl From<&super::ArchLinux> for ArchinstallConfig {
     fn from(value: &super::ArchLinux) -> Self {
         use super::{ArchLinuxAudio, ArchLinuxBootloaderKind};
 
-        let (disk_config, disk_encryption) = disk_config_from(&value.partition_layout);
+        let (disk_config, disk_encryption) =
+            disk_config_from(&value.partition_layout, value.minimum_size.clone().into());
 
         Self {
             archinstall_language: "English".to_string(),
@@ -397,5 +407,30 @@ impl From<&super::ArchLinux> for ArchinstallConfig {
             },
             timezone: value.timezone.0.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_are_aligned_and_fill_the_disk() {
+        let (config, _) = disk_config_from(
+            &PartitionLayout::UefiWithSwap {
+                swap_size_mib: 1024,
+            },
+            8_000_000_000,
+        );
+        let parts = &config.device_modifications[0].partitions;
+        let disk_mib = 8_000_000_000 / (1024 * 1024);
+        let root = parts.last().unwrap();
+        assert_eq!(root.start.value, 513 + 1024);
+        assert_eq!(root.start.value + root.size.value, disk_mib - 1);
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.size.value > 0 && p.size.unit == "MiB")
+        );
     }
 }

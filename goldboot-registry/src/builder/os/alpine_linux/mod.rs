@@ -69,6 +69,13 @@ pub struct AlpineLinux {
 
 impl BuildImage for AlpineLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
+        // An encrypted root needs the passphrase fed to setup-disk, typed at
+        // every boot, and a GRUB core image with cryptodisk support, none of
+        // which is done yet
+        if self.luks.is_some() {
+            anyhow::bail!("LUKS encryption isn't supported for Alpine Linux yet");
+        }
+
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
             // Forward the host SSH port to the installed system's sshd so
@@ -82,12 +89,6 @@ impl BuildImage for AlpineLinux {
             .drive_files(HashMap::from([("public_key".to_string(), public_key)]))?
             .start()?;
 
-        let ntp_opts = if self.ntp.0 { "-c openntpd" } else { "-c none" };
-        let disk_opts = if self.luks.is_some() {
-            "-m sys -e /dev/vda"
-        } else {
-            "-m sys /dev/vda"
-        };
         let root_password = self.root_password.plaintext();
 
         // Send boot command
@@ -100,22 +101,25 @@ impl BuildImage for AlpineLinux {
 			// Configure install
 			enter!(format!("export KEYMAPOPTS='{} {}'", self.locale.keyboard, self.locale.keyboard)),
 			enter!(format!("export HOSTNAMEOPTS='-n {}'", self.hostname.0)),
-			enter!("export INTERFACESOPTS='
+			enter!(format!("export INTERFACESOPTS='
 auto lo
 iface lo inet loopback
 
 auto eth0
 iface eth0 inet dhcp
-    hostname alpine-test'"
+    hostname {}'", self.hostname.0)
 			),
 			enter!("export DNSOPTS='1.1.1.1'"),
 			enter!(format!("export TIMEZONEOPTS='-z {}'", self.timezone.0)),
 			enter!("export PROXYOPTS='none'"),
-			// First mirror = the official CDN; random mirrors (-r) fail often
-			enter!("export APKREPOSOPTS='-1'"),
+			// First mirror = the official CDN; random mirrors (-r) fail often.
+			// Enable the community repository too (sudo and many packages
+			// live there).
+			enter!("export APKREPOSOPTS='-c -1'"),
 			enter!("export SSHDOPTS='-c openssh'"),
-			enter!(format!("export NTPOPTS='{ntp_opts}'")),
-			enter!(format!("export DISKOPTS='{disk_opts}'")),
+			// setup-alpine skips NTP under KVM, so it's set up after the install
+			enter!("export NTPOPTS='-c none'"),
+			enter!("export DISKOPTS='-m sys /dev/vda'"),
 			// Start install (password, password confirmation, no user account,
 			// erase-disk confirmation). Mirror the installer output to the
 			// serial port so we can wait for it without OCR.
@@ -127,8 +131,11 @@ iface eth0 inet dhcp
 			enter!("mkdir -p /mnt/root/.ssh && cp /goldboot/public_key /mnt/root/.ssh/authorized_keys"),
 			enter!("chmod 700 /mnt/root/.ssh && chmod 600 /mnt/root/.ssh/authorized_keys"),
 			enter!("umount /goldboot"),
-			// Reboot into installation
-			enter!("apk add efibootmgr; efibootmgr -n 0003; reboot"),
+			// Reboot into the installation. setup-alpine doesn't register a boot
+			// entry, so add one for the removable-media loader on the ESP and
+			// boot it next (the firmware would otherwise go back to the ISO).
+			enter!("umount /mnt"),
+			enter!("apk add efibootmgr && efibootmgr -n $(efibootmgr -c -d /dev/vda -p 1 -L goldboot -l '\\EFI\\boot\\bootx64.efi' | awk '/ goldboot/{print substr($1,5,4)}') && reboot"),
 		])?;
 
         // Wait for SSH
@@ -156,20 +163,27 @@ grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.ef
         // Install extra packages
         if let Some(packages) = &self.packages {
             if !packages.0.is_empty() {
-                ssh.exec(&format!("apk add {}", packages.0.join(" ")))?;
+                ssh.run(&format!("apk add {}", packages.0.join(" ")))?;
             }
+        }
+
+        if self.ntp.0 {
+            ssh.run("apk add openntpd && rc-update add openntpd default")?;
         }
 
         // Create extra users
         if let Some(users) = &self.users {
             for user in &users.0 {
-                ssh.exec(&format!("adduser -D {}", user.username))?;
-                ssh.exec(&format!(
+                ssh.run(&format!("adduser -D {}", user.username))?;
+                ssh.run(&format!(
                     "echo '{}:{}' | chpasswd",
                     user.username, user.password
                 ))?;
                 if user.sudo {
-                    ssh.exec(&format!("addgroup {} wheel", user.username))?;
+                    ssh.run(
+                        "apk add sudo && echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel",
+                    )?;
+                    ssh.run(&format!("addgroup {} wheel", user.username))?;
                 }
             }
         }
@@ -180,6 +194,9 @@ grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.ef
         } else {
             None
         };
+
+        // The build's key must not stay authorized in the image
+        ssh.run("rm -f /root/.ssh/authorized_keys")?;
 
         // Shutdown
         ssh.shutdown("poweroff")?;

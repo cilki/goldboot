@@ -30,7 +30,7 @@ fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
         bind: format!("127.0.0.1:{port}"),
         data_dir: dir.path().to_path_buf(),
         no_accel: true,
-        ovmf_path: None,
+        ovmf_path: vec![],
         goldboot_efi: None,
         max_upload_size: 16 * 1024 * 1024,
         pxe: false,

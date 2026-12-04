@@ -50,16 +50,15 @@ pub struct Snapshot {
     #[br(count = unique_id_len, try_map = String::from_utf8)]
     pub unique_id: String,
 
-    /// Name of the snapshot
+    /// Name of the snapshot. It's followed by padding that aligns the next
+    /// entry to an 8-byte boundary: fixed fields are 40 bytes
+    /// (8+4+2+2+8+8+4+4), then extra_data_size, unique_id_len, and name_len
+    /// bytes of variable data. The padding is skipped with a seek rather than
+    /// read because QEMU doesn't write it after the last entry, which can end
+    /// the file.
     #[br(count = name_len, try_map = String::from_utf8)]
+    #[br(pad_after = (8 - ((40u64 + extra_data_size as u64 + unique_id_len as u64 + name_len as u64) % 8)) % 8)]
     pub name: String,
-
-    /// Padding to align the entry to an 8-byte boundary.
-    ///
-    /// Fixed fields are 40 bytes (8+4+2+2+8+8+4+4), then extra_data_size,
-    /// unique_id_len, and name_len bytes of variable data.
-    #[br(count = (8 - ((40u64 + extra_data_size as u64 + unique_id_len as u64 + name_len as u64) % 8)) % 8)]
-    _padding: Vec<u8>,
 }
 
 /// Optional extra snapshot data that comes from format updates

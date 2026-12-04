@@ -20,7 +20,7 @@ config snippet, and client usage examples.
 goldboot-registry \
   --bind 127.0.0.1:3000 \
   --data-dir /var/lib/goldboot-registry \
-  [--no-accel] [--ovmf-path PATH] [--goldboot-efi PATH] \
+  [--no-accel] [--ovmf-path [ARCH=]CODE[,VARS]]... [--goldboot-efi PATH] \
   [--max-upload-size <bytes>] \
   [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]...
 ```
@@ -34,14 +34,22 @@ own host. The finished image goes straight into the registry's storage.
 Requirements on the registry host:
 
 - `qemu-system-x86_64` / `qemu-system-aarch64` and `qemu-img`.
+- UEFI firmware for every architecture you build. The registry doesn't bundle
+  any; it finds it through the QEMU firmware descriptors
+  (`share/qemu/firmware/*.json`) that QEMU itself or the distribution's edk2
+  packages install (e.g. `ovmf`/`edk2-ovmf` and `aavmf`/`edk2-aarch64`). Use
+  `--ovmf-path [ARCH=]CODE[,VARS]` to point at firmware elsewhere.
 - Access to `/dev/kvm` for hardware acceleration (builds fall back to slow
   software emulation without it; `--no-accel` forces that).
 - `swtpm` for OS types that need a TPM, and `ansible-playbook` for configs
   that use Ansible steps.
 
-Build state lives under `<data-dir>/.build/`: working disks (kept between
-builds of the same image so they can resume from a checkpoint) and downloaded
-install media. Deleting it is always safe when no build is running.
+Build state lives under `<data-dir>/.build/`: working disks with their UEFI
+variable stores and SSH keys (kept between builds of the same image so they
+can resume from a checkpoint) and downloaded install media. A build resumes
+its VM from the last checkpoint only while the image's configuration is
+unchanged; otherwise it starts over. Deleting it is always safe when no build
+is running.
 
 A build started with `goldboot build --hold` pauses with its VM alive at
 `hold!()` markers and when a command fails. While it is held, the

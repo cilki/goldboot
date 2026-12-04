@@ -1,8 +1,9 @@
+use self::ovmf::Firmware;
 use self::qemu::{Accel, detect_accel};
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use goldboot_image::{
     ElementHeader, ImageArch, ImageConfig, ImageHandle, qcow::Qcow3, validate_ref_segment,
 };
@@ -53,8 +54,9 @@ pub struct BuildOptions {
     /// Disable virtual machine acceleration even when available
     pub no_accel: bool,
 
-    /// OVMF firmware to use instead of the bundled one
-    pub ovmf_path: Option<PathBuf>,
+    /// UEFI firmware to use instead of what the system provides, by
+    /// architecture
+    pub firmware: Vec<(ImageArch, Firmware)>,
 
     /// goldboot.efi to embed as the chain-loader in multiboot images
     pub goldboot_efi: Option<PathBuf>,
@@ -83,12 +85,25 @@ pub struct Builder {
     /// Ephemeral directory for per-run files (SSH keys, FAT images, TPM sockets)
     pub tmp: tempfile::TempDir,
 
-    pub ovmf_path: PathBuf,
+    /// UEFI firmware for the image's architecture
+    pub firmware: Option<Firmware>,
+
+    /// UEFI variable store of the element being built, when the firmware
+    /// keeps its variables separately
+    pub vars_path: Option<PathBuf>,
 
     /// Working qcow2 of the element being built
     pub qcow_path: PathBuf,
 
+    /// SSH keys of the element being built. They're kept with its working
+    /// qcow2 because a VM resumed from a checkpoint still trusts them.
+    pub ssh_dir: PathBuf,
+
     pub qcow: Option<Qcow3>,
+
+    /// Checkpoint the element's VM resumes from, with its memory and devices
+    /// as well as its disk
+    pub resume_from: Option<String>,
 
     /// VNC port for the VM
     pub vnc_port: u16,
@@ -110,32 +125,39 @@ impl Builder {
         context_dir: PathBuf,
         work_dir: PathBuf,
         session: Arc<BuildSession>,
-    ) -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+    ) -> Result<Self> {
+        let tmp = tempfile::tempdir().context("failed to create a temporary directory")?;
 
-        Self {
+        Ok(Self {
             accel: detect_accel(),
             end_time: None,
             qcow: None,
+            resume_from: None,
             qcow_path: element_qcow_path(&work_dir, &name, 0),
+            ssh_dir: element_ssh_dir(&work_dir, &name, 0),
             start_time: None,
             vnc_port: find_open_port(5900, 5999),
             name,
             elements,
-            ovmf_path: tmp.path().join("OVMF.fd"),
+            firmware: None,
+            vars_path: None,
             tmp,
             context_dir,
             work_dir,
             session,
-        }
+        })
     }
 
-    /// Return true if the working qcow2 already contains a snapshot with the given name.
+    /// Return true if the VM resumes from a checkpoint that comes at or after
+    /// the one with the given name, meaning the steps leading up to it are
+    /// already done.
     pub fn has_checkpoint(&self, name: &str) -> bool {
-        self.qcow
-            .as_ref()
-            .map(|q| q.snapshots.iter().any(|s| s.name == name))
-            .unwrap_or(false)
+        self.resume_from.is_some()
+            && self
+                .qcow
+                .as_ref()
+                .map(|q| q.snapshots.iter().any(|s| s.name == name))
+                .unwrap_or(false)
     }
 
     /// The system architecture
@@ -156,25 +178,18 @@ impl Builder {
             bail!("All elements of a multiboot image must share the same architecture");
         }
 
-        // Disable VM acceleration if requested
-        if options.no_accel {
+        // Disable VM acceleration if requested, or when it can't work because
+        // the image is for another architecture
+        let native = match arch {
+            ImageArch::I386 => matches!(std::env::consts::ARCH, "x86" | "x86_64"),
+            _ => ovmf::qemu_arch(arch)? == std::env::consts::ARCH,
+        };
+        if options.no_accel || !native {
             self.accel = Accel::Tcg;
         }
 
-        // Use the given firmware, one from the system, or unpack what's
-        // bundled
-        if let Some(path) = options.ovmf_path {
-            self.ovmf_path = path;
-        } else if let Some(path) = crate::builder::ovmf::find() {
-            self.ovmf_path = path;
-        } else {
-            crate::builder::ovmf::write(arch, &self.ovmf_path)?;
-        }
-
-        // Check OVMF firmware path
-        if !self.ovmf_path.exists() {
-            bail!("No OVMF firmware found");
-        }
+        let firmware = ovmf::resolve(arch, &options.firmware)?;
+        info!(code = %firmware.code.display(), "Using UEFI firmware");
 
         // Each element builds into its own working qcow2, which its VM
         // attaches as the primary drive.
@@ -186,10 +201,31 @@ impl Builder {
             std::fs::create_dir_all(parent)?;
         }
 
+        let vars_paths: Vec<PathBuf> = (0..self.elements.len())
+            .map(|i| element_vars_path(&self.work_dir, &self.name, i))
+            .collect();
+        let ssh_dirs: Vec<PathBuf> = (0..self.elements.len())
+            .map(|i| element_ssh_dir(&self.work_dir, &self.name, i))
+            .collect();
+
+        let config_paths: Vec<PathBuf> = (0..self.elements.len())
+            .map(|i| element_config_path(&self.work_dir, &self.name, i))
+            .collect();
+
         if options.clean {
-            for path in qcow_paths.iter().chain([&alloy_path]) {
+            for path in qcow_paths
+                .iter()
+                .chain(&vars_paths)
+                .chain(&config_paths)
+                .chain([&alloy_path])
+            {
                 if path.exists() {
                     std::fs::remove_file(path)?;
+                }
+            }
+            for dir in &ssh_dirs {
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir)?;
                 }
             }
         }
@@ -213,16 +249,41 @@ impl Builder {
 
         let mut netboot = None;
         for (i, path) in qcow_paths.iter().enumerate() {
-            // Discard a snapshotless qcow left behind by a failed run
+            // Checkpoints only apply to the configuration they were made
+            // with. Discard them when it changed, and discard a snapshotless
+            // qcow left behind by a failed run.
+            let config_path = element_config_path(&self.work_dir, &self.name, i);
+            let config = self.elements[i]
+                .0
+                .serialize_ron(&ron::ser::PrettyConfig::default())?;
             if path.exists() {
-                if let Ok(qcow) = Qcow3::open(path) {
-                    if qcow.snapshots.is_empty() {
-                        std::fs::remove_file(path)?;
+                let stale = match Qcow3::open(path) {
+                    Ok(qcow) if qcow.snapshots.is_empty() => true,
+                    Ok(_) => {
+                        let changed = std::fs::read_to_string(&config_path)
+                            .map(|previous| previous != config)
+                            .unwrap_or(true);
+                        if changed {
+                            info!(element = i, "Configuration changed; discarding checkpoints");
+                        }
+                        changed
+                    }
+                    Err(_) => true,
+                };
+                if stale {
+                    std::fs::remove_file(path)?;
+                    if vars_paths[i].exists() {
+                        std::fs::remove_file(&vars_paths[i])?;
+                    }
+                    if ssh_dirs[i].exists() {
+                        std::fs::remove_dir_all(&ssh_dirs[i])?;
                     }
                 }
             }
+            std::fs::write(&config_path, &config)?;
 
             self.qcow_path = path.clone();
+            self.ssh_dir = ssh_dirs[i].clone();
             self.qcow = Some(if path.exists() {
                 Qcow3::open(path)?
             } else {
@@ -233,11 +294,35 @@ impl Builder {
                 Qcow3::create(path, minimum_size.next_multiple_of(512))?
             });
 
-            // Revert to the last snapshot if one exists
-            if let Some(qcow) = &self.qcow {
-                if let Some(last) = qcow.snapshots.last() {
-                    qcow.revert(&last.name)?;
+            // Split firmware keeps the element's EFI variables in a store of
+            // its own, checkpointed along with its disk
+            self.vars_path = match &firmware.vars_template {
+                Some(template) => {
+                    let vars_path = &vars_paths[i];
+                    if !vars_path.exists() {
+                        ovmf::create_vars(template, vars_path)?;
+                    }
+                    Some(vars_path.clone())
                 }
+                None => None,
+            };
+            self.firmware = Some(firmware.clone());
+
+            // Resume the VM from its last checkpoint. Every writable drive
+            // must have the snapshot for QEMU to load it.
+            self.resume_from = self
+                .qcow
+                .as_ref()
+                .and_then(|qcow| qcow.snapshots.last())
+                .map(|last| last.name.clone())
+                .filter(|name| match &self.vars_path {
+                    Some(vars_path) => Qcow3::open(vars_path)
+                        .map(|vars| vars.snapshot_by_name(name).is_some())
+                        .unwrap_or(false),
+                    None => true,
+                });
+            if let Some(name) = &self.resume_from {
+                info!(checkpoint = %name, "Resuming from checkpoint");
             }
 
             let output = self.elements[i].0.build(self)?;
@@ -310,6 +395,24 @@ pub fn element_qcow_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
     }
 }
 
+/// Return the path of the UEFI variable store that belongs with the working
+/// qcow2 of the element at `index`.
+pub fn element_vars_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
+    element_qcow_path(work_dir, name, index).with_extension("vars.qcow2")
+}
+
+/// Return the path of the configuration the working qcow2 of the element at
+/// `index` was built from.
+pub fn element_config_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
+    element_qcow_path(work_dir, name, index).with_extension("ron")
+}
+
+/// Return the directory of the SSH keys that belong with the working qcow2
+/// of the element at `index`.
+pub fn element_ssh_dir(work_dir: &Path, name: &str, index: usize) -> PathBuf {
+    element_qcow_path(work_dir, name, index).with_extension("ssh")
+}
+
 /// Return the path of the merged multiboot ("alloy") qcow2 for the image
 /// with the given name.
 pub fn alloy_qcow_path(work_dir: &Path, name: &str) -> PathBuf {
@@ -356,6 +459,18 @@ mod tests {
         assert_eq!(
             element_qcow_path(work_dir, "alpine", 2),
             Path::new("/data/.build/qcow/alpine.2.qcow2")
+        );
+        assert_eq!(
+            element_vars_path(work_dir, "alpine", 0),
+            Path::new("/data/.build/qcow/alpine.vars.qcow2")
+        );
+        assert_eq!(
+            element_vars_path(work_dir, "alpine", 2),
+            Path::new("/data/.build/qcow/alpine.2.vars.qcow2")
+        );
+        assert_eq!(
+            element_ssh_dir(work_dir, "alpine", 2),
+            Path::new("/data/.build/qcow/alpine.2.ssh")
         );
         assert_eq!(
             alloy_qcow_path(work_dir, "alpine"),

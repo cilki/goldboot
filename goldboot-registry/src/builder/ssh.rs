@@ -6,30 +6,42 @@ use ssh2::Session;
 use std::{
     io::{BufRead, BufReader, Cursor, Read},
     net::TcpStream,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{debug, info};
 
 use super::qemu::OsCategory;
 
-/// Generate a new random SSH keypair
-pub fn generate_key(directory: &Path) -> Result<PathBuf> {
-    let key_name: String = rand::rng()
-        .sample_iter(&rand::distr::Alphanumeric)
-        .take(12)
-        .map(char::from)
-        .collect();
-    let key_path = directory.join(key_name);
+/// How long to keep trying to reach a VM over SSH.
+const SSH_WAIT: Duration = Duration::from_secs(600);
 
+/// How long one connection attempt waits for the SSH handshake.
+const HANDSHAKE_TIMEOUT_MS: u32 = 15_000;
+
+/// Return the SSH keypair at the given path, generating it first if it
+/// doesn't exist yet.
+pub fn load_or_generate_key(key_path: &Path) -> Result<PathBuf> {
+    if !key_path.exists() || !key_path.with_extension("pub").exists() {
+        if let Some(parent) = key_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_key(key_path)?;
+    }
+    Ok(key_path.to_path_buf())
+}
+
+fn write_key(key_path: &Path) -> Result<()> {
     let private_key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519)?;
-    std::fs::write(&key_path, private_key.to_openssh(LineEnding::LF)?)?;
+    std::fs::write(key_path, private_key.to_openssh(LineEnding::LF)?)?;
+    // OpenSSH (used by Ansible steps) refuses keys others can read
+    std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
     std::fs::write(
         key_path.with_extension("pub"),
         private_key.public_key().to_openssh()?,
     )?;
-
-    Ok(key_path)
+    Ok(())
 }
 
 /// Download and extract sshdog.
@@ -73,9 +85,9 @@ pub struct SshConnection {
 
 impl SshConnection {
     pub fn new(username: &str, private_key: &Path, port: u16) -> Result<SshConnection> {
-        let mut i = 0;
+        info!(username, port, "Waiting for SSH");
+        let deadline = Instant::now() + SSH_WAIT;
         Ok(loop {
-            i += 1;
             debug!("Trying SSH: {}@localhost:{}", username, port);
 
             match Self::connect(username, private_key, port) {
@@ -88,12 +100,17 @@ impl SshConnection {
                         session,
                     };
                 }
-                Err(error) => debug!("{}", error),
+                Err(error) => {
+                    debug!("{}", error);
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "No SSH connection to {username}@localhost:{port} after {}s \
+                             (last error: {error}); check the VM's screen and serial console",
+                            SSH_WAIT.as_secs()
+                        );
+                    }
+                }
             };
-
-            if i > 25 {
-                bail!("Maximum iterations reached");
-            }
 
             std::thread::sleep(Duration::from_secs(5));
         })
@@ -103,8 +120,13 @@ impl SshConnection {
         let mut session = ssh2::Session::new()?;
         session.set_tcp_stream(TcpStream::connect(format!("127.0.0.1:{port}"))?);
 
+        // QEMU's port forward accepts connections whether or not anything in
+        // the guest listens, so don't wait long for a banner that may never
+        // come.
+        session.set_timeout(HANDSHAKE_TIMEOUT_MS);
         session.handshake()?;
         session.userauth_pubkey_file(username, None, private_key, None)?;
+        session.set_timeout(0);
         debug!("Established SSH connection");
         Ok(session)
     }
@@ -219,9 +241,12 @@ impl SshConnection {
             channel.setenv(var, val)?;
         }
 
+        // Log stdout and stderr together. Reading only one would leave the
+        // other to fill the channel window and stall the command.
+        channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
         channel.exec(cmdline)?;
 
-        let mut stdout = BufReader::new(channel.stderr());
+        let mut stdout = BufReader::new(&mut channel);
 
         loop {
             let mut line = String::new();
@@ -258,9 +283,17 @@ impl SshConnection {
         Ok(exit)
     }
 
-    /// Run a command on the VM.
+    /// Run a command on the VM and return its exit code.
     pub fn exec(&mut self, cmdline: &str) -> Result<i32> {
         self.exec_env(cmdline, Vec::new())
+    }
+
+    /// Run a command on the VM, failing if it exits with a nonzero code.
+    pub fn run(&mut self, cmdline: &str) -> Result<()> {
+        match self.exec(cmdline)? {
+            0 => Ok(()),
+            code => bail!("command '{cmdline}' exited with code {code}"),
+        }
     }
 }
 

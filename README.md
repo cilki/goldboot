@@ -190,7 +190,9 @@ goldboot-registry \
 ```
 
 Builds run on the registry's host, so it needs QEMU (`qemu-system-*` and
-`qemu-img`) and, for reasonable build times, access to `/dev/kvm`.
+`qemu-img`), UEFI firmware for each architecture it builds (usually shipped
+with QEMU or in the distribution's `ovmf`/`edk2-ovmf` and `aavmf`/`edk2-aarch64`
+packages), and, for reasonable build times, access to `/dev/kvm`.
 
 > [!WARNING]
 > Anyone who can reach the registry's API can run virtual machines on its

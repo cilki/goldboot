@@ -4,6 +4,7 @@
 //! whole life. API handlers observe and drive a build through its
 //! [`BuildSession`].
 
+use crate::builder::ovmf::Firmware;
 use crate::{
     builder::{
         BuildOptions, Builder, config,
@@ -17,7 +18,7 @@ use goldboot::{
     config::ConfigPath,
     registry::protocol::{BuildStatus, VmInfo},
 };
-use goldboot_image::validate_ref_segment;
+use goldboot_image::{ImageArch, validate_ref_segment};
 use rand::RngExt;
 use std::{
     cell::RefCell,
@@ -37,8 +38,9 @@ pub struct BuildConfig {
     /// Disable virtual machine acceleration even when available
     pub no_accel: bool,
 
-    /// OVMF firmware to use instead of the bundled one
-    pub ovmf_path: Option<PathBuf>,
+    /// UEFI firmware to use instead of what the system provides, by
+    /// architecture
+    pub firmware: Vec<(ImageArch, Firmware)>,
 
     /// goldboot.efi to embed as the chain-loader in multiboot images
     pub goldboot_efi: Option<PathBuf>,
@@ -320,12 +322,12 @@ impl BuildManager {
                 context_dir.clone(),
                 self.work_dir.clone(),
                 build.session.clone(),
-            );
+            )?;
             builder.run(BuildOptions {
                 tag: build.tag.clone(),
                 clean,
                 no_accel: self.config.no_accel,
-                ovmf_path: self.config.ovmf_path.clone(),
+                firmware: self.config.firmware.clone(),
                 goldboot_efi: self.config.goldboot_efi.clone(),
                 output: staged.clone(),
             })?;

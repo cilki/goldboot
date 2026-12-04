@@ -35,7 +35,16 @@ is given (`builder/prompt.rs`) rather than touching the terminal.
    the serial console (e.g. by piping installer output through
    `tee /dev/ttyS0`); fall back to `wait_text_ocr!`, which OCRs the screen and
    is much more compute intensive.
+   Over SSH, use `ssh.run(...)`, which fails the build on a nonzero exit;
+   `ssh.exec(...)` only returns the exit code.
 5. Register the module in `goldboot-registry/src/builder/os/mod.rs`.
+
+Build VMs boot UEFI firmware from the host (see "Firmware" below) and keep
+their EFI variables between reboots, but a deployed image starts out on
+hardware with empty NVRAM. Install the bootloader to the removable-media path
+(`EFI/BOOT/BOOTX64.EFI`), and never hardcode boot entry numbers: when the VM
+must boot something specific next, create the entry and set `BootNext` to it
+(see `alpine_linux`).
 
 ### Developing `build()` against a live VM
 
@@ -58,9 +67,11 @@ qemu.vnc.run(vec![
 Then loop:
 
 1. Run the registry from the working tree in the background, on a scratch data
-   directory: `cargo run -p goldboot-registry -- --data-dir /tmp/goldboot-data`.
-   It must be restarted after every change to a builder, because the builders
-   are compiled into it.
+   directory: `cargo run -p goldboot-registry -- --data-dir /tmp/goldboot-data`
+   (inside `nix-shell`, which provides QEMU and its firmware). It must be
+   restarted after every change to a builder, because the builders are
+   compiled into it. Give it a `TMPDIR` that outlives the shell you start it
+   from.
 2. In a directory holding a `<name>.goldboot.ron` for the new OS, run
    `goldboot build --hold .`. It returns once the build is held at the
    `hold!()` (or at a command that failed).
@@ -76,16 +87,36 @@ Then loop:
 6. `goldboot vm checkpoint <name>` snapshots the VM; pair it with
    `worker.has_checkpoint("<name>")` / `qemu.checkpoint("<name>")` in `build()`
    (see `arch_linux`) so the next build resumes there instead of reinstalling.
-   `goldboot vm restore <name>` rolls a held VM back to retry a step.
+   A resumed build restores the whole VM (memory included) from the last
+   checkpoint, and `has_checkpoint` tells `build()` which steps to skip.
+   Checkpoints are discarded when the image's configuration changes, but not
+   when the builder's code does: pass `--clean` after changing a step that a
+   checkpoint already covers. `goldboot vm restore <name>` rolls a held VM back
+   to retry a step.
 7. `goldboot vm abort`, restart the registry, and build again. Once the VM
    reaches a shell with SSH, finish the install over SSH, remove the `hold!()`,
    and run a plain `goldboot build .` — a `hold!()` left in a `build()` fails
    builds that don't pass `--hold`.
 
+Then check the result: `goldboot deploy <name>:<tag> --output disk.raw
+--confirm` writes the image to a file. Boot it in QEMU with a fresh copy of the
+firmware's variable store to make sure it boots with empty NVRAM, and read
+files out of its partitions (e.g. with `debugfs`) to check that each setting
+in the config took effect.
+
 `goldboot vm continue` resumes a held build's script (`--retry` re-runs the
 command that failed), and `goldboot vm status` shows SSH details for the VM.
 Waits give up after a timeout (`--timeout` for the `vm wait-*` subcommands), so
 a pattern that never matches fails instead of hanging.
+
+## Firmware
+
+The registry doesn't bundle UEFI firmware. `builder/ovmf.rs` finds it for each
+architecture through the QEMU firmware descriptors
+(`share/qemu/firmware/*.json`) installed by QEMU and the distribution's edk2
+packages; `--ovmf-path [ARCH=]CODE[,VARS]` overrides that. The nix shell's
+`qemu` provides firmware for every architecture it emulates, so cross builds
+work there.
 
 ## Updating for a new upstream OS release
 
@@ -117,5 +148,5 @@ a pattern that never matches fails instead of hanging.
   - optionally more than one to select among prod/dev?
 - Make it so agents can drive the install process
   - Implemented as `goldboot build --hold` plus the `goldboot vm` subcommands,
-    but not yet exercised against a real VM
+    and used to fix the Alpine builder against a real VM
 - Bring back encrypted builds (the registry can't serve encrypted images yet)

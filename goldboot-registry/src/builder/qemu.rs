@@ -101,6 +101,10 @@ pub fn detect_accel() -> Accel {
 
 pub fn mimic_hardware() {}
 
+/// Port sshdog listens on inside the guest. It's fixed so a VM resumed from
+/// a checkpoint is still reachable; only the host side of the forward varies.
+const SSHDOG_PORT: u16 = 2222;
+
 /// Wraps a qemu process and provides easy access to VNC and SSH.
 pub struct QemuProcess {
     pub arch: ImageArch,
@@ -180,8 +184,19 @@ pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String>
         "arguments": { "command-line": command },
     });
     stream.write_all(format!("{request}\n").as_bytes())?;
-    line.clear();
-    reader.read_line(&mut line)?;
+
+    // Skip asynchronous events (e.g. the STOP and RESUME around savevm) that
+    // arrive ahead of the command's reply
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            bail!("QMP connection closed before replying to '{command}'");
+        }
+        if !line.contains("\"event\"") {
+            break;
+        }
+        debug!(event = %line.trim(), "QMP event");
+    }
     debug!(command, response = %line.trim(), "QMP response");
 
     if line.contains("Error") || line.contains("error") {
@@ -216,7 +231,7 @@ impl QemuProcess {
             enter!("mount -t vfat /dev/vdb /tmp/goldboot"),
 
             // Spawn the temporary SSH server
-            enter!(format!("/tmp/goldboot/sshdog {} /tmp/goldboot/host_key /tmp/goldboot/public_key", self.ssh_port)),
+            enter!(format!("/tmp/goldboot/sshdog {SSHDOG_PORT} /tmp/goldboot/host_key /tmp/goldboot/public_key")),
         ])?;
 
         Ok(())
@@ -248,7 +263,8 @@ impl QemuProcess {
 
 #[derive(Debug)]
 pub struct QemuArgs {
-    pub bios: String,
+    pub bios: Option<String>,
+    pub loadvm: Option<String>,
     pub blockdev: Vec<String>,
     pub boot: String,
     pub chardev: Vec<String>,
@@ -276,8 +292,6 @@ impl From<QemuArgs> for Vec<String> {
         let mut cmdline = vec![
             String::from("-name"),
             val.name.clone(),
-            String::from("-bios"),
-            val.bios.clone(),
             String::from("-m"),
             val.memory.clone(),
             String::from("-boot"),
@@ -291,6 +305,16 @@ impl From<QemuArgs> for Vec<String> {
             String::from("-rtc"),
             String::from("base=utc"),
         ];
+
+        if let Some(loadvm) = &val.loadvm {
+            cmdline.push(String::from("-loadvm"));
+            cmdline.push(loadvm.clone());
+        }
+
+        if let Some(bios) = &val.bios {
+            cmdline.push(String::from("-bios"));
+            cmdline.push(bios.clone());
+        }
 
         if let Some(cpu) = &val.cpu {
             cmdline.push(String::from("-cpu"));
@@ -384,14 +408,71 @@ impl QemuBuilder {
     pub fn new(worker: &Builder, os_category: OsCategory) -> Self {
         // TODO deterministic port for snapshots
         let ssh_port = rand::rng().random_range(10000..11000);
-        let ssh_private_key = crate::builder::ssh::generate_key(worker.tmp.path()).unwrap();
-        let ssh_host_key = crate::builder::ssh::generate_key(worker.tmp.path()).unwrap();
+        let ssh_private_key =
+            crate::builder::ssh::load_or_generate_key(&worker.ssh_dir.join("id")).unwrap();
+        let ssh_host_key =
+            crate::builder::ssh::load_or_generate_key(&worker.ssh_dir.join("host_key")).unwrap();
         let qmp_socket = worker.tmp.path().join("qmp.sock");
         let serial_socket = worker.tmp.path().join("serial.sock");
+        let arch = worker.arch().expect("arch must be known");
+
+        // Add the output image as a drive
+        // TODO nvme?
+        let mut drive = vec![format!(
+            "file={},if={},cache=writeback,discard=ignore,format=qcow2",
+            worker.qcow_path.display(),
+            match os_category {
+                OsCategory::Darwin => "virtio",
+                OsCategory::Linux => "virtio",
+                OsCategory::Windows => "ide",
+            },
+        )];
+
+        // Split firmware goes in flash next to the VM's own variable store;
+        // a combined image is loaded with -bios, which keeps variables in
+        // memory only.
+        let firmware = worker
+            .firmware
+            .as_ref()
+            .expect("firmware is resolved before building");
+        let bios = match &worker.vars_path {
+            Some(vars_path) => {
+                drive.push(format!(
+                    "if=pflash,unit=0,format=raw,readonly=on,file={}",
+                    firmware.code.display()
+                ));
+                drive.push(format!(
+                    "if=pflash,unit=1,format=qcow2,file={}",
+                    vars_path.display()
+                ));
+                None
+            }
+            None => Some(firmware.code.display().to_string()),
+        };
+
+        let (machine, cpu, vga, device) = match arch {
+            // The virt machine has no legacy VGA or PS/2, so the screen and
+            // keyboard VNC needs are PCI/USB devices
+            ImageArch::Arm64 => (
+                "virt",
+                Some(match worker.accel {
+                    Accel::Kvm => "host",
+                    Accel::Tcg => "max",
+                }),
+                "none",
+                vec![
+                    String::from("virtio-gpu-pci"),
+                    String::from("qemu-xhci"),
+                    String::from("usb-kbd"),
+                ],
+            ),
+            _ => ("pc", None, "std", vec![]),
+        };
 
         Self {
             args: QemuArgs {
-                bios: worker.ovmf_path.display().to_string(),
+                bios,
+                loadvm: worker.resume_from.clone(),
                 blockdev: vec![],
                 chardev: vec![format!(
                     "socket,id=qmp,path={},server=on,wait=off",
@@ -400,27 +481,20 @@ impl QemuBuilder {
                 mon: vec![String::from("chardev=qmp,mode=control")],
                 tpmdev: vec![],
                 boot: String::from("once=d"),
-                cpu: None,
-                device: vec![String::from("virtio-net,netdev=user.0")],
+                cpu: cpu.map(String::from),
+                device: [String::from("virtio-net,netdev=user.0")]
+                    .into_iter()
+                    .chain(device)
+                    .collect(),
 
                 // The VM is only ever seen through VNC
                 display: String::from("none"),
 
-                // Add the output image as a drive
-                // TODO nvme?
-                drive: vec![format!(
-                    "file={},if={},cache=writeback,discard=ignore,format=qcow2",
-                    worker.qcow_path.display(),
-                    match os_category {
-                        OsCategory::Darwin => "virtio",
-                        OsCategory::Linux => "virtio",
-                        OsCategory::Windows => "ide",
-                    },
-                )],
+                drive,
 
                 // This seems to be necessary for the EFI variables to persist
                 global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
-                machine: format!("type=pc,accel={}", worker.accel),
+                machine: format!("type={machine},accel={}", worker.accel),
 
                 // Default to 4GB of memory
                 memory: String::from("4G"),
@@ -434,9 +508,9 @@ impl QemuBuilder {
                 smp: String::from("4,sockets=1,cores=4,threads=1"),
                 usbdevice: vec![],
                 vnc: vec![format!("127.0.0.1:{}", worker.vnc_port % 5900)],
-                vga: String::from("std"),
+                vga: String::from(vga),
             },
-            arch: worker.arch().expect("arch must be known"),
+            arch,
             session: worker.session.clone(),
             sources_dir: worker.work_dir.join("sources"),
             os_category,
@@ -621,8 +695,8 @@ impl QemuBuilder {
 
         self.args.netdev.clear();
         self.args.netdev.push(format!(
-            "user,id=user.0,hostfwd=tcp::{}-:{}",
-            self.ssh_port, self.ssh_port
+            "user,id=user.0,hostfwd=tcp::{}-:{SSHDOG_PORT}",
+            self.ssh_port
         ));
 
         self.drive_files(HashMap::from([
@@ -671,11 +745,10 @@ impl QemuBuilder {
 
         // Start the VM
         let cmdline: Vec<String> = self.args.into();
-        let mut command = Command::new(match &self.arch {
-            ImageArch::Amd64 => "qemu-system-x86_64",
-            ImageArch::Arm64 => "qemu-system-aarch64",
-            _ => bail!("Unknown arch"),
-        });
+        let mut command = Command::new(format!(
+            "qemu-system-{}",
+            crate::builder::ovmf::qemu_arch(self.arch)?
+        ));
         command.args(cmdline.iter());
         die_with_parent(&mut command);
         let mut process = command.spawn()?;
