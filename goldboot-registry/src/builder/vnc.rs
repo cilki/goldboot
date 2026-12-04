@@ -246,21 +246,6 @@ pub fn expand(step: &VmStep) -> Vec<VncCmd> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VncCmd {
-    /// Input the enter key.
-    Enter,
-
-    /// Input the escape key.
-    Escape,
-
-    /// Input the left super button.
-    LeftSuper,
-
-    /// Input the spacebar key.
-    Spacebar,
-
-    /// Input the tab key.
-    Tab,
-
     /// Input the given text characters with a short delay between each.
     Type(String),
 
@@ -526,22 +511,17 @@ impl VncConnection {
             VncCmd::Hold => bail!("a hold cannot be nested inside another command"),
             VncCmd::Type(text) => {
                 for ch in text.chars() {
+                    let shifted = ch.is_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
+                    if shifted {
+                        self.vnc.send_key_event(true, 0xffe1)?;
+                    }
                     if ch == '\n' {
                         self.press(0xff0d)?;
-                    } else if ch.is_uppercase() {
-                        self.vnc.send_key_event(true, 0xffe1)?;
-                        self.press(0x01000000 + ch as u32)?;
-                        self.vnc.send_key_event(false, 0xffe1)?;
                     } else {
-                        match ch {
-                            '~' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')'
-                            | '_' | '+' | '{' | '}' | '|' | ':' | '"' | '<' | '>' | '?' => {
-                                self.vnc.send_key_event(true, 0xffe1)?;
-                                self.press(0x01000000 + ch as u32)?;
-                                self.vnc.send_key_event(false, 0xffe1)?;
-                            }
-                            _ => self.press(0x01000000 + ch as u32)?,
-                        }
+                        self.press(0x01000000 + ch as u32)?;
+                    }
+                    if shifted {
+                        self.vnc.send_key_event(false, 0xffe1)?;
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -617,11 +597,6 @@ impl VncConnection {
                     }
                 }
             }
-            VncCmd::Enter => self.press(0xff0d)?,
-            VncCmd::Tab => self.press(0xff09)?,
-            VncCmd::Spacebar => self.press(0x0020)?,
-            VncCmd::LeftSuper => self.press(0xffeb)?,
-            VncCmd::Escape => self.press(0xff1b)?,
             VncCmd::WaitTextOcr(pattern) => {
                 let re = regex::Regex::new(pattern)?;
                 debug!("Waiting for text matching: {}", pattern);
@@ -655,33 +630,18 @@ impl VncConnection {
 
 pub mod macros {
 
-    /// Spawn a temporary SSH server on the VM.
-    #[macro_export]
-    macro_rules! ssh_server {
-        ($port:expr) => {
-            todo!()
-        };
-    }
-
-    #[macro_export]
-    macro_rules! upload {
-        ($port:expr) => {
-            todo!()
-        };
-    }
-
     #[macro_export]
     macro_rules! enter {
         ($text:expr) => {
             vec![
                 $crate::builder::vnc::VncCmd::Type($text.to_string()),
-                $crate::builder::vnc::VncCmd::Enter,
+                $crate::builder::vnc::VncCmd::Key("enter".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
         () => {
             vec![
-                $crate::builder::vnc::VncCmd::Enter,
+                $crate::builder::vnc::VncCmd::Key("enter".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
@@ -691,17 +651,7 @@ pub mod macros {
     macro_rules! spacebar {
         () => {
             vec![
-                $crate::builder::vnc::VncCmd::Spacebar,
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
-        };
-    }
-
-    #[macro_export]
-    macro_rules! escape {
-        () => {
-            vec![
-                $crate::builder::vnc::VncCmd::Escape,
+                $crate::builder::vnc::VncCmd::Key("space".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
@@ -712,13 +662,13 @@ pub mod macros {
         ($text:expr) => {
             vec![
                 $crate::builder::vnc::VncCmd::Type($text.to_string()),
-                $crate::builder::vnc::VncCmd::Tab,
+                $crate::builder::vnc::VncCmd::Key("tab".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
         () => {
             vec![
-                $crate::builder::vnc::VncCmd::Tab,
+                $crate::builder::vnc::VncCmd::Key("tab".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
@@ -787,7 +737,7 @@ pub mod macros {
     macro_rules! leftSuper {
         () => {
             vec![
-                $crate::builder::vnc::VncCmd::LeftSuper,
+                $crate::builder::vnc::VncCmd::Key("super".into()),
                 $crate::builder::vnc::VncCmd::Wait(2),
             ]
         };
@@ -835,6 +785,12 @@ mod tests {
             vec![0xffe3, 0x01000000 + 'c' as u32]
         );
         assert_eq!(parse_chord("+").unwrap(), vec![0x01000000 + '+' as u32]);
+
+        // The keys the macros press by name
+        assert_eq!(parse_chord("enter").unwrap(), vec![0xff0d]);
+        assert_eq!(parse_chord("tab").unwrap(), vec![0xff09]);
+        assert_eq!(parse_chord("space").unwrap(), vec![0x0020]);
+        assert_eq!(parse_chord("super").unwrap(), vec![0xffeb]);
 
         assert!(parse_chord("f13").is_err());
         assert!(parse_chord("ctrl+bogus").is_err());
