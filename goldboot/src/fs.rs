@@ -32,7 +32,7 @@ pub fn partition_device_path(parent: &Path, index: u32) -> PathBuf {
     PathBuf::from(out)
 }
 
-fn is_block_device(path: &Path) -> bool {
+pub fn is_block_device(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.file_type().is_block_device())
         .unwrap_or(false)
@@ -52,7 +52,7 @@ fn is_ext_filesystem(partition_path: &Path) -> Result<bool> {
 }
 
 /// Query the kernel's view of a block device's size in bytes via `BLKGETSIZE64`.
-fn blkgetsize64(path: &Path) -> Result<u64> {
+pub fn blkgetsize64(path: &Path) -> Result<u64> {
     let f = OpenOptions::new().read(true).open(path)?;
     let mut size: u64 = 0;
     let ret = unsafe { libc::ioctl(f.as_raw_fd(), BLKGETSIZE64, &mut size as *mut u64) };

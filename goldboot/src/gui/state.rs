@@ -1,13 +1,13 @@
-use crate::boot::{DEFAULT_EFI_PATH, EspInfo, register_boot_entry};
+use crate::boot::register_deployed_boot_entry;
 use crate::fs::resize_partition_fs;
-use crate::gpt::{extend_last_partition, find_esp, fixup_backup_gpt};
+use crate::gpt::{extend_last_partition, fixup_backup_gpt};
 use crate::registry::protocol::RegistryImageEntry;
 use crate::{can_preload, registry::Client};
 use goldboot_image::ImageHandle;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// What the user picked on the SelectImage screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -290,22 +290,7 @@ fn post_write_hooks(
         }
     }
 
-    match find_esp(device_path) {
-        Ok(Some(esp)) => {
-            let esp_info = EspInfo {
-                partition_number: esp.index,
-                partition_start_lba: esp.first_lba,
-                partition_size_lba: esp.last_lba - esp.first_lba + 1,
-                partition_guid: esp.unique_guid,
-            };
-            if let Err(err) = register_boot_entry(&esp_info, "goldboot", DEFAULT_EFI_PATH) {
-                warn!(error = ?err, "Failed to register EFI boot entry");
-            }
-        }
-        Ok(None) => info!("Skipping boot entry: no ESP found in GPT"),
-        Err(err) => warn!(error = ?err, "Failed to read GPT for ESP discovery"),
-    }
-
+    register_deployed_boot_entry(device_path);
     Ok(())
 }
 

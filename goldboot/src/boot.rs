@@ -5,7 +5,11 @@ use efivar::{
     },
     efi::{Variable, VariableFlags},
 };
+use std::path::Path;
+use tracing::{info, warn};
 use uuid::Uuid;
+
+use crate::gpt::{PartitionEntry, find_esp};
 
 /// Default EFI binary path (the removable-media fallback) for the current
 /// architecture. Every properly-built bootable image populates this path on
@@ -27,6 +31,17 @@ pub struct EspInfo {
     pub partition_start_lba: u64,
     pub partition_size_lba: u64,
     pub partition_guid: Uuid,
+}
+
+impl From<&PartitionEntry> for EspInfo {
+    fn from(entry: &PartitionEntry) -> Self {
+        Self {
+            partition_number: entry.index,
+            partition_start_lba: entry.first_lba,
+            partition_size_lba: entry.last_lba - entry.first_lba + 1,
+            partition_guid: entry.unique_guid,
+        }
+    }
 }
 
 fn build_file_path_list(esp: &EspInfo, efi_path: &str) -> FilePathList {
@@ -105,6 +120,22 @@ pub fn register_boot_entry(esp: &EspInfo, description: &str, efi_path: &str) -> 
     );
 
     Ok(boot_id)
+}
+
+/// Point a `goldboot` boot entry at [`DEFAULT_EFI_PATH`] on the ESP of the
+/// freshly-deployed disk at `device`. Failures are logged rather than
+/// returned: the image is already written, and the entry can be created by
+/// hand.
+pub fn register_deployed_boot_entry(device: &Path) {
+    match find_esp(device) {
+        Ok(Some(esp)) => {
+            if let Err(err) = register_boot_entry(&(&esp).into(), "goldboot", DEFAULT_EFI_PATH) {
+                warn!(error = ?err, "Failed to register EFI boot entry");
+            }
+        }
+        Ok(None) => info!("Skipping boot entry: no ESP found in GPT"),
+        Err(err) => warn!(error = ?err, "Failed to read GPT for ESP discovery"),
+    }
 }
 
 /// Describe what [`register_boot_entry`] would do, without writing anything.

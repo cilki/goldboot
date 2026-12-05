@@ -162,12 +162,7 @@ pub fn scan_disk<S: Read + Write + Seek>(
             };
             targets.push(BootTarget {
                 disk: disk_name.to_string(),
-                esp: EspInfo {
-                    partition_number: entry.index,
-                    partition_start_lba: entry.first_lba,
-                    partition_size_lba: entry.last_lba - entry.first_lba + 1,
-                    partition_guid: entry.unique_guid,
-                },
+                esp: EspInfo::from(entry),
                 part_dev: part_dev.clone(),
                 efi_path: format!("\\EFI\\{loader_dir}\\{file_name}"),
                 loader_dir,
