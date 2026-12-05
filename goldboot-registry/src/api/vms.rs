@@ -1,7 +1,7 @@
 //! Test VM endpoints: boot an image from the library in a throwaway VM, and
 //! see and drive its screen.
 
-use super::ApiError;
+use super::{ApiError, blocking};
 use crate::{
     display,
     vms::{StartError, TestVm, VmManager},
@@ -35,15 +35,6 @@ fn find(manager: &VmManager, id: &str) -> Result<Arc<TestVm>, ApiError> {
     manager
         .get(id)
         .ok_or_else(|| ApiError::not_found(format!("no VM with ID '{id}'")))
-}
-
-/// Run blocking work off the async executor.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|_| ApiError::internal("task failed"))?
 }
 
 /// `POST /v1/vms` — boot an image from the library.

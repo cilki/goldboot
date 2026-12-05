@@ -14,6 +14,7 @@ use crate::{
         qemu::{self, Hardware, OsCategory, QemuArgs},
         vnc::{self, VncScreenshot},
     },
+    builds::{BuildManager, catch_panic, push_forgetting_oldest, unix_now},
     cpu::CpuSampler,
     storage::Storage,
 };
@@ -31,7 +32,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tracing::{error, info, warn};
 
@@ -71,13 +72,6 @@ impl std::fmt::Display for StartError {
             StartError::Internal(e) => write!(f, "{e:#}"),
         }
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// How to reach a running VM from the registry host.
@@ -477,29 +471,16 @@ impl VmManager {
             .map_err(StartError::Internal)?;
 
         let vm = Arc::new(TestVm::new(
-            crate::builds::BuildManager::new_id(),
+            BuildManager::new_id(),
             name.to_string(),
             tag.to_string(),
         ));
-        {
-            let mut vms = self.vms.lock().unwrap();
-
-            // Forget the oldest stopped VMs
-            let mut excess = vms
-                .iter()
-                .filter(|vm| !vm.state().is_active())
-                .count()
-                .saturating_sub(MAX_FINISHED_VMS - 1);
-            vms.retain(|vm| {
-                if excess > 0 && !vm.state().is_active() {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            vms.push(vm.clone());
-        }
+        push_forgetting_oldest(
+            &mut self.vms.lock().unwrap(),
+            vm.clone(),
+            MAX_FINISHED_VMS,
+            |vm| vm.state().is_active(),
+        );
 
         let manager = self.clone();
         let thread_vm = vm.clone();
@@ -516,17 +497,7 @@ impl VmManager {
         info!(vm = %vm.id, image = %image, "Starting test VM");
 
         let dir = self.run_dir.join(&vm.id);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.boot(&vm, &image_path, &firmware, &dir)
-        }))
-        .unwrap_or_else(|panic| {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            Err(anyhow!("the VM panicked: {message}"))
-        });
+        let result = catch_panic("the VM", || self.boot(&vm, &image_path, &firmware, &dir));
 
         // Everything the guest wrote goes with the overlay
         if let Err(e) = std::fs::remove_dir_all(&dir) {

@@ -82,11 +82,46 @@ impl std::fmt::Display for StartError {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Run the body of a build or test VM thread, turning a panic into an error
+/// so it can't leave the build or VM looking alive forever.
+pub(crate) fn catch_panic(what: &str, body: impl FnOnce() -> Result<()>) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        Err(anyhow!("{what} panicked: {message}"))
+    })
+}
+
+/// Append a new (active) entry to a list kept oldest first, forgetting the
+/// oldest finished entries so that at most `max_finished` remain once it
+/// finishes too.
+pub(crate) fn push_forgetting_oldest<T>(
+    list: &mut Vec<Arc<T>>,
+    entry: Arc<T>,
+    max_finished: usize,
+    is_active: impl Fn(&T) -> bool,
+) {
+    let mut excess = list
+        .iter()
+        .filter(|e| !is_active(e))
+        .count()
+        .saturating_sub(max_finished - 1);
+    list.retain(|e| {
+        let forget = excess > 0 && !is_active(e);
+        excess -= forget as usize;
+        !forget
+    });
+    list.push(entry);
 }
 
 /// A build the registry is running or has recently run.
@@ -302,22 +337,9 @@ impl BuildManager {
                 )));
             }
 
-            // Forget the oldest finished builds
-            let mut excess = builds
-                .iter()
-                .filter(|b| !b.session.state().is_active())
-                .count()
-                .saturating_sub(MAX_FINISHED_BUILDS - 1);
-            builds.retain(|b| {
-                if excess > 0 && !b.session.state().is_active() {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
+            push_forgetting_oldest(&mut builds, build.clone(), MAX_FINISHED_BUILDS, |b| {
+                b.session.state().is_active()
             });
-
-            builds.push(build.clone());
         }
 
         let manager = self.clone();
@@ -348,8 +370,7 @@ impl BuildManager {
             .join("staged")
             .join(format!("{}.gb", build.id));
 
-        // A panic in a builder must not leave the build looking alive forever
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let result = catch_panic("the builder", || {
             let mut builder = Builder::new(
                 build.name.clone(),
                 elements,
@@ -370,14 +391,6 @@ impl BuildManager {
             build.session.set_phase(BuildPhase::Storing);
             self.storage.adopt(&build.name, &build.tag, &staged)?;
             Ok(())
-        }))
-        .unwrap_or_else(|panic| {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            Err(anyhow!("the builder panicked: {message}"))
         });
 
         match &result {
@@ -498,6 +511,25 @@ mod tests {
         let dir = manager.context_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file), content).unwrap();
+    }
+
+    #[test]
+    fn only_the_oldest_finished_entries_are_forgotten() {
+        // (id, active)
+        let mut list: Vec<Arc<(u8, bool)>> = [(0, false), (1, true), (2, false), (3, false)]
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        push_forgetting_oldest(&mut list, Arc::new((4, true)), 2, |e| e.1);
+        let ids: Vec<u8> = list.iter().map(|e| e.0).collect();
+        assert_eq!(ids, [1, 3, 4]);
+    }
+
+    #[test]
+    fn panics_become_errors() {
+        let error = catch_panic("the test", || panic!("boom")).unwrap_err();
+        assert_eq!(error.to_string(), "the test panicked: boom");
+        assert!(catch_panic("the test", || Ok(())).is_ok());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Image endpoints: list, manifest, clusters (range-supported), push, delete.
 
+use super::{ApiError, blocking};
 use crate::{cmd::start::ServerConfig, storage::Storage, vms::VmManager};
 use anyhow::Result;
 use axum::{
@@ -12,7 +13,7 @@ use axum::{
 use futures_util::TryStreamExt;
 use goldboot::registry::protocol::{ImageListResponse, MANIFEST_CONTENT_TYPE, RegistryImageEntry};
 use goldboot_image::ImageHandle;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
@@ -53,24 +54,27 @@ pub async fn list(
     Ok(Json(ImageListResponse { images }))
 }
 
+/// The path of an image in the library, or why there's none.
+fn existing_image(storage: &Storage, name: &str, tag: &str) -> Result<PathBuf, ApiError> {
+    let path = storage
+        .image_path(name, tag)
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    if !path.exists() {
+        return Err(ApiError::not_found(format!(
+            "no image {name}:{tag} in the registry"
+        )));
+    }
+    Ok(path)
+}
+
 /// `GET /v1/images/:name/tags/:tag/manifest`
 pub async fn manifest(
     storage: axum::extract::Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
-) -> Result<Response, super::ApiError> {
-    use super::ApiError;
-
+) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
-    let blob_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-        let path = storage
-            .image_path(&name, &tag)
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-        if !path.exists() {
-            return Err(ApiError::not_found(format!(
-                "no image {name}:{tag} in the registry"
-            )));
-        }
-
+    let blob_bytes = blocking(move || {
+        let path = existing_image(&storage, &name, &tag)?;
         let read = || -> Result<Vec<u8>> {
             let mut handle = ImageHandle::open(&path)?;
             if handle.directory.is_none() {
@@ -86,8 +90,7 @@ pub async fn manifest(
             ApiError::internal(format!("{e:#}"))
         })
     })
-    .await
-    .map_err(|_| ApiError::internal("task failed"))??;
+    .await?;
 
     Ok((
         [(
@@ -104,19 +107,10 @@ pub async fn manifest(
 pub async fn screenshot(
     storage: axum::extract::Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
-) -> Result<Response, super::ApiError> {
-    use super::ApiError;
-
+) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
-    let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-        let path = storage
-            .image_path(&name, &tag)
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-        if !path.exists() {
-            return Err(ApiError::not_found(format!(
-                "no image {name}:{tag} in the registry"
-            )));
-        }
+    let png = blocking(move || {
+        let path = existing_image(&storage, &name, &tag)?;
         ImageHandle::open(&path)
             .and_then(|handle| handle.read_screenshot())
             .map_err(|e| {
@@ -125,8 +119,7 @@ pub async fn screenshot(
             })?
             .ok_or_else(|| ApiError::not_found(format!("image {name}:{tag} has no screenshot")))
     })
-    .await
-    .map_err(|_| ApiError::internal("task failed"))??;
+    .await?;
 
     Ok((
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],

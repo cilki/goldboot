@@ -1,7 +1,7 @@
 //! Build endpoints: start a build from an uploaded context, then observe and
 //! drive its VM.
 
-use super::ApiError;
+use super::{ApiError, blocking};
 use crate::{
     builder::{
         qemu,
@@ -48,15 +48,6 @@ fn find(manager: &BuildManager, id: &str) -> Result<Arc<Build>, ApiError> {
     manager
         .get(id)
         .ok_or_else(|| ApiError::not_found(format!("no build with ID '{id}'")))
-}
-
-/// Run blocking work off the async executor.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|_| ApiError::internal("task failed"))?
 }
 
 #[derive(Deserialize)]
