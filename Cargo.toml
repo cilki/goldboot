@@ -12,7 +12,6 @@ resolver = "3"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
-fossable = "0.1.2"
 hex = "0.4.3"
 rand = "0.10.4"
 regex = "1.13.2"
@@ -23,8 +22,3 @@ tracing = "0.1.44"
 zstd = "0.14.5"
 reqwest = "0.13.5"
 roniker = { version = "0.5.0" }
-
-# Unreleased serde_win_unattend changes the Windows builders need; drop once
-# 0.4.0 is published
-[patch.crates-io]
-serde_win_unattend = { path = "../serde_win_unattend" }

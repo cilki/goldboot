@@ -9,8 +9,10 @@ use crate::{
     },
     cpu::CpuSampler,
     enter,
+    isos::IsoLibrary,
 };
 use anyhow::{Result, bail};
+use goldboot::registry::protocol::IsoRef;
 use goldboot_image::ImageArch;
 use rand::RngExt;
 use std::{
@@ -490,6 +492,7 @@ pub struct QemuBuilder {
     args: QemuArgs,
     session: Arc<BuildSession>,
     sources_dir: PathBuf,
+    isos: Arc<IsoLibrary>,
     ssh_port: u16,
     ssh_private_key: PathBuf,
     ssh_host_key: PathBuf,
@@ -537,6 +540,7 @@ impl QemuBuilder {
             arch,
             session: worker.session.clone(),
             sources_dir: worker.work_dir.join("sources"),
+            isos: worker.isos.clone(),
             os_category,
             ssh_port,
             ssh_private_key,
@@ -548,13 +552,20 @@ impl QemuBuilder {
         }
     }
 
-    /// Attach ISO from cache.
+    /// Attach an ISO from the registry's library or the download cache.
     pub fn with_iso(mut self, iso: &Iso) -> Result<Self> {
-        self.args.drive.push(format!(
-            "file={},media=cdrom,read-only=on",
-            SourceCache::open(self.sources_dir.clone())?
-                .get(iso.url.clone().to_string(), iso.checksum.clone())?
-        ));
+        let path = match IsoRef::from_url(&iso.url) {
+            Some(r) => self
+                .isos
+                .resolve(&r?, iso.checksum.as_deref())?
+                .to_string_lossy()
+                .to_string(),
+            None => SourceCache::open(self.sources_dir.clone())?
+                .get(iso.url.clone().to_string(), iso.checksum.clone())?,
+        };
+        self.args
+            .drive
+            .push(format!("file={path},media=cdrom,read-only=on"));
 
         Ok(self)
     }

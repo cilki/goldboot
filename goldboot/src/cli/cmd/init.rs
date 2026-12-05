@@ -16,13 +16,9 @@ use crate::{
 };
 
 fn print_banner() {
-    if console::colors_enabled() {
-        let style = Style::new().yellow();
-
+    if let Some(emblem) = cilki::terminal::banner(&cilki::emblem::GOLDBOOT, 56, 7) {
         println!();
-        for line in fossable::goldboot_word() {
-            println!("  {}", style.apply_to(line));
-        }
+        print!("{emblem}");
         println!();
     }
 }

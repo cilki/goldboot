@@ -12,6 +12,7 @@ use crate::{
         vnc::{self, VncScreenshot},
     },
     cpu::CpuSampler,
+    isos::IsoLibrary,
     storage::Storage,
 };
 use anyhow::{Context, Result, anyhow};
@@ -196,13 +197,19 @@ pub struct BuildManager {
     /// Persistent build state: `<data_dir>/.build`
     work_dir: PathBuf,
     storage: Arc<Storage>,
+    isos: Arc<IsoLibrary>,
     config: BuildConfig,
     /// Oldest first
     builds: Mutex<Vec<Arc<Build>>>,
 }
 
 impl BuildManager {
-    pub fn new(data_dir: &Path, storage: Arc<Storage>, config: BuildConfig) -> Result<Arc<Self>> {
+    pub fn new(
+        data_dir: &Path,
+        storage: Arc<Storage>,
+        isos: Arc<IsoLibrary>,
+        config: BuildConfig,
+    ) -> Result<Arc<Self>> {
         // A leading dot keeps the directory out of image listings
         let work_dir = data_dir.join(".build");
 
@@ -220,6 +227,7 @@ impl BuildManager {
         Ok(Arc::new(Self {
             work_dir,
             storage,
+            isos,
             config,
             builds: Mutex::new(Vec::new()),
         }))
@@ -376,6 +384,7 @@ impl BuildManager {
                 elements,
                 context_dir.clone(),
                 self.work_dir.clone(),
+                self.isos.clone(),
                 build.session.clone(),
             )?;
             builder.run(BuildOptions {
@@ -504,7 +513,8 @@ mod tests {
 
     fn manager(data_dir: &Path) -> Arc<BuildManager> {
         let storage = Arc::new(Storage::new(data_dir).unwrap());
-        BuildManager::new(data_dir, storage, BuildConfig::default()).unwrap()
+        let isos = Arc::new(IsoLibrary::new(data_dir).unwrap());
+        BuildManager::new(data_dir, storage, isos, BuildConfig::default()).unwrap()
     }
 
     fn write_context(manager: &BuildManager, id: &str, file: &str, content: &str) {

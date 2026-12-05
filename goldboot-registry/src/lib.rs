@@ -7,6 +7,7 @@ pub mod builds;
 pub mod cmd;
 pub mod cpu;
 pub mod display;
+pub mod isos;
 pub mod pxe;
 pub mod storage;
 pub mod vms;

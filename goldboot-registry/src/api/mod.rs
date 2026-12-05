@@ -1,5 +1,6 @@
 pub mod builds;
 pub mod images;
+pub mod isos;
 pub mod os;
 pub mod pxe;
 pub mod vms;

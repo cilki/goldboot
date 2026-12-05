@@ -93,7 +93,7 @@ impl SourceCache {
         Ok(path.to_string_lossy().to_string())
     }
 
-    fn verify_checksum(path: String, checksum: &str) -> Result<()> {
+    pub(crate) fn verify_checksum(path: String, checksum: &str) -> Result<()> {
         // "None" shortcut
         if checksum == "none" {
             return Ok(());

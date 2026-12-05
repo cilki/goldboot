@@ -124,7 +124,8 @@ and an IDE disk, and files reach the guest on USB drives
 `WINDOWS_START_SSH` at the first logon (see `windows_11`) and wait for
 `WINDOWS_SSH_READY` on the serial console before connecting. Commands sent
 over SSH run in `cmd.exe` through a temporary batch file, so they can contain
-double quotes. The unattend types come from the `serde_win_unattend` crate.
+double quotes. The unattend types live in
+`goldboot-registry/src/builder/unattend.rs`.
 
 ## Firmware
 
@@ -134,6 +135,24 @@ architecture through the QEMU firmware descriptors
 packages; `--ovmf-path [ARCH=]CODE[,VARS]` overrides that. The nix shell's
 `qemu` provides firmware for every architecture it emulates, so cross builds
 work there.
+
+## ISO library
+
+Install media that can't easily be downloaded (e.g. Windows) is stored in the
+registry and referenced from a config as
+`Iso(url: "registry:<name>:<tag>", checksum: Some("sha256:..."))`. The tag is
+required. Names and tags follow the same rules as image names (no leading dot);
+by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
+`windows-11:24h2-amd64`.
+
+- `goldboot iso push <file> <name>:<tag> [--replace]` uploads one and prints
+  the line to reference it with; `goldboot iso list`, `info`, and `delete`
+  manage the library. The GUI doesn't show it.
+- The registry keeps them at `<data_dir>/.iso/<name>/<tag>.iso`
+  (`goldboot-registry/src/isos.rs`), next to a `<tag>.iso.json` with the
+  SHA256. ISOs copied there by hand are hashed the first time it's needed.
+- `QemuBuilder::with_iso` resolves `registry:` URLs through the library; other
+  URLs go through the download cache (`builder/sources.rs`).
 
 ## Updating for a new upstream OS release
 

@@ -2,6 +2,7 @@ use self::ovmf::Firmware;
 use self::qemu::{Accel, detect_accel};
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
+use crate::isos::IsoLibrary;
 
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::BuildPhase;
@@ -31,6 +32,7 @@ pub mod session;
 pub mod sources;
 pub mod ssh;
 pub mod steps;
+pub mod unattend;
 pub mod vnc;
 
 /// A random alphanumeric name for a temporary file.
@@ -92,6 +94,9 @@ pub struct Builder {
     /// downloaded install media)
     pub work_dir: PathBuf,
 
+    /// Install media stored in the registry (`registry:<name>:<tag>` URLs)
+    pub isos: Arc<IsoLibrary>,
+
     /// Ephemeral directory for per-run files (SSH keys, FAT images, TPM sockets)
     pub tmp: tempfile::TempDir,
 
@@ -134,6 +139,7 @@ impl Builder {
         elements: Vec<OsConfig>,
         context_dir: PathBuf,
         work_dir: PathBuf,
+        isos: Arc<IsoLibrary>,
         session: Arc<BuildSession>,
     ) -> Result<Self> {
         let tmp = tempfile::tempdir().context("failed to create a temporary directory")?;
@@ -154,6 +160,7 @@ impl Builder {
             tmp,
             context_dir,
             work_dir,
+            isos,
             session,
         })
     }

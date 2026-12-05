@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_win_unattend::*;
 use smart_default::SmartDefault;
 use tracing::debug;
 use validator::Validate;
@@ -15,6 +14,7 @@ use crate::{
             product_key, timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{OsCategory, QemuBuilder},
+        unattend::*,
     },
     enter, wait,
 };
@@ -47,6 +47,9 @@ pub struct Windows10 {
     /// Windows product key (leave unset to use a generic/evaluation key)
     pub product_key: Option<product_key::ProductKey>,
 
+    /// Install media. Microsoft doesn't offer stable download links, so this
+    /// is usually an ISO uploaded to the registry with `goldboot iso push`
+    /// (e.g. "registry:windows-10:22h2-amd64").
     #[default(Iso {
         url: "http://example.com".parse().unwrap(),
         checksum: None,
@@ -222,10 +225,7 @@ impl Windows10 {
             ],
         };
 
-        Ok(format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{}",
-            quick_xml::se::to_string(&unattended)?
-        ))
+        unattended.to_xml()
     }
 }
 

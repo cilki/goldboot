@@ -15,11 +15,11 @@
 
 use crate::registry::protocol::{
     BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ContinueRequest,
-    ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest,
-    MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry, OsListResponse, PowerAction,
-    PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER,
-    SCREEN_WIDTH_HEADER, SerialResponse, StartTestVmRequest, TestVmListResponse, TestVmStatus,
-    TextResponse,
+    ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest, IsoEntry,
+    IsoListResponse, IsoRef, MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry,
+    OsListResponse, PowerAction, PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER,
+    SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER, SerialResponse, StartTestVmRequest,
+    TestVmListResponse, TestVmStatus, TextResponse,
 };
 use anyhow::{Context, Result, bail};
 use goldboot_image::{
@@ -281,6 +281,54 @@ impl Client {
             .max_by_key(|e| e.timestamp)
             .map(|e| e.tag)
             .ok_or_else(|| anyhow::anyhow!("no image named '{name}' in the registry"))
+    }
+
+    // ── ISO library ─────────────────────────────────────────────────────
+
+    pub fn list_isos(&self) -> Result<Vec<IsoEntry>> {
+        Ok(self.get_json::<IsoListResponse>("isos")?.isos)
+    }
+
+    /// Look up an ISO in the library. The registry hashes it first if that
+    /// hasn't been done yet, which can take a while for a big one.
+    pub fn iso_info(&self, iso: &IsoRef) -> Result<IsoEntry> {
+        let resp = self
+            .request(Method::GET, &format!("isos/{}/tags/{}", iso.name, iso.tag))?
+            .timeout(Duration::from_secs(60 * 30))
+            .send()?;
+        Ok(check(resp)?.json()?)
+    }
+
+    /// Whether the library has the given ISO.
+    pub fn has_iso(&self, iso: &IsoRef) -> Result<bool> {
+        Ok(self.list_isos()?.iter().any(|e| e.iso_ref() == *iso))
+    }
+
+    /// Upload `len` bytes of install media to the library. Unless `replace`
+    /// is set, the registry refuses to overwrite an existing ISO.
+    pub fn push_iso(
+        &self,
+        iso: &IsoRef,
+        body: impl std::io::Read + Send + 'static,
+        len: u64,
+        replace: bool,
+    ) -> Result<IsoEntry> {
+        let mut path = format!("isos/{}/tags/{}", iso.name, iso.tag);
+        if replace {
+            path += "?replace=true";
+        }
+        let resp = self
+            .request(Method::PUT, &path)?
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(reqwest::blocking::Body::sized(body, len))
+            // Install media runs to many gigabytes
+            .timeout(Duration::from_secs(60 * 60 * 12))
+            .send()?;
+        Ok(check(resp)?.json()?)
+    }
+
+    pub fn delete_iso(&self, iso: &IsoRef) -> Result<()> {
+        self.delete(&format!("isos/{}/tags/{}", iso.name, iso.tag))
     }
 
     // ── Operating systems ───────────────────────────────────────────────

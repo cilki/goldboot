@@ -103,7 +103,8 @@ impl Storage {
             let Some(name) = name_os.to_str() else {
                 continue;
             };
-            if validate_component(name).is_err() {
+            // Dot directories hold registry state (`.build`, `.iso`, `.pxe`)
+            if name.starts_with('.') || validate_component(name).is_err() {
                 continue;
             }
             for tag_entry in fs::read_dir(name_entry.path())? {
@@ -174,6 +175,17 @@ mod tests {
 
         let listing = s.list().unwrap();
         assert_eq!(listing, vec![("img".into(), "tag".into())]);
+    }
+
+    #[test]
+    fn list_skips_dot_directories() {
+        let dir = tempdir().unwrap();
+        let s = Storage::new(dir.path()).unwrap();
+        for state in [".build", ".iso"] {
+            fs::create_dir_all(dir.path().join(state)).unwrap();
+            fs::write(dir.path().join(state).join("x.gb"), b"").unwrap();
+        }
+        assert!(s.list().unwrap().is_empty());
     }
 
     #[test]

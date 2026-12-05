@@ -1,7 +1,6 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use serde_win_unattend::*;
 use smart_default::SmartDefault;
 use std::collections::HashMap;
 use tracing::{debug, info};
@@ -23,6 +22,7 @@ use crate::{
         },
         prompt::{Prompt, Prompter, select_from},
         qemu::{Accel, OsCategory, QemuBuilder, WINDOWS_SSH_READY, WINDOWS_START_SSH},
+        unattend::*,
     },
     key, wait_text_serial,
 };
@@ -78,7 +78,8 @@ pub struct Windows11 {
     pub debloat: Option<Win11Debloat>,
 
     /// Install media. Microsoft doesn't offer stable download links, so this
-    /// is usually a local file (e.g. "file:///path/to/Win11.iso").
+    /// is usually an ISO uploaded to the registry with `goldboot iso push`
+    /// (e.g. "registry:windows-11:24h2-amd64").
     #[default(Iso {
         url: "http://example.com".parse().unwrap(),
         checksum: None,
@@ -471,7 +472,7 @@ impl Windows11 {
 
         unattend
             .to_xml()
-            .map_err(|e| anyhow::anyhow!("Failed to serialize Autounattend.xml: {e}"))
+            .context("Failed to serialize Autounattend.xml")
     }
 }
 

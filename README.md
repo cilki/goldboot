@@ -289,6 +289,23 @@ If your proxy uses a self-signed TLS certificate (homelab, internal CA),
 drop the CA bundle at `~/.config/goldboot/registry-cas.pem` and the client
 will trust it without disabling certificate verification.
 
+### Install media that can't be downloaded
+
+Some install media (Windows, for example) has no stable download link. Upload
+it to the registry's ISO library and reference it from a config by name and
+tag:
+
+```sh
+goldboot iso push Win11_24H2_English_x64.iso windows-11:24h2-amd64
+goldboot iso list
+```
+
+```ron
+iso: Iso(url: "registry:windows-11:24h2-amd64", checksum: Some("sha256:...")),
+```
+
+`goldboot iso push` and `goldboot iso info` print the exact line to use.
+
 ### PXE netboot
 
 The registry can netboot machines directly: build an image with

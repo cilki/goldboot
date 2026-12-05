@@ -12,6 +12,7 @@
 use crate::{
     api,
     builds::{BuildConfig, BuildManager},
+    isos::IsoLibrary,
     pxe::PxeState,
     storage::Storage,
     vms::{TestVmConfig, VmManager},
@@ -35,7 +36,7 @@ pub struct StartArgs {
     #[clap(long, default_value = "127.0.0.1:3000")]
     pub bind: String,
 
-    /// Directory where images and build state are stored.
+    /// Directory where images, the ISO library, and build state are stored.
     #[clap(long, default_value = "/var/lib/goldboot-registry")]
     pub data_dir: PathBuf,
 
@@ -101,6 +102,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
         .with_context(|| format!("invalid bind address '{}'", args.bind))?;
     let data_dir = args.data_dir.clone();
     let storage = Arc::new(Storage::new(args.data_dir)?);
+    let isos = Arc::new(IsoLibrary::new(&data_dir)?);
     let server_config = ServerConfig {
         max_upload_size: args.max_upload_size,
     };
@@ -113,6 +115,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
     let builds = BuildManager::new(
         &data_dir,
         storage.clone(),
+        isos.clone(),
         BuildConfig {
             no_accel: args.no_accel,
             firmware: firmware.clone(),
@@ -163,6 +166,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
             "/v1/images/{name}/tags/{tag}",
             axum::routing::put(api::images::push).delete(api::images::delete),
         )
+        .merge(api::isos::router())
         .merge(api::builds::router())
         .merge(api::vms::router())
         .merge(api::os::router());
@@ -179,6 +183,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
         .layer(RequestBodyLimitLayer::new(max_upload))
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(storage.clone()))
+        .layer(axum::Extension(isos))
         .layer(axum::Extension(builds))
         .layer(axum::Extension(vms))
         .layer(axum::Extension(server_config));

@@ -7,14 +7,15 @@ use anyhow::Result;
 use goldboot::registry::{
     Client,
     protocol::{
-        BuildState, ErrorResponse, InputRequest, OsConfigRequest, OsConfigResponse, PromptAnswer,
-        PromptQuestion, StartTestVmRequest, TestVmListResponse, VmStep,
+        BuildState, ErrorResponse, InputRequest, IsoRef, OsConfigRequest, OsConfigResponse,
+        PromptAnswer, PromptQuestion, StartTestVmRequest, TestVmListResponse, VmStep,
     },
 };
 use goldboot_image::{
     ImageHandle,
     test_support::{build_synthetic_image, build_synthetic_image_with_screenshot},
 };
+use sha2::Digest;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -259,6 +260,107 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let error = client.fetch_manifest("img", "v1").unwrap_err().to_string();
     assert!(error.contains("no image img:v1"), "{error}");
     assert!(client.list_images()?.is_empty());
+    Ok(())
+}
+
+/// Wait for a build to stop running.
+fn finished_build(client: &Client, id: &str) -> Result<goldboot::registry::protocol::BuildStatus> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = client.build_status(id)?;
+        if status.state != BuildState::Running {
+            return Ok(status);
+        }
+        assert!(Instant::now() < deadline, "build did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn isos_are_pushed_listed_and_deleted_over_http() -> Result<()> {
+    let (dir, _rt, client) = start_registry()?;
+    let iso = IsoRef::parse("windows-11:24h2-amd64")?;
+    let media = vec![0x5au8; 3 * 1024 * 1024];
+    let sha256 = hex::encode(sha2::Sha256::digest(&media));
+
+    assert!(client.list_isos()?.is_empty());
+    assert!(!client.has_iso(&iso)?);
+
+    let entry = client.push_iso(
+        &iso,
+        std::io::Cursor::new(media.clone()),
+        media.len() as u64,
+        false,
+    )?;
+    assert_eq!(entry.iso_ref(), iso);
+    assert_eq!(entry.size, media.len() as u64);
+    assert_eq!(entry.sha256.as_deref(), Some(sha256.as_str()));
+    assert_eq!(
+        std::fs::read(dir.path().join(".iso/windows-11/24h2-amd64.iso"))?,
+        media
+    );
+
+    assert_eq!(client.list_isos()?, vec![entry.clone()]);
+    assert!(client.has_iso(&iso)?);
+    assert_eq!(client.iso_info(&iso)?, entry);
+    // The library stays out of the image listing
+    assert!(client.list_images()?.is_empty());
+
+    // An existing tag is only replaced when asked to
+    let error = client
+        .push_iso(&iso, std::io::Cursor::new(b"other".to_vec()), 5, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("409"), "{error}");
+    let replaced = client.push_iso(&iso, std::io::Cursor::new(b"other".to_vec()), 5, true)?;
+    assert_eq!(replaced.size, 5);
+    assert_eq!(client.list_isos()?, vec![replaced]);
+
+    client.delete_iso(&iso)?;
+    let error = client.delete_iso(&iso).unwrap_err().to_string();
+    assert!(error.contains("no ISO windows-11:24h2-amd64"), "{error}");
+    assert!(client.iso_info(&iso).is_err());
+    assert!(client.list_isos()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn builds_look_up_registry_isos() -> Result<()> {
+    let (_dir, _rt, client) = start_registry()?;
+
+    // A missing ISO fails the build with a hint on how to provide it
+    let build = client.start_build(
+        None,
+        Some("v1"),
+        false,
+        false,
+        context(
+            "image.goldboot.ron",
+            r#"AlpineLinux(iso: Iso(url: "registry:alpine:missing", checksum: None))"#,
+        )?,
+    )?;
+    let status = finished_build(&client, &build.id)?;
+    assert_eq!(status.state, BuildState::Failed);
+    let error = status.error.unwrap_or_default();
+    assert!(error.contains("goldboot iso push"), "{error}");
+
+    // So does a checksum that doesn't match what was uploaded
+    let iso = IsoRef::parse("alpine:v1")?;
+    client.push_iso(&iso, std::io::Cursor::new(b"media".to_vec()), 5, false)?;
+    let build = client.start_build(
+        None,
+        Some("v2"),
+        false,
+        false,
+        context(
+            "image.goldboot.ron",
+            r#"AlpineLinux(iso: Iso(url: "registry:alpine:v1", checksum: Some("sha256:00")))"#,
+        )?,
+    )?;
+    let status = finished_build(&client, &build.id)?;
+    assert_eq!(status.state, BuildState::Failed);
+    let error = status.error.unwrap_or_default();
+    assert!(error.contains("Hash mismatch for ISO alpine:v1"), "{error}");
     Ok(())
 }
 

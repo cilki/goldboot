@@ -6,6 +6,7 @@ pub mod drift;
 pub mod image;
 pub mod init;
 pub mod install;
+pub mod iso;
 pub mod lsp;
 pub mod registry;
 pub mod vm;
@@ -59,6 +60,13 @@ pub enum Commands {
     Image {
         #[clap(subcommand)]
         command: ImageCommands,
+    },
+
+    /// Manage the registry's library of install media, which configs
+    /// reference as `Iso(url: "registry:<name>:<tag>")`
+    Iso {
+        #[clap(subcommand)]
+        command: IsoCommands,
     },
 
     /// Write images to storage
@@ -315,5 +323,41 @@ pub enum ImageCommands {
         /// Output file (defaults to ./<name>-<tag>.gb)
         #[clap(short, long)]
         output: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum IsoCommands {
+    /// List the ISOs in the registry's library
+    List,
+
+    /// Show an ISO's size and SHA256, and how to reference it
+    Info {
+        /// ISO reference: `<name>:<tag>`
+        #[clap(index = 1)]
+        iso: String,
+    },
+
+    /// Upload an ISO to the registry's library
+    Push {
+        /// Path of the ISO file
+        #[clap(index = 1)]
+        file: PathBuf,
+
+        /// Reference to store it as: `<name>:<tag>`, e.g.
+        /// `windows-11:24h2-amd64`
+        #[clap(index = 2)]
+        iso: String,
+
+        /// Replace an existing ISO with the same name and tag
+        #[clap(long, num_args = 0)]
+        replace: bool,
+    },
+
+    /// Delete ISOs from the registry's library
+    Delete {
+        /// One or more ISO references: `<name>:<tag>`
+        #[clap(required = true)]
+        isos: Vec<String>,
     },
 }

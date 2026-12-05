@@ -34,6 +34,104 @@ pub struct ImageListResponse {
     pub images: Vec<RegistryImageEntry>,
 }
 
+// ── ISO library ─────────────────────────────────────────────────────────────
+
+/// The URL scheme of install media stored in the registry's ISO library:
+/// `registry:<name>:<tag>`.
+pub const ISO_URL_SCHEME: &str = "registry";
+
+/// Validate the name or tag of an ISO in the library: the same rules as
+/// image names and tags, and no leading dot.
+pub fn validate_iso_segment(s: &str) -> anyhow::Result<()> {
+    goldboot_image::validate_ref_segment(s)?;
+    if s.starts_with('.') {
+        anyhow::bail!("'{s}' starts with a dot");
+    }
+    Ok(())
+}
+
+/// An ISO in the registry's library, written `<name>:<tag>`. Unlike image
+/// references, the tag is required so that builds always get the same media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoRef {
+    pub name: String,
+    pub tag: String,
+}
+
+impl IsoRef {
+    pub fn new(name: &str, tag: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        validate_iso_segment(name).context("invalid ISO name")?;
+        validate_iso_segment(tag).context("invalid ISO tag")?;
+        Ok(Self {
+            name: name.to_string(),
+            tag: tag.to_string(),
+        })
+    }
+
+    /// Parse `<name>:<tag>`.
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        let (name, tag) = s.split_once(':').ok_or_else(|| {
+            anyhow::anyhow!("ISO reference '{s}' has no tag: write it as <name>:<tag>")
+        })?;
+        Self::new(name, tag).map_err(|e| anyhow::anyhow!("invalid ISO reference '{s}': {e:#}"))
+    }
+
+    /// Parse the `registry:<name>:<tag>` URL of install media, or return
+    /// `None` if the URL has a different scheme.
+    pub fn from_url(url: &url::Url) -> Option<anyhow::Result<Self>> {
+        if url.scheme() != ISO_URL_SCHEME {
+            return None;
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Some(Err(anyhow::anyhow!(
+                "invalid ISO URL '{url}': write it as {ISO_URL_SCHEME}:<name>:<tag>"
+            )));
+        }
+        Some(Self::parse(url.path()))
+    }
+
+    /// The URL to reference this ISO with in `goldboot.ron`.
+    pub fn to_url(&self) -> String {
+        format!("{ISO_URL_SCHEME}:{self}")
+    }
+}
+
+impl std::fmt::Display for IsoRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.name, self.tag)
+    }
+}
+
+/// An ISO in the registry's library. Served at `GET /v1/isos`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct IsoEntry {
+    pub name: String,
+    pub tag: String,
+    /// Size of the ISO, in bytes.
+    pub size: u64,
+    /// SHA256 of the ISO, hex-encoded. Absent from listings when the ISO was
+    /// copied into the library by hand and hasn't been hashed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// When the ISO was added to the library (Unix seconds).
+    pub timestamp: u64,
+}
+
+impl IsoEntry {
+    pub fn iso_ref(&self) -> IsoRef {
+        IsoRef {
+            name: self.name.clone(),
+            tag: self.tag.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct IsoListResponse {
+    pub isos: Vec<IsoEntry>,
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 /// JSON body returned on 4xx/5xx responses.
@@ -471,6 +569,47 @@ mod tests {
             .unwrap(),
             r#"{"type":"key","keysym":65293,"down":true}"#
         );
+    }
+
+    #[test]
+    fn iso_refs_need_a_name_and_tag() {
+        let r = IsoRef::parse("windows-11:24h2-amd64").unwrap();
+        assert_eq!(r.name, "windows-11");
+        assert_eq!(r.tag, "24h2-amd64");
+        assert_eq!(r.to_string(), "windows-11:24h2-amd64");
+        assert_eq!(r.to_url(), "registry:windows-11:24h2-amd64");
+
+        assert!(IsoRef::parse("windows-11").is_err());
+        assert!(IsoRef::parse("windows-11:").is_err());
+        assert!(IsoRef::parse(":24h2").is_err());
+        assert!(IsoRef::parse("a:b:c").is_err());
+        assert!(IsoRef::parse("../x:y").is_err());
+        assert!(IsoRef::parse(".hidden:y").is_err());
+        assert!(IsoRef::parse("x:.y").is_err());
+    }
+
+    #[test]
+    fn iso_refs_are_read_from_registry_urls() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        assert_eq!(
+            IsoRef::from_url(&url("registry:windows-11:24h2"))
+                .unwrap()
+                .unwrap(),
+            IsoRef::new("windows-11", "24h2").unwrap()
+        );
+        assert!(IsoRef::from_url(&url("REGISTRY:windows-11:24h2")).is_some());
+        assert!(
+            IsoRef::from_url(&url("registry:windows-11"))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            IsoRef::from_url(&url("registry:windows-11:24h2?x=1"))
+                .unwrap()
+                .is_err()
+        );
+        assert!(IsoRef::from_url(&url("https://example.com/x.iso")).is_none());
+        assert!(IsoRef::from_url(&url("file:///x.iso")).is_none());
     }
 
     #[test]

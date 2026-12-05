@@ -51,6 +51,12 @@ its VM from the last checkpoint only while the image's configuration is
 unchanged; otherwise it starts over. Deleting it is always safe when no build
 is running.
 
+The ISO library lives under `<data-dir>/.iso/<name>/<tag>.iso`: install media
+uploaded with `goldboot iso push` (or copied there by hand) that configs
+reference as `registry:<name>:<tag>`. Each ISO has a `<tag>.iso.json` beside
+it recording its SHA256; one copied in by hand gets it the first time a build
+or `goldboot iso info` needs it.
+
 A build started with `goldboot build --hold` pauses with its VM alive at
 `hold!()` markers and when a command fails. While it is held, the
 `goldboot vm` subcommands inspect the VM (`screenshot`, `text`, `serial`) and

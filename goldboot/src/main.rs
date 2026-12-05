@@ -61,6 +61,7 @@ fn cli_main() -> ExitCode {
         Some(cmd @ Commands::Build { .. }) => goldboot::cli::cmd::build::run(cmd, registry),
         Some(cmd @ Commands::Vm { .. }) => goldboot::cli::cmd::vm::run(cmd, registry),
         Some(cmd @ Commands::Image { .. }) => goldboot::cli::cmd::image::run(cmd, registry),
+        Some(cmd @ Commands::Iso { .. }) => goldboot::cli::cmd::iso::run(cmd, registry),
         Some(cmd @ Commands::Deploy { .. }) => goldboot::cli::cmd::deploy::run(cmd, registry),
         Some(cmd @ Commands::Drift { .. }) => goldboot::cli::cmd::drift::run(cmd, registry),
         Some(cmd @ Commands::Install { .. }) => goldboot::cli::cmd::install::run(cmd, registry),
