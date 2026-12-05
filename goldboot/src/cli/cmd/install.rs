@@ -326,8 +326,9 @@ fn is_efi_partition(path: &str) -> bool {
     use sysinfo::Disks;
 
     let target = Path::new(path);
-    Disks::new_with_refreshed_list()
-        .list()
-        .iter()
-        .any(|d| d.mount_point() == target && d.file_system().eq_ignore_ascii_case("vfat"))
+    Disks::new_with_refreshed_list().is_ok_and(|disks| {
+        disks
+            .iter()
+            .any(|d| d.mount_point() == target && d.file_system().eq_ignore_ascii_case("vfat"))
+    })
 }

@@ -4,7 +4,7 @@ description = "Supporting macros for goldboot"
 edition = "2024"
 license = "Unlicense"
 name = "goldboot-macros"
-rust-version = "1.85"
+rust-version = "1.88"
 version = "0.0.3"
 repository = "https://github.com/fossable/goldboot"
 
@@ -12,7 +12,7 @@ repository = "https://github.com/fossable/goldboot"
 proc-macro = true
 
 [dependencies]
-darling = "0.23.0"
+darling = "0.24.1"
 proc-macro2 = "1.0"
-quote = "1.0.33"
-syn = { version = "2.0.39", features = ["full"] }
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }

@@ -80,7 +80,7 @@ impl VncScreenshot {
             &rgb,
             (self.width as u32, self.height as u32),
         )?)?;
-        engine.get_text(&input)
+        Ok(engine.get_text(&input)?)
     }
 
     /// Create a trimmed screenshot according to the given dimensions

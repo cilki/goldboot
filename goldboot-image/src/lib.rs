@@ -708,7 +708,7 @@ fn new_key(password: String) -> Aes256Gcm {
         .chain_update(password.as_bytes())
         .finalize()
         .into();
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&hash))
+    Aes256Gcm::new(&Key::<Aes256Gcm>::from(hash))
 }
 
 /// Build a map from `cluster_offset` to the unique-cluster ordinal (the
@@ -738,10 +738,7 @@ fn decode_cluster(
     let data = match header.cluster_encryption {
         ClusterEncryptionType::None => data,
         ClusterEncryptionType::Aes256 => cipher
-            .decrypt(
-                Nonce::from_slice(&header.nonce_table[nonce_idx]),
-                data.as_ref(),
-            )
+            .decrypt(&Nonce::from(header.nonce_table[nonce_idx]), data.as_ref())
             .map_err(|e| anyhow::anyhow!("decrypt cluster {cluster_offset}: {e}"))?,
     };
     let data = match header.cluster_compression {
@@ -868,7 +865,7 @@ fn read_manifest_section<T>(
     cipher: &Aes256Gcm,
     encryption: &HeaderEncryptionType,
     bytes: &[u8],
-    nonce: &[u8],
+    nonce: &[u8; 12],
     label: &str,
 ) -> Result<T>
 where
@@ -878,7 +875,7 @@ where
         HeaderEncryptionType::None => Cursor::new(bytes).read_be()?,
         HeaderEncryptionType::Aes256 => {
             let plain = cipher
-                .decrypt(Nonce::from_slice(nonce), bytes)
+                .decrypt(&Nonce::from(*nonce), bytes)
                 .map_err(|e| anyhow::anyhow!("decrypt {label}: {e}"))?;
             Cursor::new(plain).read_be()?
         }
@@ -997,7 +994,7 @@ impl ImageHandle {
 
                 let directory_bytes = cipher
                     .decrypt(
-                        Nonce::from_slice(&self.primary_header.directory_nonce),
+                        &Nonce::from(self.primary_header.directory_nonce),
                         directory_bytes.as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
@@ -1018,7 +1015,7 @@ impl ImageHandle {
 
                 let protected_header_bytes = cipher
                     .decrypt(
-                        Nonce::from_slice(&directory.protected_nonce),
+                        &Nonce::from(directory.protected_nonce),
                         protected_header_bytes.as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
@@ -1036,7 +1033,7 @@ impl ImageHandle {
 
                 let digest_table_bytes = cipher
                     .decrypt(
-                        Nonce::from_slice(&directory.digest_table_nonce),
+                        &Nonce::from(directory.digest_table_nonce),
                         digest_table_bytes.as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
@@ -1283,8 +1280,7 @@ impl ImageHandle {
         let protected_header = self.protected_header.clone().unwrap();
         let digest_table = self.digest_table.clone().unwrap().digest_table;
 
-        let cluster_cipher =
-            Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&protected_header.cluster_key));
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
 
         let dest = dest.as_ref();
         info!(image = ?self, dest = ?dest, "Preparing to write image");
@@ -1422,8 +1418,7 @@ impl ImageHandle {
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let cluster_cipher =
-            Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&protected_header.cluster_key));
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
 
         // Build (unique_idx, cluster_offset) in first-seen order across the
         // digest table, plus the reverse index for placement at write time.
@@ -1727,8 +1722,7 @@ impl ImageHandle {
         };
 
         // Load the cluster cipher we just generated
-        let cluster_cipher =
-            Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&protected_header.cluster_key));
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
 
         // Write primary header (we'll overwrite it at the end)
         dest_file.seek(SeekFrom::Start(0))?;
@@ -1744,7 +1738,7 @@ impl ImageHandle {
                 HeaderEncryptionType::None => protected_header_bytes.into_inner(),
                 HeaderEncryptionType::Aes256 => header_cipher
                     .encrypt(
-                        Nonce::from_slice(&directory.protected_nonce),
+                        &Nonce::from(directory.protected_nonce),
                         protected_header_bytes.into_inner()[..].as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
@@ -1834,7 +1828,7 @@ impl ImageHandle {
                                 ClusterEncryptionType::None => cluster.data,
                                 ClusterEncryptionType::Aes256 => cluster_cipher
                                     .encrypt(
-                                        Nonce::from_slice(&protected_header.nonce_table[i]),
+                                        &Nonce::from(protected_header.nonce_table[i]),
                                         cluster.data.as_ref(),
                                     )
                                     .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
@@ -1888,7 +1882,7 @@ impl ImageHandle {
                 HeaderEncryptionType::None => digest_table_bytes.into_inner(),
                 HeaderEncryptionType::Aes256 => header_cipher
                     .encrypt(
-                        Nonce::from_slice(&directory.digest_table_nonce),
+                        &Nonce::from(directory.digest_table_nonce),
                         digest_table_bytes.into_inner()[..].as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
@@ -1908,7 +1902,7 @@ impl ImageHandle {
                 HeaderEncryptionType::None => directory_bytes.into_inner(),
                 HeaderEncryptionType::Aes256 => header_cipher
                     .encrypt(
-                        Nonce::from_slice(&primary_header.directory_nonce),
+                        &Nonce::from(primary_header.directory_nonce),
                         directory_bytes.into_inner()[..].as_ref(),
                     )
                     .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
@@ -2002,7 +1996,7 @@ pub mod test_support {
         let seal = |plain: Vec<u8>, nonce: &[u8; 12], label: &str| -> Result<Vec<u8>> {
             if encrypted {
                 header_cipher
-                    .encrypt(Nonce::from_slice(nonce), plain.as_slice())
+                    .encrypt(&Nonce::from(*nonce), plain.as_slice())
                     .map_err(|e| anyhow::anyhow!("encrypt {label}: {e}"))
             } else {
                 Ok(plain)
@@ -2045,7 +2039,7 @@ pub mod test_support {
         };
         let mut cluster_key = [0u8; 32];
         rng.fill_bytes(&mut cluster_key);
-        let cluster_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&cluster_key));
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cluster_key));
 
         let protected_header = ProtectedHeader {
             block_size,
@@ -2124,7 +2118,7 @@ pub mod test_support {
             let compressed = zstd::encode_all(Cursor::new(block_data.as_slice()), 0)?;
             let data = if encrypted {
                 cluster_cipher
-                    .encrypt(Nonce::from_slice(&nonce_table[i]), compressed.as_slice())
+                    .encrypt(&Nonce::from(nonce_table[i]), compressed.as_slice())
                     .map_err(|e| anyhow::anyhow!("encrypt cluster: {e}"))?
             } else {
                 compressed

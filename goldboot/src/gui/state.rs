@@ -313,7 +313,9 @@ fn post_write_hooks(
 fn collect_ip_addresses() -> Vec<String> {
     use std::net::IpAddr;
 
-    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
     let mut entries: Vec<(String, IpAddr)> = Vec::new();
     for (iface, net) in &networks {
         for ipnet in net.ip_networks() {
@@ -326,7 +328,7 @@ fn collect_ip_addresses() -> Vec<String> {
                     continue;
                 }
             }
-            entries.push((iface.clone(), ipnet.addr));
+            entries.push((iface.to_string_lossy().into_owned(), ipnet.addr));
         }
     }
     // IPv4 first, then alphabetically by interface name for stable output.

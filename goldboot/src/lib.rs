@@ -15,7 +15,9 @@ pub mod registry;
 /// Returns whether a buffer of `size` bytes can fit in available memory (with a 2% safety buffer).
 #[cfg(any(feature = "cli", feature = "ui"))]
 pub fn can_preload(size: u64) -> bool {
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return false;
+    };
     sys.refresh_memory();
     let avail = sys.available_memory();
     avail > 0 && size <= avail * 98 / 100

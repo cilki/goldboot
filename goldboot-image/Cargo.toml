@@ -10,10 +10,10 @@ rust-version = "1.85"
 version = "0.0.5"
 
 [dependencies]
-aes-gcm = { version = "0.10.3" }
+aes-gcm = { version = "0.11.1" }
 anyhow = { workspace = true }
-binrw = "0.15.0"
-flate2 = "1.0.28"
+binrw = "0.15.2"
+flate2 = "1.1.11"
 hex = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
@@ -28,5 +28,5 @@ zstd = { workspace = true }
 test-fixtures = []
 
 [dev-dependencies]
-tempfile = "3.8.1"
-test-log = { version = "0.2.16", features = ["trace"] }
+tempfile = "3.27.0"
+test-log = { version = "0.2.21", features = ["trace"] }
