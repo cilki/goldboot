@@ -16,6 +16,7 @@ use crate::{
             iso::Iso,
             locale::Locale,
             minimum_size::MinimumSize,
+            packages::Packages,
             product_key,
             timezone::Timezone,
             unix_users::{UnixUser, UnixUsers},
@@ -57,17 +58,24 @@ pub struct Windows11 {
     pub timezone: Timezone,
 
     /// Local user accounts (`sudo` makes one an administrator). Windows needs
-    /// at least one to log in with.
-    #[default(Some(UnixUsers(vec![UnixUser {
+    /// at least one to log in with, so this is required.
+    #[default(UnixUsers(vec![UnixUser {
         username: "admin".to_string(),
         password: "admin".to_string(),
         sudo: true,
-    }])))]
-    pub users: Option<UnixUsers>,
+    }]))]
+    pub users: UnixUsers,
 
     /// Windows product key. Leave unset to install with the edition's
     /// generic key, which doesn't activate Windows.
     pub product_key: Option<product_key::ProductKey>,
+
+    /// Chocolatey packages to install (e.g. `Packages(["git", "7zip"])`)
+    pub chocolatey: Option<Packages>,
+
+    /// Run Win11Debloat (https://github.com/Raphire/Win11Debloat) to remove
+    /// preinstalled apps and change settings for every user
+    pub debloat: Option<Win11Debloat>,
 
     /// Install media. Microsoft doesn't offer stable download links, so this
     /// is usually a local file (e.g. "file:///path/to/Win11.iso").
@@ -117,6 +125,111 @@ impl Windows11Edition {
     }
 }
 
+/// Options for running Win11Debloat during the build.
+#[derive(Clone, Serialize, Deserialize, Debug, SmartDefault)]
+#[serde(default)]
+pub struct Win11Debloat {
+    /// Win11Debloat parameters (e.g. `["-RunDefaults", "-DisableBing"]`).
+    /// `-Silent` and `-Sysprep` are always added, so the changes apply to
+    /// every user rather than the account that runs the build.
+    #[default(vec!["-RunDefaults".to_string()])]
+    pub parameters: Vec<String>,
+}
+
+impl Prompt for Win11Debloat {
+    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
+        let parameters = prompter.input(
+            "Win11Debloat parameters",
+            Some(&self.parameters.join(" ")),
+            false,
+        )?;
+        self.parameters = parameters.split_whitespace().map(String::from).collect();
+        Ok(())
+    }
+}
+
+/// Where the build has Win11Debloat write its log.
+const DEBLOAT_LOG_DIR: &str = r"C:\Windows\Temp\goldboot-debloat";
+
+impl Win11Debloat {
+    /// The command that downloads and runs the latest Win11Debloat.
+    fn command(&self) -> Result<String> {
+        let mut parameters = vec![
+            "-Silent".to_string(),
+            "-Sysprep".to_string(),
+            format!("-LogPath '{DEBLOAT_LOG_DIR}'"),
+        ];
+        for parameter in &self.parameters {
+            if parameter.contains('"') {
+                bail!("Win11Debloat parameter {parameter} can't contain double quotes");
+            }
+            if parameter.starts_with('-') {
+                if !parameter[1..].chars().all(|c| c.is_ascii_alphanumeric()) {
+                    bail!("Invalid Win11Debloat parameter: {parameter}");
+                }
+                // The build reads the log to check the result
+                if parameter.eq_ignore_ascii_case("-LogPath") {
+                    bail!("Win11Debloat's -LogPath is set by the build");
+                }
+                if parameters.iter().any(|p| p.eq_ignore_ascii_case(parameter)) {
+                    continue;
+                }
+                parameters.push(parameter.clone());
+            } else {
+                // A parameter's value, quoted for PowerShell. The command
+                // runs from a batch file, where % starts a variable.
+                parameters.push(format!(
+                    "'{}'",
+                    parameter.replace('\'', "''").replace('%', "%%")
+                ));
+            }
+        }
+
+        Ok(format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& ([scriptblock]::Create((irm 'https://debloat.raphi.re/'))) {}\"",
+            parameters.join(" ")
+        ))
+    }
+
+    /// Check Win11Debloat's log for the outcome. It runs in a window of its
+    /// own, and exits successfully even when some changes failed.
+    fn check_log(log: &str) -> Result<()> {
+        for line in log.lines() {
+            debug!("(Win11Debloat) {line}");
+        }
+        for failure in ["app removal(s) failed", "feature change(s) failed"] {
+            if let Some(line) = log.lines().find(|line| line.contains(failure)) {
+                bail!("Win11Debloat: {}", line.trim());
+            }
+        }
+        if !log.contains("Script completed!") {
+            bail!("Win11Debloat didn't finish; see its log above");
+        }
+        Ok(())
+    }
+}
+
+/// Where Chocolatey installs itself.
+const CHOCO: &str = r"C:\ProgramData\chocolatey\bin\choco.exe";
+
+/// The commands that install Chocolatey and then the given packages.
+fn chocolatey_commands(packages: &Packages) -> Result<Vec<String>> {
+    for package in &packages.0 {
+        if package.is_empty()
+            || !package
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            bail!("Invalid Chocolatey package name: '{package}'");
+        }
+    }
+
+    Ok(vec![
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))\"".to_string(),
+        format!("{CHOCO} install -y --no-progress {}", packages.0.join(" ")),
+    ])
+}
+
 /// A command run in a pass of Windows Setup.
 fn run_command(order: usize, description: &str, path: &str) -> RunSynchronousCommand {
     RunSynchronousCommand {
@@ -156,8 +269,8 @@ impl Windows11 {
 
         let local_accounts = self
             .users
+            .0
             .iter()
-            .flat_map(|users| &users.0)
             .map(|user| LocalAccount {
                 Description: None,
                 DisplayName: Some(user.username.clone()),
@@ -364,10 +477,10 @@ impl Windows11 {
 
 impl BuildImage for Windows11 {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        let users = match &self.users {
-            Some(users) if !users.0.is_empty() => &users.0,
-            _ => bail!("Windows needs at least one user account to log in with"),
-        };
+        let users = &self.users.0;
+        if users.is_empty() {
+            bail!("Windows needs at least one user account to log in with");
+        }
         for user in users {
             // Windows resolves the name to the computer's account instead
             if user.username.eq_ignore_ascii_case(&self.hostname.0) {
@@ -377,6 +490,16 @@ impl BuildImage for Windows11 {
                 );
             }
         }
+
+        let debloat = self
+            .debloat
+            .as_ref()
+            .map(Win11Debloat::command)
+            .transpose()?;
+        let chocolatey = match &self.chocolatey {
+            Some(packages) if !packages.0.is_empty() => chocolatey_commands(packages)?,
+            _ => Vec::new(),
+        };
 
         // Only the build uses the built-in Administrator; it's disabled again
         // before the image is finished
@@ -438,13 +561,37 @@ impl BuildImage for Windows11 {
             ))?;
         }
 
+        if let Some(command) = debloat {
+            info!("Running Win11Debloat");
+            // Win11Debloat removes some apps with WinGet, which Windows only
+            // registers for a user a while after their first logon
+            ssh.run("powershell -NoProfile -Command \"Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\"")?;
+            ssh.run("where winget")?;
+            // The log directory must exist, or the log goes to the profile
+            ssh.run(&format!("mkdir {DEBLOAT_LOG_DIR} 2>nul & exit /b 0"))?;
+            ssh.run(&command)?;
+            let log = ssh.exec_capture(&format!(r"type {DEBLOAT_LOG_DIR}\Win11Debloat.log"))?;
+            ssh.run(&format!("rmdir /s /q {DEBLOAT_LOG_DIR}"))?;
+            Win11Debloat::check_log(&log)?;
+        }
+
+        if !chocolatey.is_empty() {
+            info!("Installing Chocolatey packages");
+            for command in &chocolatey {
+                match ssh.exec(command)? {
+                    // Installed, but a package wants a reboot
+                    0 | 1641 | 3010 => {}
+                    code => bail!("command '{command}' exited with code {code}"),
+                }
+            }
+        }
+
         info!("Finishing the installation");
         for command in [
             // The build's own access
             "net user Administrator /active:no",
             r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f"#,
             r#"reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultPassword /f 2>nul & exit /b 0"#,
-            "netsh advfirewall firewall delete rule name=goldboot",
             // A temporary account of the out-of-box experience that can
             // outlive it
             r"net user defaultuser0 /delete 2>nul & exit /b 0",
@@ -456,7 +603,12 @@ impl BuildImage for Windows11 {
             ssh.run(command)?;
         }
 
-        qemu.shutdown(ssh, "shutdown /s /t 0 /f /d p:4:1")?;
+        // Removing the firewall rule cuts off this SSH connection, so it goes
+        // last, after the shutdown is already scheduled
+        qemu.shutdown(
+            ssh,
+            "shutdown /s /t 5 /f /d p:4:1 & netsh advfirewall firewall delete rule name=goldboot",
+        )?;
         Ok(BuildOutput::default())
     }
 }
@@ -498,6 +650,100 @@ mod tests {
         }
         let _: UnattendXml = quick_xml::de::from_str(&xml)?;
         Ok(())
+    }
+
+    #[test]
+    fn debloat_command() -> Result<()> {
+        let default = Win11Debloat::default().command()?;
+        assert!(default.ends_with(
+            r#"(irm 'https://debloat.raphi.re/'))) -Silent -Sysprep -LogPath 'C:\Windows\Temp\goldboot-debloat' -RunDefaults""#
+        ));
+
+        let debloat = Win11Debloat {
+            parameters: vec![
+                "-silent".into(),
+                "-RemoveApps".into(),
+                "-Apps".into(),
+                "Microsoft.OneDrive,It's%Odd".into(),
+            ],
+        };
+        assert!(
+            debloat
+                .command()?
+                .ends_with("-RemoveApps -Apps 'Microsoft.OneDrive,It''s%%Odd'\"")
+        );
+
+        for bad in ["-Run\"Defaults", "-Run Defaults", "a\"b", "-logpath"] {
+            let debloat = Win11Debloat {
+                parameters: vec![bad.into()],
+            };
+            assert!(debloat.command().is_err(), "{bad} accepted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn debloat_log() {
+        let done =
+            "> Applying changes...\r\nScript completed! Please check above for any errors.\r\n";
+        assert!(Win11Debloat::check_log(done).is_ok());
+        assert!(Win11Debloat::check_log("> Applying changes...\r\n").is_err());
+        assert!(
+            Win11Debloat::check_log(&format!(
+                "WARNING: 2 app removal(s) failed. See output above for details.\r\n{done}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn chocolatey_packages() -> Result<()> {
+        let commands = chocolatey_commands(&Packages(vec!["git".into(), "7zip.install".into()]))?;
+        assert_eq!(
+            commands[1],
+            r"C:\ProgramData\chocolatey\bin\choco.exe install -y --no-progress git 7zip.install"
+        );
+
+        for bad in ["git & calc", "", "a\"b"] {
+            assert!(chocolatey_commands(&Packages(vec![bad.into()])).is_err());
+        }
+        Ok(())
+    }
+
+    fn parse(config: &str) -> Result<Windows11> {
+        Ok(ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(config)?)
+    }
+
+    #[test]
+    fn deserialize_options() -> Result<()> {
+        let windows = parse(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                iso: Iso(url: "file:///Win11.iso"),
+                users: UnixUsers([UnixUser(username: "user", password: "pass", sudo: true)]),
+                chocolatey: Packages(["git"]),
+                debloat: Win11Debloat(),
+            )"#,
+        )?;
+        assert_eq!(windows.users.0[0].username, "user");
+        assert_eq!(windows.chocolatey.unwrap().0, ["git"]);
+        assert_eq!(windows.debloat.unwrap().parameters, ["-RunDefaults"]);
+        Ok(())
+    }
+
+    #[test]
+    fn users_are_required() {
+        let error = parse(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                iso: Iso(url: "file:///Win11.iso"),
+            )"#,
+        )
+        .err()
+        .expect("config without users was accepted");
+        assert!(error.to_string().contains("users"), "{error}");
     }
 
     #[test]

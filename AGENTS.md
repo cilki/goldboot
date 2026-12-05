@@ -167,3 +167,18 @@ work there.
   - Implemented as `goldboot build --hold` plus the `goldboot vm` subcommands,
     and used to fix the Alpine builder against a real VM
 - Bring back encrypted builds (the registry can't serve encrypted images yet)
+
+## Open investigations
+
+- `windows_11`: resuming from the `install` checkpoint fails. The VM is
+  restored, but SSH never answers ("No SSH connection to
+  Administrator@localhost:<port> after 600s ... Session(-9)"), so builds need
+  `--clean` to get past it. Possible causes to rule out: the TPM state lives in
+  a fresh temp directory on each run and isn't part of the checkpoint, and the
+  guest's network or clock after `loadvm`.
+- `windows_11` `debloat`: `-RunDefaults` makes Win11Debloat create a system
+  restore point, which the image never needs. Find a way to skip it, e.g.
+  passing the default settings as individual switches without
+  `CreateRestorePoint`, or turning System Restore off before running it (check
+  that Win11Debloat doesn't report that as a failure, which would fail the
+  build's log check).
