@@ -1,212 +1,142 @@
-use anyhow::Result;
-use std::io::IsTerminal;
 use std::{
-    cmp::min,
-    io::{Read, Write},
-    sync::{Arc, Mutex},
+    collections::VecDeque,
+    io::{IsTerminal, Read, Write},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
-pub enum ProgressBar {
-    /// A hashing operation
-    Hash,
+/// A progress bar for an upload of `len` bytes, for use with `ProgressReader`.
+pub fn upload_bar(len: u64) -> indicatif::ProgressBar {
+    let progress = indicatif::ProgressBar::new(len);
+    progress.set_style(
+        indicatif::ProgressStyle::default_bar()
+            .template("{spinner:.magenta} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
+            .unwrap()
+            .progress_chars("=>-"),
+    );
+    progress.enable_steady_tick(Duration::from_millis(50));
+    progress
+}
 
-    /// An image conversion operation
-    Convert,
-
-    /// A download operation
-    Download,
-
-    /// An upload operation
-    Upload,
-
-    /// An image write operation
+/// A pass over an image's clusters that reports its progress cluster by
+/// cluster.
+#[derive(Clone, Copy)]
+pub enum ClusterPass {
+    /// `ImageHandle::write`: `None` when a dirty cluster is read,
+    /// `Some(true)` once it is written, `Some(false)` for a clean cluster
     Write,
+    /// `ImageHandle::verify_with`: `None` when a cluster is read,
+    /// `Some(matched)` once it is hashed
+    Verify,
 }
 
-impl ProgressBar {
-    fn create_progressbar(&self, len: u64) -> indicatif::ProgressBar {
-        match self {
-            ProgressBar::Hash => {
-                let progress = indicatif::ProgressBar::new(len);
-                progress.set_style(indicatif::ProgressStyle::default_bar().template("{spinner:.blue} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})").unwrap().progress_chars("=>-"));
-                progress.enable_steady_tick(Duration::from_millis(50));
-                progress
-            }
-            ProgressBar::Convert => {
-                let progress = indicatif::ProgressBar::new(len);
-                progress.set_style(indicatif::ProgressStyle::default_bar().template("{spinner:.yellow} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})").unwrap().progress_chars("=>-"));
-                progress.enable_steady_tick(Duration::from_millis(50));
-                progress
-            }
-            ProgressBar::Download => {
-                let progress = indicatif::ProgressBar::new(len);
-                progress.set_style(indicatif::ProgressStyle::default_bar().template("{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})").unwrap().progress_chars("=>-"));
-                progress.enable_steady_tick(Duration::from_millis(50));
-                progress
-            }
-            ProgressBar::Upload => {
-                let progress = indicatif::ProgressBar::new(len);
-                progress.set_style(indicatif::ProgressStyle::default_bar().template("{spinner:.magenta} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})").unwrap().progress_chars("=>-"));
-                progress.enable_steady_tick(Duration::from_millis(50));
-                progress
-            }
-            ProgressBar::Write => {
-                let progress = indicatif::ProgressBar::new(len);
-                progress.set_style(indicatif::ProgressStyle::default_bar().template("{spinner:.red} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})").unwrap().progress_chars("=>-"));
-                progress.enable_steady_tick(Duration::from_millis(50));
-                progress
-            }
-        }
+/// A progress callback for a pass over `total_clusters` clusters of
+/// `block_size` bytes. It keeps one status line redrawn in place on a
+/// terminal, and logs it every 30 seconds otherwise.
+pub fn cluster_progress(
+    pass: ClusterPass,
+    total_clusters: usize,
+    block_size: u64,
+) -> impl Fn(usize, Option<bool>) {
+    /// Window of the rolling speed
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    struct State {
+        clusters_done: usize,
+        read_bytes: u64,
+        write_bytes: u64,
+        mismatches: usize,
+        /// (when, bytes) of recent writes (or reads when verifying)
+        samples: VecDeque<(Instant, u64)>,
+        last_log: Instant,
     }
 
-    /// Create and return the raw `indicatif::ProgressBar` for use with `ProgressReader`.
-    pub fn bar(&self, len: u64) -> indicatif::ProgressBar {
-        self.create_progressbar(len)
-    }
+    let tty = std::io::stderr().is_terminal();
+    let start = Instant::now();
+    let state = Mutex::new(State {
+        clusters_done: 0,
+        read_bytes: 0,
+        write_bytes: 0,
+        mismatches: 0,
+        samples: VecDeque::new(),
+        last_log: start,
+    });
 
-    pub fn callback(&self, len: u64) -> Box<dyn Fn(u64)> {
-        if !show_progress() {
-            // No progress bar
-            return Box::new(|_| {});
-        }
-
-        let progress = self.create_progressbar(len);
-        Box::new(move |v| {
-            if progress.position() + v >= len {
-                progress.finish_and_clear();
-            } else {
-                progress.inc(v);
+    move |_idx, event| {
+        let mut s = state.lock().unwrap();
+        match (pass, event) {
+            (ClusterPass::Write, None) => s.read_bytes += block_size,
+            (ClusterPass::Write, Some(true)) => {
+                s.write_bytes += block_size;
+                s.samples.push_back((Instant::now(), block_size));
+                s.clusters_done += 1;
             }
-        })
-    }
-
-    pub fn new_write(
-        &self,
-        total_clusters: usize,
-        block_size: u64,
-    ) -> Box<dyn Fn(usize, Option<bool>)> {
-        let tty = std::io::stderr().is_terminal();
-
-        // Window size for the rolling write-speed average.
-        const WRITE_WINDOW: Duration = Duration::from_secs(1);
-
-        struct State {
-            clusters_done: usize,
-            read_start: Instant,
-            read_bytes: u64,
-            write_bytes: u64,
-            // Ring of (timestamp, bytes_written) samples used for the rolling window.
-            write_samples: std::collections::VecDeque<(Instant, u64)>,
-            last_log: Instant,
-        }
-
-        let state = Arc::new(Mutex::new(State {
-            clusters_done: 0,
-            read_start: Instant::now(),
-            read_bytes: 0,
-            write_bytes: 0,
-            write_samples: std::collections::VecDeque::new(),
-            last_log: Instant::now(),
-        }));
-
-        Box::new(move |_idx, event| {
-            let mut s = state.lock().unwrap();
-            match event {
-                None => {
-                    // Cluster is dirty, about to be written — record the read.
-                    s.read_bytes += block_size;
-                }
-                Some(true) => {
-                    // Dirty cluster written successfully.
-                    s.write_bytes += block_size;
-                    s.write_samples.push_back((Instant::now(), block_size));
-                    s.clusters_done += 1;
-                }
-                Some(false) => {
-                    // Clean cluster, only a read happened.
-                    s.read_bytes += block_size;
-                    s.clusters_done += 1;
+            (ClusterPass::Write, Some(false)) => {
+                s.read_bytes += block_size;
+                s.clusters_done += 1;
+            }
+            (ClusterPass::Verify, None) => {
+                s.read_bytes += block_size;
+                s.samples.push_back((Instant::now(), block_size));
+            }
+            (ClusterPass::Verify, Some(matched)) => {
+                s.clusters_done += 1;
+                if !matched {
+                    s.mismatches += 1;
                 }
             }
+        }
 
-            let done = s.clusters_done >= total_clusters;
-            let should_print = done || tty || s.last_log.elapsed() >= Duration::from_secs(30);
+        let done = s.clusters_done >= total_clusters;
+        if !(done || tty || s.last_log.elapsed() >= Duration::from_secs(30)) {
+            return;
+        }
 
-            if should_print {
-                let elapsed_read = s.read_start.elapsed().as_secs_f64().max(0.001);
-                let read_speed = s.read_bytes as f64 / elapsed_read;
+        let read_speed = s.read_bytes as f64 / start.elapsed().as_secs_f64().max(0.001);
+        let cutoff = Instant::now() - WINDOW;
+        while s.samples.front().is_some_and(|(t, _)| *t < cutoff) {
+            s.samples.pop_front();
+        }
+        let window_speed =
+            s.samples.iter().map(|(_, b)| b).sum::<u64>() as f64 / WINDOW.as_secs_f64();
 
-                // Evict samples older than WRITE_WINDOW, then sum the remainder.
-                let cutoff = Instant::now() - WRITE_WINDOW;
-                while s.write_samples.front().is_some_and(|(t, _)| *t < cutoff) {
-                    s.write_samples.pop_front();
-                }
-                let window_bytes: u64 = s.write_samples.iter().map(|(_, b)| b).sum();
-                let write_speed = if window_bytes > 0 {
-                    window_bytes as f64 / WRITE_WINDOW.as_secs_f64()
-                } else {
-                    0.0
-                };
-
-                if tty {
-                    if done {
-                        eprintln!(
-                            "\rRead: {}/s  Write: {}/s  Written: {}    ",
-                            fmt_bytes(read_speed),
-                            fmt_bytes(write_speed),
-                            fmt_bytes_precise(s.write_bytes as f64),
-                        );
+        let (label, line) = match pass {
+            ClusterPass::Write => (
+                "deploy",
+                format!(
+                    "Read: {}/s  Write: {}/s  Written: {}",
+                    fmt_bytes(read_speed),
+                    fmt_bytes(window_speed),
+                    fmt_bytes_precise(s.write_bytes as f64),
+                ),
+            ),
+            ClusterPass::Verify => (
+                "drift",
+                format!(
+                    "Read: {}/s  Read total: {}  Mismatches: {}",
+                    fmt_bytes(if window_speed > 0.0 {
+                        window_speed
                     } else {
-                        eprint!(
-                            "\rRead: {}/s  Write: {}/s  Written: {}    ",
-                            fmt_bytes(read_speed),
-                            fmt_bytes(write_speed),
-                            fmt_bytes_precise(s.write_bytes as f64),
-                        );
-                        let _ = std::io::stderr().flush();
-                    }
-                } else {
-                    eprintln!(
-                        "deploy: read {}/s  write {}/s  written {}",
-                        fmt_bytes(read_speed),
-                        fmt_bytes(write_speed),
-                        fmt_bytes_precise(s.write_bytes as f64),
-                    );
-                    s.last_log = Instant::now();
-                }
-            }
-        })
-    }
+                        read_speed
+                    }),
+                    fmt_bytes_precise(s.read_bytes as f64),
+                    s.mismatches,
+                ),
+            ),
+        };
 
-    /// Fully copy the given reader to the given writer and display a
-    /// progressbar if running in interactive mode.
-    pub fn copy(&self, reader: &mut dyn Read, writer: &mut dyn Write, len: u64) -> Result<()> {
-        if !show_progress() {
-            // No progress bar
-            std::io::copy(reader, writer)?;
-            return Ok(());
+        if !tty {
+            eprintln!("{label}: {line}");
+            s.last_log = Instant::now();
+        } else if done {
+            eprintln!("\r{line}    ");
+        } else {
+            eprint!("\r{line}    ");
+            let _ = std::io::stderr().flush();
         }
-
-        let progress = self.create_progressbar(len);
-
-        let mut buffer = [0u8; 1024 * 1024];
-        let mut copied: u64 = 0;
-
-        while let Ok(size) = reader.read(&mut buffer) {
-            if size == 0 {
-                break;
-            }
-            writer.write_all(&buffer[0..size])?;
-            let new = min(copied + (size as u64), len);
-            copied = new;
-            progress.set_position(new);
-        }
-
-        progress.finish_and_clear();
-        Ok(())
     }
 }
+
 /// A `Read` wrapper that advances an indicatif progress bar as bytes are read.
 /// Used to show upload progress when streaming a file to `reqwest`.
 pub struct ProgressReader<R: Read> {

@@ -1,7 +1,7 @@
 use std::{path::Path, process::ExitCode};
 
 use crate::{
-    cli::progress::{ProgressBar, ProgressReader, show_progress},
+    cli::progress::{ProgressReader, show_progress, upload_bar},
     registry::protocol::{IsoEntry, IsoRef},
 };
 use anyhow::{Result, bail};
@@ -89,7 +89,7 @@ fn push(file: &Path, reference: &str, replace: bool, registry: &RegistryArgs) ->
     let len = handle.metadata()?.len();
 
     let entry = if show_progress() {
-        let bar = ProgressBar::Upload.bar(len);
+        let bar = upload_bar(len);
         let entry = client.push_iso(&iso, ProgressReader::new(handle, bar.clone()), len, replace);
         bar.finish_and_clear();
         entry?
