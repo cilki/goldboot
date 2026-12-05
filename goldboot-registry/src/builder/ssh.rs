@@ -32,7 +32,7 @@ pub fn load_or_generate_key(key_path: &Path) -> Result<PathBuf> {
 }
 
 fn write_key(key_path: &Path) -> Result<()> {
-    let private_key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519)?;
+    let private_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
     std::fs::write(key_path, private_key.to_openssh(LineEnding::LF)?)?;
     // OpenSSH (used by Ansible steps) refuses keys others can read
     std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))?;
@@ -344,5 +344,30 @@ impl SshConnection {
             0 => Ok(()),
             code => bail!("command '{cmdline}' exited with code {code}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_key_is_a_private_ed25519_openssh_pair() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key_path = load_or_generate_key(&dir.path().join("id_ed25519"))?;
+
+        let private_key = PrivateKey::read_openssh_file(&key_path)?;
+        assert_eq!(private_key.algorithm(), Algorithm::Ed25519);
+        assert_eq!(
+            std::fs::metadata(&key_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let public_key = ssh_key::PublicKey::read_openssh_file(&key_path.with_extension("pub"))?;
+        assert_eq!(&public_key, private_key.public_key());
+
+        // A second call keeps the existing pair
+        load_or_generate_key(&key_path)?;
+        assert_eq!(PrivateKey::read_openssh_file(&key_path)?, private_key);
+        Ok(())
     }
 }

@@ -43,7 +43,7 @@ sha2 = { workspace = true }
 smart-default = "0.7.1"
 # TODO russh
 ssh2 = "0.9.7"
-ssh-key = { version = "0.6.7", features = ["ed25519"] }
+ssh-key = { version = "0.7.0", features = ["ed25519"] }
 strum = { workspace = true }
 tar = "0.4.46"
 tempfile = "3.27.0"
