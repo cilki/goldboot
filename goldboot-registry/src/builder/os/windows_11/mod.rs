@@ -456,8 +456,7 @@ impl BuildImage for Windows11 {
             ssh.run(command)?;
         }
 
-        ssh.shutdown("shutdown /s /t 0 /f /d p:4:1")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "shutdown /s /t 0 /f /d p:4:1")?;
         Ok(BuildOutput::default())
     }
 }

@@ -235,8 +235,7 @@ impl BuildImage for Debian {
         ])?;
 
         let ssh = qemu.ssh("root")?;
-        ssh.shutdown("poweroff")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }

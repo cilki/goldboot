@@ -254,7 +254,7 @@ impl BuildImage for Windows10 {
         // let mut ssh = qemu.ssh_wait(context.ssh_port, &self.username, &self.password)?;
 
         // Shutdown
-        // ssh.shutdown("shutdown /s /t 0 /f /d p:4:1")?;
+        // qemu.shutdown(ssh, "shutdown /s /t 0 /f /d p:4:1")?;
         qemu.shutdown_wait()?;
         Ok(BuildOutput::default())
     }

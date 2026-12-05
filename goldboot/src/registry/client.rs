@@ -210,6 +210,19 @@ impl Client {
         check(req.send()?)
     }
 
+    /// Fetch the PNG of an image's build VM's final screen, or `None` if the
+    /// image has none.
+    pub fn image_screenshot(&self, name: &str, tag: &str) -> Result<Option<Vec<u8>>> {
+        let url = self
+            .base
+            .join(&format!("images/{name}/tags/{tag}/screenshot"))?;
+        let resp = self.auth(self.http.get(url)).send()?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(check(resp)?.bytes()?.to_vec()))
+    }
+
     /// Upload a local `.gb` image. The caller provides an open file handle
     /// and its byte length; the request body is the file's contents
     /// verbatim.

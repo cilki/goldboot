@@ -199,8 +199,7 @@ grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.ef
         ssh.run("rm -f /root/.ssh/authorized_keys")?;
 
         // Shutdown
-        ssh.shutdown("poweroff")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput { netboot })
     }
 }

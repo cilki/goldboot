@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use goldboot::{
     config::ConfigPath,
-    registry::protocol::{BuildState, BuildStatus, VmInfo},
+    registry::protocol::{BuildPhase, BuildState, BuildStatus, VmInfo},
 };
 use goldboot_image::{ImageArch, validate_ref_segment};
 use rand::RngExt;
@@ -131,6 +131,8 @@ impl Build {
                 )),
                 _ => None,
             },
+            phase: snapshot.phase,
+            phase_progress: snapshot.phase_progress,
             created: self.created,
             finished: *self.finished.lock().unwrap(),
         }
@@ -365,6 +367,7 @@ impl BuildManager {
             })?;
             drop(builder);
 
+            build.session.set_phase(BuildPhase::Storing);
             self.storage.adopt(&build.name, &build.tag, &staged)?;
             Ok(())
         }))

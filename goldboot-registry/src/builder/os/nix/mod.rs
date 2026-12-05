@@ -182,22 +182,26 @@ impl BuildImage for Nix {
                 install.join(" && ")
             )),
             wait_text_serial!(INSTALL_DONE),
-            // Post-steps run against the installed system, so boot into it
-            enter!(if has_post_steps { "reboot" } else { "poweroff" }),
         ])?;
 
-        if has_post_steps {
-            let mut ssh = qemu.ssh("root")?;
-            for step in &self.post_steps {
-                step.run(&mut ssh, &worker.context_dir)?;
-            }
-
-            // The build's key must not stay authorized in the image
-            ssh.run("rm -f /root/.ssh/authorized_keys")?;
-            ssh.shutdown("poweroff")?;
+        if !has_post_steps {
+            qemu.save_final_screenshot();
+            qemu.vnc.run(vec![enter!("poweroff")])?;
+            qemu.shutdown_wait()?;
+            return Ok(BuildOutput::default());
         }
 
-        qemu.shutdown_wait()?;
+        // Post-steps run against the installed system, so boot into it
+        qemu.vnc.run(vec![enter!("reboot")])?;
+
+        let mut ssh = qemu.ssh("root")?;
+        for step in &self.post_steps {
+            step.run(&mut ssh, &worker.context_dir)?;
+        }
+
+        // The build's key must not stay authorized in the image
+        ssh.run("rm -f /root/.ssh/authorized_keys")?;
+        qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }

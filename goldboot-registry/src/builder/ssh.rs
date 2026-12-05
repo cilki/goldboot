@@ -135,10 +135,10 @@ impl SshConnection {
         Ok(session)
     }
 
-    /// Send the shutdown command to the VM.
-    pub fn shutdown(mut self, command: &str) -> Result<()> {
-        self.wipe_free()?;
-
+    /// Send the shutdown command to the VM. Builders shut down through
+    /// [`QemuProcess::shutdown`](super::qemu::QemuProcess::shutdown), which
+    /// also wipes free space and takes the final screenshot first.
+    pub fn send_shutdown(self, command: &str) -> Result<()> {
         debug!("Sending shutdown command");
         let mut channel = self.session.channel_session()?;
         channel.exec(command)?;

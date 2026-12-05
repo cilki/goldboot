@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use strum::Display;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use super::{options::iso::Iso, sources::SourceCache};
 
@@ -263,6 +263,24 @@ impl QemuProcess {
     pub fn checkpoint(&mut self, name: &str) -> Result<()> {
         info!(name, "Taking VM checkpoint");
         save_checkpoint(&self.qmp_socket, name)
+    }
+
+    /// Keep the screen as it is now as the screenshot stored in the image.
+    /// Call it just before telling the guest to shut down.
+    pub fn save_final_screenshot(&mut self) {
+        match self.vnc.screenshot() {
+            Ok(screen) => self.vnc.session.set_final_screen(screen),
+            Err(e) => warn!("Failed to take the final screenshot: {e:#}"),
+        }
+    }
+
+    /// Shut the guest down over SSH: wipe its free space, take the final
+    /// screenshot, send the shutdown command, and wait for QEMU to exit.
+    pub fn shutdown(mut self, mut ssh: SshConnection, command: &str) -> Result<()> {
+        ssh.wipe_free()?;
+        self.save_final_screenshot();
+        ssh.send_shutdown(command)?;
+        self.shutdown_wait()
     }
 
     pub fn shutdown_wait(mut self) -> Result<()> {

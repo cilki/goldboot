@@ -4,6 +4,7 @@ use self::session::BuildSession;
 use crate::builder::os::OsConfig;
 
 use anyhow::{Context, Result, bail};
+use goldboot::registry::protocol::BuildPhase;
 use goldboot_image::{
     ElementHeader, ImageArch, ImageConfig, ImageHandle, qcow::Qcow3, validate_ref_segment,
 };
@@ -326,6 +327,8 @@ impl Builder {
                 info!(checkpoint = %name, "Resuming from checkpoint");
             }
 
+            // Becomes `Running` once the element's VM is up
+            self.session.set_phase(BuildPhase::Preparing);
             let output = self.elements[i].0.build(self)?;
             if netboot.is_none() {
                 netboot = output.netboot;
@@ -334,6 +337,7 @@ impl Builder {
 
         // Combine per-element disks into a single multiboot disk
         if let Some(goldboot_efi_path) = goldboot_efi_path {
+            self.session.set_phase(BuildPhase::Merging);
             let sources = qcow_paths
                 .iter()
                 .map(Qcow3::open)
@@ -358,7 +362,21 @@ impl Builder {
             netboot = None;
         }
 
+        // The screen of the last element's VM just before it shut down
+        let screenshot = match self.session.final_screen() {
+            Some(screen) => match screen.to_png() {
+                Ok(png) => Some(png),
+                Err(e) => {
+                    warn!("Failed to encode the final screenshot: {e:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+
         // Convert into final immutable image
+        self.session.set_phase(BuildPhase::Converting);
+        let session = self.session.clone();
         ImageHandle::from_qcow(
             ImageConfig {
                 name: self.name.clone(),
@@ -368,10 +386,11 @@ impl Builder {
                 // TODO encrypted builds
                 password: None,
                 netboot,
+                screenshot,
             },
             self.qcow.as_ref().unwrap(),
             &options.output,
-            |_, _| {},
+            |bytes, total| session.add_converted(bytes, total),
         )?;
 
         self.end_time = Some(SystemTime::now());

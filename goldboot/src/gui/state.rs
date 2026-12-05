@@ -10,7 +10,7 @@ use std::time::Instant;
 use tracing::{debug, info, warn};
 
 /// What the user picked on the SelectImage screen.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SelectedImage {
     /// A `.gb` file on this machine, identified by its SHA256 id.
     Local(String),

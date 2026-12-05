@@ -1,12 +1,16 @@
 export global Theme {
+    // Accent everything in red instead of gold, for screens where a choice
+    // destroys data
+    in-out property <bool> danger-accent;
+
     out property <color> background: #333333;
     out property <color> grid: #4a4a4a;
-    out property <color> gold: #c8ab37;
+    out property <color> accent: self.danger-accent ? #c85050 : #c8ab37;
     out property <color> text: #ffffff;
     out property <color> text-secondary: #aea79f;
     out property <color> panel: #333333bf;
-    out property <color> border: #c8ab37bf;
-    out property <color> selection: #c8ab3733;
+    out property <color> border: self.accent.with-alpha(0.75);
+    out property <color> selection: self.accent.with-alpha(0.2);
     out property <color> hover: #ffffff14;
     out property <color> danger: #ff6060;
     out property <color> dialog: #222222f5;

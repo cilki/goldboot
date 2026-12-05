@@ -125,8 +125,7 @@ impl Template for MacOsTemplate {
         self.provisioners.run(&mut ssh)?;
 
         // Shutdown
-        ssh.shutdown("shutdown -h now")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "shutdown -h now")?;
         Ok(())
     }
 }

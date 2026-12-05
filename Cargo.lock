@@ -951,6 +951,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cilki"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee56af262715a3df8b8abfccb9ce33cb7afa385862901fde069b18e8ad9e357"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2369,6 +2378,7 @@ dependencies = [
  "block-utils",
  "byte-unit",
  "chrono",
+ "cilki",
  "clap",
  "console",
  "dialoguer",
@@ -2383,6 +2393,7 @@ dependencies = [
  "png",
  "rand 0.10.1",
  "reqwest",
+ "resvg",
  "roniker",
  "rustls",
  "rustls-pemfile",

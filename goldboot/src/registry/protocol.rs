@@ -19,6 +19,14 @@ pub struct RegistryImageEntry {
     pub timestamp: u64,
     /// SHA256 of the underlying `.gb` file, hex-encoded.
     pub id: String,
+    /// The OS type of each element (e.g. `AlpineLinux`); more than one for
+    /// multiboot images.
+    #[serde(default)]
+    pub os: Vec<String>,
+    /// Whether the image carries a screenshot of its build VM's final screen,
+    /// served at `GET /v1/images/{name}/tags/{tag}/screenshot`.
+    #[serde(default)]
+    pub has_screenshot: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -165,6 +173,23 @@ impl BuildState {
     }
 }
 
+/// What a build is doing.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPhase {
+    /// Getting an element ready to boot (pre-steps, install media, disks).
+    #[default]
+    Preparing,
+    /// An element's VM is up.
+    Running,
+    /// Combining the elements' disks into one multiboot disk.
+    Merging,
+    /// Converting the finished disk into a goldboot image.
+    Converting,
+    /// Moving the finished image into the library.
+    Storing,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HoldInfo {
     /// Why the build is held: a `hold!()` marker or the error of the command
@@ -204,6 +229,12 @@ pub struct BuildStatus {
     /// such build to go by, or the build isn't running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
+    #[serde(default)]
+    pub phase: BuildPhase,
+    /// How far along the current phase is, in percent, when it can tell
+    /// (e.g. converting the disk into an image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_progress: Option<u8>,
     /// Creation time (Unix seconds).
     pub created: u64,
     pub finished: Option<u64>,

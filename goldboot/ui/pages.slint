@@ -24,7 +24,7 @@ export component ListPage inherits VerticalLayout {
     if root.status != "": Text {
         vertical-stretch: 0;
         text: root.status;
-        color: root.status-error ? Theme.danger : Theme.gold;
+        color: root.status-error ? Theme.danger : Theme.accent;
         font-size: 14px;
         horizontal-alignment: center;
         wrap: word-wrap;
@@ -57,8 +57,10 @@ export component ListPage inherits VerticalLayout {
 export component ImagePage inherits VerticalLayout {
     in property <string> version;
     in property <string> heading;
-    in property <string> icon;
+    in property <[string]> icons;
     in property <[InfoRow]> info;
+    in property <image> screenshot;
+    in property <bool> has-screenshot;
     in property <[ListItem]> items;
     in property <int> current;
     callback select(int);
@@ -83,9 +85,11 @@ export component ImagePage inherits VerticalLayout {
             preferred-width: 480px;
             horizontal-stretch: 1;
             title: "Image";
-            icon: root.icon;
+            icons: root.icons;
             heading: root.heading;
             rows: root.info;
+            screenshot: root.screenshot;
+            has-screenshot: root.has-screenshot;
         }
         SelectList {
             max-width: 620px;
@@ -107,7 +111,7 @@ export component ImagePage inherits VerticalLayout {
 export component ConfirmPage inherits VerticalLayout {
     in property <string> version;
     in property <string> image-heading;
-    in property <string> image-icon;
+    in property <[string]> image-icons;
     in property <[InfoRow]> image-info;
     in property <string> device-heading;
     in property <string> device-icon;
@@ -135,7 +139,7 @@ export component ConfirmPage inherits VerticalLayout {
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Image";
-            icon: root.image-icon;
+            icons: root.image-icons;
             heading: root.image-heading;
             rows: root.image-info;
         }
@@ -144,7 +148,7 @@ export component ConfirmPage inherits VerticalLayout {
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Target Device";
-            icon: root.device-icon;
+            icons: [root.device-icon];
             heading: root.device-heading;
             rows: root.device-info;
         }
@@ -229,7 +233,7 @@ export component ApplyPage inherits Rectangle {
         height: progress-box.preferred-height;
         background: #333333e6;
         border-width: 3px;
-        border-color: Theme.gold;
+        border-color: Theme.accent;
         border-radius: 5px;
 
         progress-box := VerticalLayout {

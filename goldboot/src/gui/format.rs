@@ -1,6 +1,6 @@
 //! How things are worded in the UI.
 
-use crate::registry::protocol::{BuildState, BuildStatus, TestVmState, TestVmStatus};
+use crate::registry::protocol::{BuildPhase, BuildState, BuildStatus, TestVmState, TestVmStatus};
 use goldboot_image::ImageArch;
 
 /// Bytes in binary units, e.g. `1.5 GiB`.
@@ -94,10 +94,17 @@ pub fn build_detail(build: &BuildStatus) -> String {
     let detail = match (&build.error, &build.hold) {
         (Some(error), _) => format!("Error: {error}"),
         (None, Some(hold)) => format!("Held: {}", hold.reason),
-        (None, None) if build.state.is_active() && build.command > 0 => {
-            format!("Running command {}", build.command)
-        }
-        (None, None) if build.state.is_active() => "Starting".to_string(),
+        (None, None) if build.state.is_active() => match (build.phase, build.phase_progress) {
+            (BuildPhase::Converting, Some(progress)) => {
+                format!("Converting the image: {progress}%")
+            }
+            (BuildPhase::Converting, None) => "Converting the image".into(),
+            (BuildPhase::Merging, _) => "Merging the elements".into(),
+            (BuildPhase::Storing, _) => "Storing the image".into(),
+            _ if build.vm.is_none() => "Preparing".into(),
+            _ if build.command > 0 => format!("Running command {}", build.command),
+            _ => "Starting".into(),
+        },
         _ => String::new(),
     };
     [Some(detail), cpu(build.cpu_usage)]
@@ -182,17 +189,31 @@ mod tests {
                 "finished": null
             }, {
                 "id": "def", "name": "debian", "tag": "v2", "state": "running",
-                "command": 7, "hold": null, "error": null, "vm": null,
+                "command": 7, "hold": null, "error": null,
+                "vm": {"vnc_port": 5901, "ssh_port": 2222, "ssh_private_key": "key"},
+                "phase": "running", "created": 1, "finished": null
+            }, {
+                "id": "ghi", "name": "arch", "tag": "v3", "state": "running",
+                "command": 0, "hold": null, "error": null, "vm": null,
+                "created": 1, "finished": null
+            }, {
+                "id": "jkl", "name": "nix", "tag": "v4", "state": "running",
+                "command": 12, "hold": null, "error": null, "vm": null,
+                "phase": "converting", "phase_progress": 42,
                 "created": 1, "finished": null
             }]}"#,
         )
         .unwrap();
-        let [held, running] = &builds.builds[..] else {
-            panic!("expected two builds");
+        let [held, running, preparing, converting] = &builds.builds[..] else {
+            panic!("expected four builds");
         };
         assert_eq!(build_detail(held), "Held: hold!() marker · CPU 150%");
         assert_eq!(build_state(held), "held");
         assert_eq!(build_detail(running), "Running command 7");
+        // Registries from before build phases are preparing
+        assert_eq!(preparing.phase, BuildPhase::Preparing);
+        assert_eq!(build_detail(preparing), "Preparing");
+        assert_eq!(build_detail(converting), "Converting the image: 42%");
     }
 
     #[test]

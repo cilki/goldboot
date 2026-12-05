@@ -113,8 +113,7 @@ impl BuildImage for TinyCore {
         }
 
         // Shutdown
-        ssh.shutdown("sudo poweroff")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "sudo poweroff")?;
         Ok(BuildOutput::default())
     }
 }

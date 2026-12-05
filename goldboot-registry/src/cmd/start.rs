@@ -156,6 +156,10 @@ pub async fn run(args: StartArgs) -> Result<()> {
             get(api::images::clusters),
         )
         .route(
+            "/v1/images/{name}/tags/{tag}/screenshot",
+            get(api::images::screenshot),
+        )
+        .route(
             "/v1/images/{name}/tags/{tag}",
             axum::routing::put(api::images::push).delete(api::images::delete),
         )

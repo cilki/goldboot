@@ -68,6 +68,10 @@ whoami = "2.1.1"
 efivar = "2.0.0"
 
 [build-dependencies]
+cilki = { version = "0.2.2", optional = true, default-features = false, features = [
+  "project-goldboot",
+] }
+resvg = { version = "0.49", optional = true, default-features = false }
 slint-build = { version = "1.19", optional = true }
 
 [dev-dependencies]
@@ -97,7 +101,9 @@ cli = [
 ui = [
   "dep:base64",
   "dep:block-utils",
+  "dep:cilki",
   "dep:png",
+  "dep:resvg",
   "dep:slint",
   "dep:slint-build",
   "dep:sysinfo",

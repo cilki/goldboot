@@ -11,7 +11,10 @@ use goldboot::registry::{
         PromptQuestion, StartTestVmRequest, TestVmListResponse, VmStep,
     },
 };
-use goldboot_image::{ImageHandle, test_support::build_synthetic_image};
+use goldboot_image::{
+    ImageHandle,
+    test_support::{build_synthetic_image, build_synthetic_image_with_screenshot},
+};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -256,6 +259,36 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let error = client.fetch_manifest("img", "v1").unwrap_err().to_string();
     assert!(error.contains("no image img:v1"), "{error}");
     assert!(client.list_images()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn image_screenshots_and_os_types_are_served() -> Result<()> {
+    let (dir, _rt, client) = start_registry()?;
+
+    let image_dir = dir.path().join("img");
+    std::fs::create_dir_all(&image_dir)?;
+    let blocks = vec![vec![0x42u8; 4096]];
+    let png = b"\x89PNG-screenshot".to_vec();
+    build_synthetic_image_with_screenshot(
+        &image_dir.join("shot.gb"),
+        &blocks,
+        4096,
+        None,
+        None,
+        Some(&png),
+    )?;
+    build_synthetic_image(&image_dir.join("plain.gb"), &blocks, 4096, None, None)?;
+
+    let images = client.list_images()?;
+    let entry = |tag: &str| images.iter().find(|i| i.tag == tag).unwrap();
+    assert!(entry("shot").has_screenshot);
+    assert!(!entry("plain").has_screenshot);
+    assert_eq!(entry("plain").os, vec!["test".to_string()]);
+
+    assert_eq!(client.image_screenshot("img", "shot")?, Some(png));
+    assert_eq!(client.image_screenshot("img", "plain")?, None);
+    assert_eq!(client.image_screenshot("img", "missing")?, None);
     Ok(())
 }
 

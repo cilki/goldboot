@@ -82,8 +82,7 @@ impl Template for SteamOsTemplate {
         self.provisioners.run(&mut ssh)?;
 
         // Shutdown
-        ssh.shutdown("poweroff")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "poweroff")?;
         Ok(())
     }
 

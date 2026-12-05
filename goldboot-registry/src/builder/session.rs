@@ -8,12 +8,12 @@
 
 use crate::builder::vnc::VncScreenshot;
 use anyhow::{Result, bail};
-use goldboot::registry::protocol::{BuildState, HistoryEntry, HoldInfo, VmStep};
+use goldboot::registry::protocol::{BuildPhase, BuildState, HistoryEntry, HoldInfo, VmStep};
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -53,6 +53,8 @@ pub struct SessionSnapshot {
     pub hold: Option<HoldInfo>,
     pub error: Option<String>,
     pub vm: Option<VmHandle>,
+    pub phase: BuildPhase,
+    pub phase_progress: Option<u8>,
 }
 
 struct Inner {
@@ -63,6 +65,10 @@ struct Inner {
     history: Vec<HistoryEntry>,
     /// The last screen seen before the VM went away
     last_screen: Option<Arc<VncScreenshot>>,
+    /// The screen just before the VM was told to shut down, which goes into
+    /// the image
+    final_screen: Option<Arc<VncScreenshot>>,
+    phase: BuildPhase,
 }
 
 pub struct BuildSession {
@@ -78,6 +84,10 @@ pub struct BuildSession {
     /// Everything the VM has written to its serial console
     serial: Mutex<String>,
     log: Mutex<Vec<String>>,
+    /// Bytes of the disk converted so far, and the disk's size, while
+    /// converting it into an image
+    converted: AtomicU64,
+    convert_total: AtomicU64,
 }
 
 impl BuildSession {
@@ -92,6 +102,8 @@ impl BuildSession {
                 vm: None,
                 history: Vec::new(),
                 last_screen: None,
+                final_screen: None,
+                phase: BuildPhase::Preparing,
             }),
             command: AtomicUsize::new(0),
             aborted: AtomicBool::new(false),
@@ -99,6 +111,8 @@ impl BuildSession {
             requests_rx: Mutex::new(requests_rx),
             serial: Mutex::new(String::new()),
             log: Mutex::new(Vec::new()),
+            converted: AtomicU64::new(0),
+            convert_total: AtomicU64::new(0),
         })
     }
 
@@ -110,7 +124,21 @@ impl BuildSession {
             hold: inner.hold.clone(),
             error: inner.error.clone(),
             vm: inner.vm.clone(),
+            phase: inner.phase,
+            phase_progress: match inner.phase {
+                BuildPhase::Converting => self.convert_progress(),
+                _ => None,
+            },
         }
+    }
+
+    /// Percent of the disk converted into an image, once its size is known.
+    fn convert_progress(&self) -> Option<u8> {
+        let total = self.convert_total.load(Ordering::Relaxed);
+        (total > 0).then(|| {
+            let done = self.converted.load(Ordering::Relaxed).min(total);
+            (done as u128 * 100 / total as u128) as u8
+        })
     }
 
     pub fn state(&self) -> BuildState {
@@ -129,11 +157,23 @@ impl BuildSession {
     }
 
     pub fn attach_vm(&self, vm: VmHandle) {
-        self.inner.lock().unwrap().vm = Some(vm);
+        let mut inner = self.inner.lock().unwrap();
+        inner.vm = Some(vm);
+        inner.phase = BuildPhase::Running;
     }
 
     pub fn detach_vm(&self) {
         self.inner.lock().unwrap().vm = None;
+    }
+
+    pub fn set_phase(&self, phase: BuildPhase) {
+        self.inner.lock().unwrap().phase = phase;
+    }
+
+    /// Count `bytes` more of a disk of `total` bytes as converted.
+    pub fn add_converted(&self, bytes: u64, total: u64) {
+        self.convert_total.store(total, Ordering::Relaxed);
+        self.converted.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn vm(&self) -> Option<VmHandle> {
@@ -192,6 +232,19 @@ impl BuildSession {
 
     pub fn set_last_screen(&self, screen: VncScreenshot) {
         self.inner.lock().unwrap().last_screen = Some(Arc::new(screen));
+    }
+
+    /// Keep the screen as it is just before shutdown, to store in the image.
+    /// It also stands in as the last screen seen once the VM is gone.
+    pub fn set_final_screen(&self, screen: VncScreenshot) {
+        let screen = Arc::new(screen);
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_screen = Some(screen.clone());
+        inner.final_screen = Some(screen);
+    }
+
+    pub fn final_screen(&self) -> Option<Arc<VncScreenshot>> {
+        self.inner.lock().unwrap().final_screen.clone()
     }
 
     pub fn append_serial(&self, text: &str) {
@@ -327,6 +380,24 @@ mod tests {
         session.log_line("two".into());
         assert_eq!(session.logs(1), (vec!["two".to_string()], 2));
         assert_eq!(session.logs(usize::MAX), (vec![], 2));
+    }
+
+    #[test]
+    fn conversion_progress_is_reported_while_converting() {
+        let session = BuildSession::new(false);
+        assert_eq!(session.snapshot().phase, BuildPhase::Preparing);
+
+        session.set_phase(BuildPhase::Converting);
+        assert_eq!(session.snapshot().phase_progress, None);
+        session.add_converted(256, 1024);
+        session.add_converted(256, 1024);
+        assert_eq!(session.snapshot().phase_progress, Some(50));
+        // The last chunk may run past a size that isn't chunk-aligned
+        session.add_converted(1024, 1024);
+        assert_eq!(session.snapshot().phase_progress, Some(100));
+
+        session.set_phase(BuildPhase::Storing);
+        assert_eq!(session.snapshot().phase_progress, None);
     }
 
     #[test]

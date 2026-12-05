@@ -152,8 +152,7 @@ impl BuildImage for PopOs {
         }
 
         // Shutdown
-        ssh.shutdown("poweroff")?;
-        qemu.shutdown_wait()?;
+        qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }

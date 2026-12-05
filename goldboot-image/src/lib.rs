@@ -385,7 +385,7 @@ impl ElementHeader {
 #[brw(magic = b"\xc0\x1d\xb0\x01", big)]
 pub struct PrimaryHeader {
     /// Format version
-    #[br(assert(version == 2 || version == 3))]
+    #[br(assert((2..=4).contains(&version)))]
     pub version: u8,
 
     /// Total size of all blocks combined in bytes
@@ -445,6 +445,16 @@ pub struct PrimaryHeader {
     /// Size in bytes of the optional netboot section (format v3+; 0 = absent).
     #[br(if(version >= 3))]
     pub netboot_size: Option<u64>,
+
+    /// Byte offset of the optional screenshot section (format v4+; 0 =
+    /// absent).
+    #[br(if(version >= 4))]
+    pub screenshot_offset: Option<u64>,
+
+    /// Size in bytes of the optional screenshot section (format v4+; 0 =
+    /// absent).
+    #[br(if(version >= 4))]
+    pub screenshot_size: Option<u64>,
 }
 
 impl PrimaryHeader {
@@ -484,6 +494,18 @@ impl PrimaryHeader {
     pub fn netboot_region(&self) -> Option<(u64, u64)> {
         let offset = self.netboot_offset.unwrap_or(0);
         let size = self.netboot_size.unwrap_or(0);
+        if offset == 0 || size == 0 {
+            None
+        } else {
+            Some((offset, size))
+        }
+    }
+
+    /// Byte range `(offset, size)` of the screenshot section, or `None` if
+    /// the image has none (pre-v4 image, or built without a screenshot).
+    pub fn screenshot_region(&self) -> Option<(u64, u64)> {
+        let offset = self.screenshot_offset.unwrap_or(0);
+        let size = self.screenshot_size.unwrap_or(0);
         if offset == 0 || size == 0 {
             None
         } else {
@@ -656,6 +678,30 @@ impl NetbootSection {
     }
 }
 
+/// Optional trailing section holding a PNG of the build VM's screen, taken
+/// just before it was shut down. Stored after the directory (and netboot
+/// section, if any), always plaintext, so it's only written for unencrypted
+/// images.
+#[derive(BinRead, BinWrite, Debug, Eq, PartialEq, Clone)]
+#[brw(magic = b"GBSS", big)]
+pub struct ScreenshotSection {
+    /// Size of the PNG in bytes
+    pub png_size: u32,
+
+    /// PNG-encoded screenshot
+    #[br(count = png_size)]
+    pub png: Vec<u8>,
+}
+
+impl ScreenshotSection {
+    pub fn new(png: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            png_size: u32::try_from(png.len()).context("screenshot too large")?,
+            png,
+        })
+    }
+}
+
 /// Build an encryption key from the given password.
 fn new_key(password: String) -> Aes256Gcm {
     let hash: [u8; 32] = Sha256::new()
@@ -718,6 +764,8 @@ pub const MANIFEST_FLAG_HAS_NETBOOT: u8 = 0x02;
 const MANIFEST_SECTION_CAP: usize = 32 * 1024 * 1024;
 /// Size cap for the netboot section (carries a compressed kernel + initrd).
 const NETBOOT_SECTION_CAP: usize = 1024 * 1024 * 1024;
+/// Size cap for the screenshot section.
+const SCREENSHOT_SECTION_CAP: usize = 32 * 1024 * 1024;
 
 /// Parsed manifest in raw byte form: each section is the bytes as they
 /// appear on disk (encrypted if the source `.gb` is encrypted). Decrypted
@@ -925,6 +973,10 @@ pub struct ImageConfig {
     /// Optional netboot payload captured during the build. Only written for
     /// unencrypted images (netboot serving requires plaintext access).
     pub netboot: Option<NetbootAssets>,
+
+    /// Optional PNG of the build VM's screen, taken just before shutdown.
+    /// Only written for unencrypted images.
+    pub screenshot: Option<Vec<u8>>,
 }
 
 impl ImageHandle {
@@ -1134,6 +1186,38 @@ impl ImageHandle {
             Ok(section) => Ok(Some(section.into_assets()?)),
             Err(e) => {
                 warn!(error = %e, "invalid netboot section; ignoring");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Read the PNG of the build VM's final screen, if the image has one. A
+    /// present-but-unreadable section is treated as absent, with a warning.
+    pub fn read_screenshot(&self) -> Result<Option<Vec<u8>>> {
+        let (offset, size) = match self.primary_header.screenshot_region() {
+            Some(region) => region,
+            None => return Ok(None),
+        };
+        if size > SCREENSHOT_SECTION_CAP as u64 {
+            warn!(size, "screenshot section exceeds size cap; ignoring");
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let file_len = file.metadata()?.len();
+        if offset.checked_add(size).is_none_or(|end| end > file_len) {
+            warn!(
+                offset,
+                size, "screenshot section extends past end of file; ignoring"
+            );
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size as usize];
+        file.read_exact(&mut buf)?;
+        match Cursor::new(buf).read_be::<ScreenshotSection>() {
+            Ok(section) => Ok(Some(section.png)),
+            Err(e) => {
+                warn!(error = %e, "invalid screenshot section; ignoring");
                 Ok(None)
             }
         }
@@ -1546,6 +1630,7 @@ impl ImageHandle {
             metadata,
             password,
             netboot,
+            screenshot,
         } = config;
 
         info!(qcow = ?source, "Converting qcow image to goldboot image");
@@ -1583,7 +1668,7 @@ impl ImageHandle {
         // Prepare primary header (content_id starts as zeros and is patched
         // in after the cluster region is written).
         let mut primary_header = PrimaryHeader {
-            version: 3,
+            version: 4,
             arch,
             size: source.header.size, // TODO this is aligned to the cluster size?
             directory_nonce: {
@@ -1608,6 +1693,8 @@ impl ImageHandle {
             content_id: [0u8; 32],
             netboot_offset: Some(0),
             netboot_size: Some(0),
+            screenshot_offset: Some(0),
+            screenshot_size: Some(0),
         };
 
         // Prepare protected header
@@ -1846,6 +1933,18 @@ impl ImageHandle {
             }
         }
 
+        // Append the screenshot section, if any. Also plaintext.
+        if let Some(png) = screenshot {
+            if password.is_some() {
+                warn!("a screenshot cannot be stored in an encrypted image; skipping");
+            } else {
+                let offset = dest_file.stream_position()?;
+                ScreenshotSection::new(png)?.write(&mut dest_file)?;
+                primary_header.screenshot_offset = Some(offset);
+                primary_header.screenshot_size = Some(dest_file.stream_position()? - offset);
+            }
+        }
+
         // Write the completed primary header
         dest_file.seek(SeekFrom::Start(0))?;
         primary_header.write(&mut dest_file)?;
@@ -1881,6 +1980,18 @@ pub mod test_support {
         block_size: u32,
         password: Option<&str>,
         netboot: Option<&NetbootAssets>,
+    ) -> Result<()> {
+        build_synthetic_image_with_screenshot(path, blocks, block_size, password, netboot, None)
+    }
+
+    /// [`build_synthetic_image`], plus a screenshot section holding `png`.
+    pub fn build_synthetic_image_with_screenshot(
+        path: &Path,
+        blocks: &[Vec<u8>],
+        block_size: u32,
+        password: Option<&str>,
+        netboot: Option<&NetbootAssets>,
+        screenshot: Option<&[u8]>,
     ) -> Result<()> {
         let encrypted = password.is_some();
         let header_cipher = new_key(password.unwrap_or("").to_string());
@@ -1972,7 +2083,7 @@ pub mod test_support {
         // Build a placeholder primary header so we can compute its serialised
         // length (the cluster region starts immediately after).
         let mut primary_header = PrimaryHeader {
-            version: 3,
+            version: 4,
             size: total_size,
             timestamp: 0,
             encryption_type: if encrypted {
@@ -1993,6 +2104,8 @@ pub mod test_support {
             directory_size: 0,
             netboot_offset: Some(0),
             netboot_size: Some(0),
+            screenshot_offset: Some(0),
+            screenshot_size: Some(0),
         };
 
         // Write the file
@@ -2040,7 +2153,11 @@ pub mod test_support {
         };
         let mut digest_bytes = Cursor::new(Vec::new());
         digest_table.write(&mut digest_bytes)?;
-        let digest_enc = seal(digest_bytes.into_inner(), &digest_table_nonce, "digest_table")?;
+        let digest_enc = seal(
+            digest_bytes.into_inner(),
+            &digest_table_nonce,
+            "digest_table",
+        )?;
 
         let digest_table_offset = dest.stream_position()?;
         dest.write_all(&digest_enc)?;
@@ -2068,6 +2185,16 @@ pub mod test_support {
                 section.write(&mut dest)?;
                 primary_header.netboot_offset = Some(offset);
                 primary_header.netboot_size = Some(dest.stream_position()? - offset);
+            }
+        }
+
+        // Append the screenshot section (plaintext only, like from_qcow)
+        if let Some(png) = screenshot {
+            if !encrypted {
+                let offset = dest.stream_position()?;
+                ScreenshotSection::new(png.to_vec())?.write(&mut dest)?;
+                primary_header.screenshot_offset = Some(offset);
+                primary_header.screenshot_size = Some(dest.stream_position()? - offset);
             }
         }
 
@@ -2390,7 +2517,10 @@ mod tests {
         build_synthetic_image(&img_path, &blocks, block_size, None, None)?;
 
         let mut handle = ImageHandle::open(&img_path)?;
-        assert!(handle.directory.is_some(), "unencrypted open loads directory");
+        assert!(
+            handle.directory.is_some(),
+            "unencrypted open loads directory"
+        );
         handle.load(None)?;
         handle.write(&dest_path, false, |_, _| {})?;
 
@@ -2425,7 +2555,7 @@ mod tests {
         build_synthetic_image(&img_path, &blocks, block_size, None, Some(&assets))?;
 
         let handle = ImageHandle::open(&img_path)?;
-        assert_eq!(handle.primary_header.version, 3);
+        assert_eq!(handle.primary_header.version, 4);
         assert!(handle.primary_header.netboot_region().is_some());
         let read_back = handle.read_netboot()?.expect("netboot section present");
         assert_eq!(read_back, assets);
@@ -2436,6 +2566,60 @@ mod tests {
         let plain = ImageHandle::open(&plain_path)?;
         assert!(plain.primary_header.netboot_region().is_none());
         assert!(plain.read_netboot()?.is_none());
+        Ok(())
+    }
+
+    /// A screenshot written at build time must come back identical, beside
+    /// a netboot section, and leave the disk contents alone.
+    #[test]
+    fn screenshot_section_round_trip() -> Result<()> {
+        use super::test_support::build_synthetic_image_with_screenshot;
+
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+        let block_size: u32 = 4096;
+        let blocks = vec![vec![0x68u8; block_size as usize]];
+        let png = b"\x89PNG-MARKER-BYTES".repeat(50);
+        let assets = sample_netboot();
+
+        build_synthetic_image_with_screenshot(
+            &img_path,
+            &blocks,
+            block_size,
+            None,
+            Some(&assets),
+            Some(&png),
+        )?;
+
+        let mut handle = ImageHandle::open(&img_path)?;
+        assert!(handle.primary_header.screenshot_region().is_some());
+        assert_eq!(handle.read_screenshot()?, Some(png));
+        assert_eq!(handle.read_netboot()?, Some(assets));
+
+        handle.load(None)?;
+        handle.write(&dest_path, false, |_, _| {})?;
+        assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
+
+        // Absent for images built without one, and for encrypted images
+        let plain_path = dir.path().join("plain.gb");
+        build_synthetic_image(&plain_path, &blocks, block_size, None, None)?;
+        assert!(ImageHandle::open(&plain_path)?.read_screenshot()?.is_none());
+
+        let encrypted_path = dir.path().join("encrypted.gb");
+        build_synthetic_image_with_screenshot(
+            &encrypted_path,
+            &blocks,
+            block_size,
+            Some("secret"),
+            None,
+            Some(b"png"),
+        )?;
+        assert!(
+            ImageHandle::open(&encrypted_path)?
+                .read_screenshot()?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -2460,8 +2644,7 @@ mod tests {
         assert_eq!(parsed.netboot_bytes, blob.netboot_bytes);
 
         // The section parses back to the original assets
-        let section: NetbootSection =
-            Cursor::new(parsed.netboot_bytes.unwrap()).read_be()?;
+        let section: NetbootSection = Cursor::new(parsed.netboot_bytes.unwrap()).read_be()?;
         assert_eq!(section.into_assets()?, assets);
         Ok(())
     }
@@ -2489,6 +2672,8 @@ mod tests {
             directory_size: 0,
             netboot_offset: None,
             netboot_size: None,
+            screenshot_offset: None,
+            screenshot_size: None,
         };
         let mut v2_bytes = Cursor::new(Vec::new());
         header.write(&mut v2_bytes)?;
@@ -2510,7 +2695,22 @@ mod tests {
         v3.netboot_size = Some(0);
         let mut v3_bytes = Cursor::new(Vec::new());
         v3.write(&mut v3_bytes)?;
-        assert_eq!(v3_bytes.into_inner().len(), v2_bytes.len() + 16);
+        let v3_bytes = v3_bytes.into_inner();
+        assert_eq!(v3_bytes.len(), v2_bytes.len() + 16);
+
+        // A v3 header doesn't grow v4 fields either
+        let parsed: PrimaryHeader = Cursor::new(&v3_bytes).read_be()?;
+        assert_eq!(parsed.screenshot_offset, None);
+        assert_eq!(parsed.screenshot_region(), None);
+
+        // And a v4 header is another 16 bytes longer
+        let mut v4 = v3;
+        v4.version = 4;
+        v4.screenshot_offset = Some(0);
+        v4.screenshot_size = Some(0);
+        let mut v4_bytes = Cursor::new(Vec::new());
+        v4.write(&mut v4_bytes)?;
+        assert_eq!(v4_bytes.into_inner().len(), v3_bytes.len() + 16);
         Ok(())
     }
 }

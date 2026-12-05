@@ -34,6 +34,8 @@ pub async fn list(
                     file_size: h.file_size,
                     arch: h.primary_header.arch,
                     timestamp: h.primary_header.timestamp,
+                    os: h.primary_header.elements.iter().map(|e| e.os()).collect(),
+                    has_screenshot: h.primary_header.screenshot_region().is_some(),
                     // `h.id` is the content_id hex string (cluster-region SHA256).
                     id: h.id,
                 }),
@@ -93,6 +95,42 @@ pub async fn manifest(
             HeaderValue::from_static(MANIFEST_CONTENT_TYPE),
         )],
         blob_bytes,
+    )
+        .into_response())
+}
+
+/// `GET /v1/images/:name/tags/:tag/screenshot` — a PNG of the build VM's
+/// final screen.
+pub async fn screenshot(
+    storage: axum::extract::Extension<Arc<Storage>>,
+    Path((name, tag)): Path<(String, String)>,
+) -> Result<Response, super::ApiError> {
+    use super::ApiError;
+
+    let storage = storage.0.clone();
+    let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let path = storage
+            .image_path(&name, &tag)
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        if !path.exists() {
+            return Err(ApiError::not_found(format!(
+                "no image {name}:{tag} in the registry"
+            )));
+        }
+        ImageHandle::open(&path)
+            .and_then(|handle| handle.read_screenshot())
+            .map_err(|e| {
+                warn!(error = ?e, "screenshot failed");
+                ApiError::internal(format!("{e:#}"))
+            })?
+            .ok_or_else(|| ApiError::not_found(format!("image {name}:{tag} has no screenshot")))
+    })
+    .await
+    .map_err(|_| ApiError::internal("task failed"))??;
+
+    Ok((
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+        png,
     )
         .into_response())
 }
