@@ -26,8 +26,12 @@ use goldboot_image::{
     DigestTable, Directory, ImageHandle, ManifestBlob, PrimaryHeader, ProtectedHeader,
     parse_manifest,
 };
-use reqwest::blocking::{Client as HttpClient, ClientBuilder, RequestBuilder, Response};
+use reqwest::{
+    Method,
+    blocking::{Client as HttpClient, ClientBuilder, RequestBuilder, Response},
+};
 use rustls::{ClientConfig, RootCertStore};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{fs::File, io::BufReader, io::Write, path::PathBuf, time::Duration};
 use tracing::warn;
 use url::Url;
@@ -140,12 +144,41 @@ impl Client {
         Ok(Self { base, http, auth })
     }
 
-    /// Attach Basic Auth to a request builder if credentials are configured.
-    fn auth(&self, rb: RequestBuilder) -> RequestBuilder {
-        match &self.auth {
+    /// A request for `path` under the API root, carrying Basic Auth if
+    /// credentials are configured.
+    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        let rb = self.http.request(method, self.base.join(path)?);
+        Ok(match &self.auth {
             Some((u, p)) => rb.basic_auth(u, Some(p)),
             None => rb,
+        })
+    }
+
+    fn get(&self, path: &str) -> Result<Response> {
+        check(self.request(Method::GET, path)?.send()?)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        Ok(self.get(path)?.json()?)
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        check(self.request(Method::DELETE, path)?.send()?)?;
+        Ok(())
+    }
+
+    /// POST `body` as JSON, giving up after `timeout` if one is given.
+    fn post(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        timeout: Option<Duration>,
+    ) -> Result<Response> {
+        let mut rb = self.request(Method::POST, path)?.json(body);
+        if let Some(timeout) = timeout {
+            rb = rb.timeout(timeout);
         }
+        check(rb.send()?)
     }
 
     /// The registry's address, as shown to people.
@@ -156,10 +189,7 @@ impl Client {
     }
 
     pub fn list_images(&self) -> Result<Vec<RegistryImageEntry>> {
-        let url = self.base.join("images")?;
-        let resp = check(self.auth(self.http.get(url)).send()?)?;
-        let body: ImageListResponse = resp.json()?;
-        Ok(body.images)
+        Ok(self.get_json::<ImageListResponse>("images")?.images)
     }
 
     /// Fetch and parse the manifest for an image. Returns the parsed
@@ -170,23 +200,24 @@ impl Client {
         name: &str,
         tag: &str,
     ) -> Result<(PrimaryHeader, ProtectedHeader, Directory, DigestTable, u64)> {
-        let url = self
-            .base
-            .join(&format!("images/{name}/tags/{tag}/manifest"))?;
-        let resp = check(self.auth(self.http.get(url)).send()?)?;
-        if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
-            if ct.to_str().unwrap_or("") != MANIFEST_CONTENT_TYPE {
-                warn!("unexpected manifest Content-Type: {:?}", ct);
-            }
-        }
-        let bytes = resp.bytes()?;
-        let blob = ManifestBlob::read_from(&mut bytes.as_ref())?;
+        let blob = self.manifest_blob(name, tag)?;
         if blob.headers_encrypted {
             bail!(
                 "registry served an encrypted image — pass the password via your local pull flow"
             );
         }
         parse_manifest(&blob, None)
+    }
+
+    /// Fetch an image's manifest without parsing the headers it carries.
+    fn manifest_blob(&self, name: &str, tag: &str) -> Result<ManifestBlob> {
+        let resp = self.get(&format!("images/{name}/tags/{tag}/manifest"))?;
+        if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
+            if ct.to_str().unwrap_or("") != MANIFEST_CONTENT_TYPE {
+                warn!("unexpected manifest Content-Type: {:?}", ct);
+            }
+        }
+        ManifestBlob::read_from(&mut resp.bytes()?.as_ref())
     }
 
     /// Open a streaming response over the cluster region. The returned
@@ -198,11 +229,8 @@ impl Client {
         tag: &str,
         range: Option<(u64, u64)>,
     ) -> Result<Response> {
-        let url = self
-            .base
-            .join(&format!("images/{name}/tags/{tag}/clusters"))?;
         let mut req = self
-            .auth(self.http.get(url))
+            .request(Method::GET, &format!("images/{name}/tags/{tag}/clusters"))?
             .timeout(Duration::from_secs(60 * 30));
         if let Some((start, end)) = range {
             req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
@@ -213,10 +241,9 @@ impl Client {
     /// Fetch the PNG of an image's build VM's final screen, or `None` if the
     /// image has none.
     pub fn image_screenshot(&self, name: &str, tag: &str) -> Result<Option<Vec<u8>>> {
-        let url = self
-            .base
-            .join(&format!("images/{name}/tags/{tag}/screenshot"))?;
-        let resp = self.auth(self.http.get(url)).send()?;
+        let resp = self
+            .request(Method::GET, &format!("images/{name}/tags/{tag}/screenshot"))?
+            .send()?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -227,10 +254,9 @@ impl Client {
     /// and its byte length; the request body is the file's contents
     /// verbatim.
     pub fn push_image(&self, name: &str, tag: &str, file: File, len: u64) -> Result<()> {
-        let url = self.base.join(&format!("images/{name}/tags/{tag}"))?;
         let body = reqwest::blocking::Body::sized(file, len);
         let resp = self
-            .auth(self.http.put(url))
+            .request(Method::PUT, &format!("images/{name}/tags/{tag}"))?
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(body)
             .send()?;
@@ -240,9 +266,7 @@ impl Client {
 
     /// Delete an image from the registry.
     pub fn delete_image(&self, name: &str, tag: &str) -> Result<()> {
-        let url = self.base.join(&format!("images/{name}/tags/{tag}"))?;
-        check(self.auth(self.http.delete(url)).send()?)?;
-        Ok(())
+        self.delete(&format!("images/{name}/tags/{tag}"))
     }
 
     /// Resolve an optional tag to a concrete one: a missing tag means the
@@ -262,20 +286,18 @@ impl Client {
     // ── Operating systems ───────────────────────────────────────────────
 
     pub fn list_os(&self) -> Result<Vec<OsEntry>> {
-        let url = self.base.join("os")?;
-        let body: OsListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
-        Ok(body.os)
+        Ok(self.get_json::<OsListResponse>("os")?.os)
     }
 
     pub fn os_config(&self, name: &str, request: &OsConfigRequest) -> Result<OsConfigResponse> {
-        let url = self.base.join(&format!("os/{name}/config"))?;
-        Ok(check(self.auth(self.http.post(url)).json(request).send()?)?.json()?)
+        Ok(self
+            .post(&format!("os/{name}/config"), request, None)?
+            .json()?)
     }
 
     /// Fetch the config schema consumed by the LSP, as JSON.
     pub fn schema(&self) -> Result<String> {
-        let url = self.base.join("schema")?;
-        Ok(check(self.auth(self.http.get(url)).send()?)?.text()?)
+        Ok(self.get("schema")?.text()?)
     }
 
     // ── Builds ──────────────────────────────────────────────────────────
@@ -289,24 +311,21 @@ impl Client {
         clean: bool,
         context: Vec<u8>,
     ) -> Result<BuildStatus> {
-        let mut url = self.base.join("builds")?;
-        {
-            let mut query = url.query_pairs_mut();
-            if let Some(name) = name {
-                query.append_pair("name", name);
-            }
-            if let Some(tag) = tag {
-                query.append_pair("tag", tag);
-            }
-            if hold {
-                query.append_pair("hold", "true");
-            }
-            if clean {
-                query.append_pair("clean", "true");
-            }
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(name) = name {
+            query.append_pair("name", name);
+        }
+        if let Some(tag) = tag {
+            query.append_pair("tag", tag);
+        }
+        if hold {
+            query.append_pair("hold", "true");
+        }
+        if clean {
+            query.append_pair("clean", "true");
         }
         let resp = self
-            .auth(self.http.post(url))
+            .request(Method::POST, &format!("builds?{}", query.finish()))?
             .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
             .body(context)
             .send()?;
@@ -314,38 +333,29 @@ impl Client {
     }
 
     pub fn list_builds(&self) -> Result<Vec<BuildStatus>> {
-        let url = self.base.join("builds")?;
-        let body: BuildListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
-        Ok(body.builds)
+        Ok(self.get_json::<BuildListResponse>("builds")?.builds)
     }
 
     pub fn build_status(&self, id: &str) -> Result<BuildStatus> {
-        let url = self.base.join(&format!("builds/{id}"))?;
-        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+        self.get_json(&format!("builds/{id}"))
     }
 
     pub fn build_logs(&self, id: &str, offset: usize) -> Result<BuildLogResponse> {
-        let url = self
-            .base
-            .join(&format!("builds/{id}/logs?offset={offset}"))?;
-        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+        self.get_json(&format!("builds/{id}/logs?offset={offset}"))
     }
 
     pub fn abort_build(&self, id: &str) -> Result<()> {
-        let url = self.base.join(&format!("builds/{id}"))?;
-        check(self.auth(self.http.delete(url)).send()?)?;
-        Ok(())
+        self.delete(&format!("builds/{id}"))
     }
 
     /// Capture the VM's screen, optionally trimmed to
     /// `(top, left, width, height)`.
     pub fn screenshot(&self, id: &str, rect: Option<(u16, u16, u16, u16)>) -> Result<Screenshot> {
-        let mut url = self.base.join(&format!("builds/{id}/screenshot"))?;
+        let mut path = format!("builds/{id}/screenshot");
         if let Some((top, left, width, height)) = rect {
-            url.query_pairs_mut()
-                .append_pair("rect", &format!("{top},{left},{width},{height}"));
+            path += &format!("?rect={top},{left},{width},{height}");
         }
-        let resp = check(self.auth(self.http.get(url)).send()?)?;
+        let resp = self.get(&path)?;
         let header = |name: &str| -> String {
             resp.headers()
                 .get(name)
@@ -366,29 +376,24 @@ impl Client {
 
     /// OCR the VM's screen.
     pub fn screen_text(&self, id: &str) -> Result<String> {
-        let url = self.base.join(&format!("builds/{id}/text"))?;
-        let body: TextResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
-        Ok(body.text)
+        Ok(self
+            .get_json::<TextResponse>(&format!("builds/{id}/text"))?
+            .text)
     }
 
     pub fn serial(&self, id: &str, offset: usize) -> Result<SerialResponse> {
-        let url = self
-            .base
-            .join(&format!("builds/{id}/serial?offset={offset}"))?;
-        Ok(check(self.auth(self.http.get(url)).send()?)?.json()?)
+        self.get_json(&format!("builds/{id}/serial?offset={offset}"))
     }
 
     /// Send interactive steps to a held build. Blocks until they finish.
     pub fn input(&self, id: &str, request: &InputRequest) -> Result<()> {
-        let url = self.base.join(&format!("builds/{id}/input"))?;
         // Waits can legitimately take a long time, so outlast them
         let waits = request.steps.len() as u64 * request.timeout.unwrap_or(120);
-        let resp = self
-            .auth(self.http.post(url))
-            .timeout(Duration::from_secs(waits + 60))
-            .json(request)
-            .send()?;
-        check(resp)?;
+        self.post(
+            &format!("builds/{id}/input"),
+            request,
+            Some(Duration::from_secs(waits + 60)),
+        )?;
         Ok(())
     }
 
@@ -401,76 +406,61 @@ impl Client {
     }
 
     fn snapshot(&self, id: &str, action: &str, name: &str) -> Result<()> {
-        let url = self.base.join(&format!("builds/{id}/{action}"))?;
-        let resp = self
-            .auth(self.http.post(url))
-            .timeout(Duration::from_secs(60 * 10))
-            .json(&CheckpointRequest {
-                name: name.to_string(),
-            })
-            .send()?;
-        check(resp)?;
+        let request = CheckpointRequest {
+            name: name.to_string(),
+        };
+        self.post(
+            &format!("builds/{id}/{action}"),
+            &request,
+            Some(Duration::from_secs(60 * 10)),
+        )?;
         Ok(())
     }
 
     pub fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
-        let url = self.base.join(&format!("builds/{id}/history"))?;
-        let body: HistoryResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
-        Ok(body.entries)
+        Ok(self
+            .get_json::<HistoryResponse>(&format!("builds/{id}/history"))?
+            .entries)
     }
 
     /// Resume a held build.
     pub fn continue_build(&self, id: &str, retry: bool) -> Result<()> {
-        let url = self.base.join(&format!("builds/{id}/continue"))?;
-        let resp = self
-            .auth(self.http.post(url))
-            .json(&ContinueRequest { retry })
-            .send()?;
-        check(resp)?;
+        self.post(
+            &format!("builds/{id}/continue"),
+            &ContinueRequest { retry },
+            None,
+        )?;
         Ok(())
     }
 
     // ── Test VMs ────────────────────────────────────────────────────────
 
     pub fn list_vms(&self) -> Result<Vec<TestVmStatus>> {
-        let url = self.base.join("vms")?;
-        let body: TestVmListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
-        Ok(body.vms)
+        Ok(self.get_json::<TestVmListResponse>("vms")?.vms)
     }
 
     /// Boot an image from the library in a VM whose changes are discarded.
     pub fn start_vm(&self, name: &str, tag: &str) -> Result<TestVmStatus> {
-        let url = self.base.join("vms")?;
         let request = StartTestVmRequest {
             name: name.to_string(),
             tag: tag.to_string(),
         };
-        Ok(check(self.auth(self.http.post(url)).json(&request).send()?)?.json()?)
+        Ok(self.post("vms", &request, None)?.json()?)
     }
 
     pub fn stop_vm(&self, id: &str) -> Result<()> {
-        let url = self.base.join(&format!("vms/{id}"))?;
-        check(self.auth(self.http.delete(url)).send()?)?;
-        Ok(())
+        self.delete(&format!("vms/{id}"))
     }
 
     /// Press a VM's reset or power button.
     pub fn vm_power(&self, id: &str, action: PowerAction) -> Result<()> {
-        let url = self.base.join(&format!("vms/{id}/power"))?;
-        let resp = self
-            .auth(self.http.post(url))
-            .json(&PowerRequest { action })
-            .send()?;
-        check(resp)?;
+        self.post(&format!("vms/{id}/power"), &PowerRequest { action }, None)?;
         Ok(())
     }
 
     /// A PNG of a VM's screen.
     pub fn vm_screenshot(&self, id: &str) -> Result<Vec<u8>> {
-        let url = self.base.join(&format!("vms/{id}/screenshot"))?;
-        Ok(check(self.auth(self.http.get(url)).send()?)?
-            .bytes()?
-            .to_vec())
+        Ok(self.get(&format!("vms/{id}/screenshot"))?.bytes()?.to_vec())
     }
 
     /// Open a VM's display: a WebSocket carrying its screen one way and
@@ -527,12 +517,7 @@ impl Client {
 
     /// Download an image and reconstruct a valid `.gb` file at `dest`.
     pub fn pull_to_file(&self, name: &str, tag: &str, dest: &std::path::Path) -> Result<()> {
-        let manifest_url = self
-            .base
-            .join(&format!("images/{name}/tags/{tag}/manifest"))?;
-        let manifest_resp = check(self.auth(self.http.get(manifest_url)).send()?)?;
-        let manifest_bytes = manifest_resp.bytes()?.to_vec();
-        let blob = ManifestBlob::read_from(&mut manifest_bytes.as_slice())?;
+        let blob = self.manifest_blob(name, tag)?;
 
         let mut out = File::create(dest)?;
         out.write_all(&blob.primary_bytes)?;
