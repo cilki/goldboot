@@ -23,6 +23,7 @@ use crate::{
         prompt::{Prompt, Prompter, select_from},
         qemu::{Accel, OsCategory, QemuBuilder, WINDOWS_SSH_READY, WINDOWS_START_SSH},
         unattend::*,
+        vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,
     },
     key, wait_text_serial,
 };
@@ -536,7 +537,11 @@ impl BuildImage for Windows11 {
                 install.push(key!("enter"));
             }
             install.push(wait_text_serial!(WINDOWS_SSH_READY));
+            // Setup prints nothing to the serial console until the first
+            // logon, which can take well over the default idle limit
+            qemu.vnc.serial_idle_timeout = None;
             qemu.vnc.run(install)?;
+            qemu.vnc.serial_idle_timeout = Some(DEFAULT_SERIAL_IDLE_TIMEOUT);
             qemu.checkpoint("install")?;
         }
 

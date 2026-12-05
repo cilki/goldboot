@@ -38,5 +38,11 @@ fn render_emblem(path: &std::path::Path) {
         Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    pixmap.save_png(path).expect("failed to write the emblem");
+    let png = pixmap.encode_png().expect("failed to encode the emblem");
+
+    // Slint makes cargo watch this file, so rewriting it unchanged would make
+    // every build rerun this script
+    if std::fs::read(path).ok().as_deref() != Some(png.as_slice()) {
+        std::fs::write(path, png).expect("failed to write the emblem");
+    }
 }

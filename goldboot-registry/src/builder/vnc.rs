@@ -21,6 +21,10 @@ use vnc::client::Event;
 /// wrong regex) fails the build instead of hanging it.
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// How long a serial wait tolerates a silent console by default. Installers
+/// that log to the serial console are stuck long before this.
+pub const DEFAULT_SERIAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// A rectangular snapshot of the entire screen or an arbitrary subsection.
 /// Data is stored as 32bpp BGRX (blue, green, red, padding byte).
 pub struct VncScreenshot {
@@ -290,6 +294,9 @@ pub struct VncConnection {
     pub session: Arc<BuildSession>,
     /// Upper bound for a single wait command
     pub wait_timeout: Duration,
+    /// Fail a serial wait once the console has been silent this long; `None`
+    /// for guests that print nothing until they're done
+    pub serial_idle_timeout: Option<Duration>,
 }
 
 impl VncConnection {
@@ -326,6 +333,7 @@ impl VncConnection {
             serial: None,
             session,
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
+            serial_idle_timeout: Some(DEFAULT_SERIAL_IDLE_TIMEOUT),
         })
     }
 
@@ -621,7 +629,12 @@ impl VncConnection {
                 let Some(serial) = &self.serial else {
                     bail!("The VM has no serial console connection");
                 };
-                serial.wait_for_match(pattern, self.wait_timeout, &self.session)?;
+                serial.wait_for_match(
+                    pattern,
+                    self.wait_timeout,
+                    self.serial_idle_timeout,
+                    &self.session,
+                )?;
             }
         }
         Ok(())
@@ -845,5 +858,10 @@ mod tests {
 
         let png = screenshot.to_png().unwrap();
         assert_eq!(&png[1..4], b"PNG");
+    }
+
+    #[test]
+    fn ocr_models_load() {
+        ocr_engine().unwrap();
     }
 }

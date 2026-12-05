@@ -54,22 +54,21 @@ impl SerialConnection {
 
     /// Wait for text matching the given regex to appear on the serial console.
     /// The buffer is consumed through the end of the match so subsequent waits
-    /// don't re-match old output. Gives up after `timeout`, or as soon as the
-    /// build is aborted.
+    /// don't re-match old output. Gives up after `timeout`, after `idle` with
+    /// no new output, or as soon as the build is aborted.
     pub fn wait_for_match(
         &self,
         pattern: &str,
         timeout: Duration,
+        idle: Option<Duration>,
         session: &BuildSession,
     ) -> Result<()> {
         let re = regex::Regex::new(pattern)?;
         debug!("Waiting for serial console text matching: {}", pattern);
         let deadline = Instant::now() + timeout;
 
-        // Track the buffer size over time because we should exit if the guest
-        // produces no output for a really long time.
         let mut running_len = 0;
-        let mut running_count = 0;
+        let mut last_output = Instant::now();
         let mut total_count = 0u64;
 
         loop {
@@ -83,23 +82,22 @@ impl SerialConnection {
                     break;
                 }
 
-                if buffer.len() == running_len {
-                    // TODO configurable
-                    if running_count > 1200 {
-                        // Include the most recent output to aid debugging
-                        let mut start = buffer.len().saturating_sub(512);
-                        while !buffer.is_char_boundary(start) {
-                            start += 1;
-                        }
-                        bail!(
-                            "No serial console output in 600 sec; buffer tail: {:?}",
-                            &buffer[start..]
-                        );
-                    }
-                    running_count += 1;
-                } else {
+                if buffer.len() != running_len {
                     running_len = buffer.len();
-                    running_count = 0;
+                    last_output = Instant::now();
+                } else if let Some(idle) = idle
+                    && last_output.elapsed() >= idle
+                {
+                    // Include the most recent output to aid debugging
+                    let mut start = buffer.len().saturating_sub(512);
+                    while !buffer.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    bail!(
+                        "No serial console output in {} sec; buffer tail: {:?}",
+                        idle.as_secs(),
+                        &buffer[start..]
+                    );
                 }
             }
 

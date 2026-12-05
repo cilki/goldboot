@@ -27,14 +27,14 @@ goldboot-macros = { path = "../goldboot-macros", version = "0.0.3" }
 hex = { workspace = true }
 inventory = "0.3"
 libc = "0.2"
-ocrs = "0.14.0"
+ocrs = "0.12.2"
 png = "0.18.1"
 quick-xml = { version = "0.42.0", features = ["serialize"] }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
 ron = "0.12"
-rten = "0.28.0"
+rten = "0.24.0"
 serde = { workspace = true }
 serde_json = "1"
 sha1 = "0.11.0"
