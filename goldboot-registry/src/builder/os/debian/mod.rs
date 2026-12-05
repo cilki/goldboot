@@ -17,7 +17,7 @@ use crate::{
         },
         qemu::{OsCategory, QemuBuilder},
     },
-    enter, input, wait_screen, wait_screen_rect,
+    input, key, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -59,14 +59,21 @@ pub struct Debian {
     pub ntp: Ntp,
 
     #[default(Iso {
-        url: "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/debian-13.6.0-amd64-netinst.iso".parse().unwrap(),
-        checksum: Some("sha256:65273beed27b2df543b68b65630ba525cfbad8df2b12035732b2dff87d6664e7".to_string()),
+        url: "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso".parse().unwrap(),
+        checksum: Some("sha256:3770c7a54890f7574a68a8b402e553806a81d6bccfb379554caad3a9a857931e".to_string()),
     })]
     pub iso: Iso,
 }
 
+/// What the installer writes to the serial console once it's done, right
+/// before it reboots into the installed system.
+const INSTALL_DONE: &str = "goldboot: debian installed";
+
 impl Debian {
-    fn generate_preseed(&self) -> String {
+    /// The preseed answering the installer's questions. `public_key` is
+    /// authorized for root, so the build can reach the installed system over
+    /// SSH.
+    fn generate_preseed(&self, public_key: &str) -> String {
         let root_password = self.root_password.plaintext();
 
         let extra_packages = {
@@ -77,7 +84,7 @@ impl Debian {
             pkgs.join(" ")
         };
 
-        let late_command = self.generate_late_command();
+        let late_command = self.generate_late_command(public_key);
 
         format!(
             r#"#_preseed_V1
@@ -135,6 +142,9 @@ d-i pkgsel/upgrade select safe-upgrade
 ### Boot loader installation
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/with_other_os boolean true
+# Deployed images start out with empty NVRAM, so the loader must be where
+# firmware looks by default
+d-i grub-installer/force-efi-extra-removable boolean true
 
 ### Finishing up
 d-i finish-install/reboot_in_progress note
@@ -152,8 +162,13 @@ d-i preseed/late_command string {late_command}
         )
     }
 
-    fn generate_late_command(&self) -> String {
-        let mut cmds: Vec<String> = Vec::new();
+    fn generate_late_command(&self, public_key: &str) -> String {
+        let mut cmds: Vec<String> = vec![
+            "mkdir -p /target/root/.ssh".to_string(),
+            format!("echo '{public_key}' > /target/root/.ssh/authorized_keys"),
+            "chmod 700 /target/root/.ssh".to_string(),
+            "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
+        ];
 
         if let Some(users) = &self.users {
             for user in &users.0 {
@@ -171,62 +186,55 @@ d-i preseed/late_command string {late_command}
             }
         }
 
-        if cmds.is_empty() {
-            // preseed requires a non-empty late_command if the key is present,
-            // so use a no-op
-            "true".to_string()
-        } else {
-            cmds.join("; ")
-        }
+        cmds.push(format!("echo '{INSTALL_DONE}' > /dev/ttyS0"));
+        cmds.join("; ")
     }
 }
 
 impl BuildImage for Debian {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
-            .vga("cirrus")
+        // The installed system's own sshd is reached with the goldboot key,
+        // which the preseed authorizes for root
+        let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
-            .prepare_ssh()?
-            .start()?;
+            .forward_ssh(22);
+        let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
+        let mut qemu = qemu_builder.start()?;
 
-        // Start HTTP with generated preseed
         let http = HttpServer::builder()?
-            .file("preseed.cfg", self.generate_preseed().into_bytes())?
+            .file(
+                "preseed.cfg",
+                self.generate_preseed(public_key.trim()).into_bytes(),
+            )?
             .serve();
 
-        // Send boot command
         #[rustfmt::skip]
-		qemu.vnc.run(vec![
-            // Wait for boot menu
-			wait_screen_rect!("f6852e8b6e072d15270b2b215bbada3da30fd733", 100, 100, 400, 400),
-            // Trigger unattended install
-			input!("aa"),
-            // Wait for preseed URL prompt
-            match self.edition {
-                DebianEdition::Bullseye => todo!(),
-                DebianEdition::Bookworm => wait_screen!("6ee7873098bceb5a2124db82dae6abdae214ce7e"),
-                DebianEdition::Trixie   => wait_screen!("6ee7873098bceb5a2124db82dae6abdae214ce7e"),
-                DebianEdition::Forky    => todo!(),
-                DebianEdition::Sid      => todo!(),
-            },
-			enter!(format!("http://{}:{}/preseed.cfg", http.address, http.port)),
-            // Wait for login prompt
-            match self.edition {
-                DebianEdition::Bullseye => todo!(),
-                DebianEdition::Bookworm => wait_screen!("2eb1ef517849c86a322ba60bb05386decbf00ba5"),
-                DebianEdition::Trixie   => wait_screen!("2eb1ef517849c86a322ba60bb05386decbf00ba5"),
-                DebianEdition::Forky    => todo!(),
-                DebianEdition::Sid      => todo!(),
-            },
-            // Login as root
-            enter!("root"),
-            enter!(self.root_password.plaintext()),
-		])?;
+        qemu.vnc.run(vec![
+            // The installer's GRUB menu, whose entries OCR reads unreliably
+            wait_text_ocr!("GRUB"),
+            // Edit the text installer's entry: its kernel command line is
+            // the fourth line, after `setparams`, a blank line, and `set
+            // background_color`
+            key!("down"),
+            input!("e"),
+            wait_text_ocr!("setpar"),
+            key!("down"),
+            key!("down"),
+            key!("down"),
+            key!("end"),
+            // The network, and with it the hostname, is set up before the
+            // preseed is fetched, so the hostname is given here too
+            input!(format!(
+                " auto=true priority=critical url=http://{}:{}/preseed.cfg hostname={} domain=",
+                http.address, http.port, self.hostname.0
+            )),
+            key!("ctrl+x"),
+            // The preseed reports on the serial console when it's done,
+            // then the installer reboots into the installed system
+            wait_text_serial!(INSTALL_DONE),
+        ])?;
 
-        // Wait for SSH
         let ssh = qemu.ssh("root")?;
-
-        // Shutdown
         ssh.shutdown("poweroff")?;
         qemu.shutdown_wait()?;
         Ok(BuildOutput::default())

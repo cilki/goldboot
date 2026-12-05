@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use goldboot::{
     config::ConfigPath,
-    registry::protocol::{BuildStatus, VmInfo},
+    registry::protocol::{BuildState, BuildStatus, VmInfo},
 };
 use goldboot_image::{ImageArch, validate_ref_segment};
 use rand::RngExt;
@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing::{Event, Level, Subscriber, error, field::Visit, info};
+use tracing::{Event, Level, Subscriber, error, field::Visit, info, warn};
 use tracing_subscriber::{Layer, layer::Context as LayerContext};
 
 /// How many finished builds stay inspectable before the oldest are forgotten.
@@ -97,6 +97,8 @@ pub struct Build {
     /// Creation time (Unix seconds)
     pub created: u64,
     finished: Mutex<Option<u64>>,
+    /// How many seconds the last successful build of the image took
+    expected_duration: Option<u64>,
     pub session: Arc<BuildSession>,
     cpu: Mutex<CpuSampler>,
 }
@@ -122,6 +124,13 @@ impl Build {
                 ssh_private_key: vm.ssh_private_key.display().to_string(),
             }),
             cpu_usage,
+            progress: match (snapshot.state, self.expected_duration) {
+                (BuildState::Running, Some(expected)) => Some(estimate_progress(
+                    unix_now().saturating_sub(self.created),
+                    expected,
+                )),
+                _ => None,
+            },
             created: self.created,
             finished: *self.finished.lock().unwrap(),
         }
@@ -138,6 +147,12 @@ impl Build {
                 .ok_or_else(|| anyhow!("the build has no VM and no saved screen")),
         }
     }
+}
+
+/// Percent of a build done after `elapsed` seconds, when it's expected to
+/// take `expected`. Never 100 while running: it may take longer this time.
+fn estimate_progress(elapsed: u64, expected: u64) -> u8 {
+    (elapsed.saturating_mul(100) / expected.max(1)).min(99) as u8
 }
 
 pub struct BuildManager {
@@ -186,6 +201,11 @@ impl BuildManager {
     /// Where the context directory of the given build is unpacked.
     pub fn context_dir(&self, id: &str) -> PathBuf {
         self.work_dir.join("contexts").join(id)
+    }
+
+    /// Where the duration of the last successful build of an image is kept.
+    fn duration_path(&self, name: &str) -> PathBuf {
+        self.work_dir.join("durations").join(name)
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Build>> {
@@ -252,12 +272,16 @@ impl BuildManager {
             return Err(invalid("the config contains no image elements".into()));
         }
 
+        let expected_duration = std::fs::read_to_string(self.duration_path(&name))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
         let build = Arc::new(Build {
             id,
             name,
             tag,
             created: unix_now(),
             finished: Mutex::new(None),
+            expected_duration,
             session: BuildSession::new(request.hold),
             cpu: Mutex::new(CpuSampler::default()),
         });
@@ -354,7 +378,20 @@ impl BuildManager {
         });
 
         match &result {
-            Ok(()) => info!(image = %format!("{}:{}", build.name, build.tag), "Image stored"),
+            Ok(()) => {
+                info!(image = %format!("{}:{}", build.name, build.tag), "Image stored");
+                // Held builds wait on people, so they say nothing about how
+                // long the next build will take
+                if !build.session.hold_enabled {
+                    let path = self.duration_path(&build.name);
+                    let duration = unix_now().saturating_sub(build.created);
+                    if let Err(e) = std::fs::create_dir_all(path.parent().unwrap())
+                        .and_then(|_| std::fs::write(&path, duration.to_string()))
+                    {
+                        warn!("Failed to record the build's duration: {e}");
+                    }
+                }
+            }
             Err(e) => error!("Build failed: {e:#}"),
         }
 
@@ -446,7 +483,6 @@ impl<S: Subscriber> Layer<S> for BuildLogLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldboot::registry::protocol::BuildState;
     use std::time::{Duration, Instant};
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -563,5 +599,14 @@ mod tests {
             manager.start("b".into(), BuildRequest::default()),
             Err(StartError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn progress_is_estimated_from_the_last_build() {
+        assert_eq!(estimate_progress(0, 600), 0);
+        assert_eq!(estimate_progress(300, 600), 50);
+        // Running late, but not done
+        assert_eq!(estimate_progress(900, 600), 99);
+        assert_eq!(estimate_progress(5, 0), 99);
     }
 }

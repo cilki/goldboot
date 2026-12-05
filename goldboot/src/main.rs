@@ -68,7 +68,18 @@ fn cli_main() -> ExitCode {
         None => {
             #[cfg(feature = "gui")]
             {
-                goldboot::gui::run_gui(command_line.fullscreen)
+                let auth = match registry.auth() {
+                    Ok(auth) => auth,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                goldboot::gui::run_gui(goldboot::gui::Options {
+                    fullscreen: command_line.fullscreen,
+                    registry: registry.registry.clone(),
+                    auth,
+                })
             }
 
             #[cfg(not(feature = "gui"))]
@@ -92,12 +103,33 @@ fn uki_main() -> ExitCode {
 
     info!("Initializing UKI boot mode");
 
-    goldboot::gui::run_gui(true);
+    goldboot::gui::run_gui(goldboot::gui::Options {
+        fullscreen: true,
+        registry: uki_registry(),
+        auth: None,
+    });
 
     debug!("Rebooting on GUI exit");
 
     unsafe {
+        libc::sync();
         libc::reboot(libc::RB_AUTOBOOT);
     }
     ExitCode::SUCCESS
+}
+
+/// The registry UKI mode shows: `goldboot.registry=` on the kernel command
+/// line, then `$GOLDBOOT_REGISTRY`, then the default.
+#[cfg(feature = "uki")]
+fn uki_registry() -> String {
+    std::fs::read_to_string("/proc/cmdline")
+        .ok()
+        .and_then(|cmdline| {
+            cmdline
+                .split_whitespace()
+                .find_map(|arg| arg.strip_prefix("goldboot.registry="))
+                .map(str::to_string)
+        })
+        .or_else(|| std::env::var("GOLDBOOT_REGISTRY").ok())
+        .unwrap_or_else(|| goldboot::registry::DEFAULT_REGISTRY.to_string())
 }

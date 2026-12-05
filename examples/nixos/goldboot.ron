@@ -2,10 +2,6 @@ Nix(
     arch: Arch(Amd64),
     minimum_size: MinimumSize("16G"),
     configuration: ConfigurationPath("configuration.nix"),
-    iso: Iso(
-        url: "https://channels.nixos.org/nixos-24.11/latest-nixos-minimal-x86_64-linux.iso",
-        checksum: Some("sha256:acdcf8239f64e5acd20cf49c63f83e4c1b823b31d9f669033b48876b29b52177"),
-    ),
     partition_layout: Uefi,
     pre_steps: [
         AnsibleLocal(

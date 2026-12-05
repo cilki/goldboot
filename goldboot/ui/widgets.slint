@@ -1,0 +1,446 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+
+// A row of a SelectList.
+export struct ListItem {
+    // Name for Icons.get, or empty
+    icon: string,
+    // A VM's screen, shown instead of the icon
+    thumbnail: image,
+    has-thumbnail: bool,
+    // Small label under the icon, e.g. the architecture
+    badge: string,
+    title: string,
+    // Highlighted text after the title, e.g. where the image comes from
+    tag: string,
+    subtitle: string,
+    subtitle-warn: bool,
+    // Whether the row can be selected
+    enabled: bool,
+    // 0 to 1, or negative for no progress bar
+    progress: float,
+    // Show a progress bar that doesn't know how far along it is
+    busy: bool,
+}
+
+export struct InfoRow {
+    label: string,
+    value: string,
+}
+
+// A key and what it does. Clicking it does the same as pressing the key.
+export struct Hotkey {
+    key: string,
+    label: string,
+    action: string,
+}
+
+// The background: a grid of fine lines.
+export component Background inherits Rectangle {
+    background: Theme.background;
+
+    for i in Math.ceil(root.width / 80px) + 1: Rectangle {
+        x: i * 80px;
+        y: 0;
+        width: 1px;
+        height: root.height;
+        background: Theme.grid;
+    }
+    for i in Math.ceil(root.height / 80px) + 1: Rectangle {
+        x: 0;
+        y: i * 80px;
+        width: root.width;
+        height: 1px;
+        background: Theme.grid;
+    }
+}
+
+export component Header inherits VerticalLayout {
+    // Build details, shown in debug builds
+    in property <string> version;
+
+    vertical-stretch: 0;
+    alignment: start;
+    padding-top: 20px;
+    padding-bottom: 10px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        alignment: center;
+
+        Image {
+            source: @image-url("images/logo-512.png");
+            width: 512px;
+            height: self.width * 512 / 1603;
+        }
+    }
+
+    if root.version != "": Text {
+        text: root.version;
+        color: Theme.text-secondary;
+        font-family: Theme.mono;
+        horizontal-alignment: center;
+    }
+}
+
+// A line of text under the header, telling what to do next.
+export component Prompt inherits Text {
+    vertical-stretch: 0;
+    color: Theme.text-secondary;
+    font-weight: 700;
+    font-size: 16px;
+    horizontal-alignment: center;
+}
+
+export component Bar inherits Rectangle {
+    // 0 to 1
+    in property <float> value;
+    // Unknown progress: a block sweeping across instead
+    in property <bool> busy;
+    in property <color> fill: Theme.gold;
+
+    height: 6px;
+    border-radius: self.height / 2;
+    background: #ffffff20;
+    clip: true;
+
+    if !root.busy: Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.value, 0, 1);
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: root.fill;
+    }
+    if root.busy: Rectangle {
+        width: parent.width * 0.3;
+        height: parent.height;
+        x: parent.width * 1.3 * (Math.mod(animation-tick() / 1ms, 1500) / 1500) - self.width;
+        border-radius: parent.border-radius;
+        background: root.fill;
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+
+    background: Theme.badge;
+    border-radius: 4px;
+    width: label.preferred-width + 8px;
+    height: label.preferred-height + 2px;
+
+    label := Text {
+        text: root.text;
+        color: Theme.badge-text;
+        font-family: Theme.mono;
+        font-size: 10px;
+    }
+}
+
+component ListRow inherits Rectangle {
+    in property <ListItem> item;
+    in property <bool> selected;
+    callback clicked();
+    callback double-clicked();
+
+    border-radius: 4px;
+    background: root.selected ? Theme.selection : touch.has-hover && root.item.enabled ? Theme.hover : transparent;
+
+    touch := TouchArea {
+        enabled: root.item.enabled;
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 10px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 10px;
+
+        if root.item.has-thumbnail || root.item.icon != "" || root.item.badge != "" || root.item.busy || root.item.progress >= 0: VerticalLayout {
+            width: 64px;
+            alignment: center;
+            spacing: 2px;
+
+            if root.item.has-thumbnail: Image {
+                source: root.item.thumbnail;
+                width: 64px;
+                height: 40px;
+                image-fit: contain;
+            }
+            if !root.item.has-thumbnail && Icons.get(root.item.icon).width > 0: HorizontalLayout {
+                alignment: center;
+
+                Image {
+                    source: Icons.get(root.item.icon);
+                    width: 32px;
+                    height: 32px;
+                    opacity: root.item.enabled ? 1 : 0.3;
+                }
+            }
+            if root.item.badge != "": HorizontalLayout {
+                alignment: center;
+
+                Badge {
+                    text: root.item.badge;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.item.title;
+                    color: root.item.enabled ? Theme.text : Theme.text-secondary;
+                    font-weight: 700;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                }
+                if root.item.tag != "": Text {
+                    text: root.item.tag;
+                    color: Theme.gold;
+                    font-family: Theme.mono;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+            if root.item.subtitle != "": Text {
+                text: root.item.subtitle;
+                color: root.item.subtitle-warn ? #c04040 : Theme.text-secondary;
+                font-family: Theme.mono;
+                font-size: 11px;
+                overflow: elide;
+            }
+            if root.item.busy || root.item.progress >= 0: Bar {
+                value: root.item.progress;
+                busy: root.item.busy;
+            }
+        }
+    }
+}
+
+// A list with one selected row, moved with the arrow keys (by the caller)
+// or the mouse.
+export component SelectList inherits Rectangle {
+    in property <[ListItem]> items;
+    in property <int> current: -1;
+    // Shown when there are no items
+    in property <string> empty-text;
+    callback select(int);
+    callback activate(int);
+
+    property <length> row-height: 60px;
+    property <length> row-spacing: 2px;
+
+    min-width: 240px;
+    min-height: 2 * root.row-height + 16px;
+    background: Theme.panel;
+    border-width: 3px;
+    border-color: Theme.border;
+
+    if root.items.length == 0: Text {
+        x: 16px;
+        y: 16px;
+        text: root.empty-text;
+        color: Theme.text-secondary;
+    }
+
+    scroll := ScrollView {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+
+        VerticalLayout {
+            alignment: start;
+            spacing: root.row-spacing;
+
+            for item[i] in root.items: ListRow {
+                height: root.row-height;
+                item: item;
+                selected: i == root.current;
+                clicked => {
+                    root.select(i);
+                }
+                double-clicked => {
+                    root.activate(i);
+                }
+            }
+        }
+    }
+
+    // Keep the selected row in view
+    changed current => {
+        if root.current >= 0 {
+            let top = root.current * (root.row-height + root.row-spacing);
+            if top < -scroll.content-y {
+                scroll.content-y = -top;
+            } else if top + root.row-height > -scroll.content-y + scroll.visible-height {
+                scroll.content-y = -(top + root.row-height - scroll.visible-height);
+            }
+        }
+    }
+}
+
+// What the keys do on the current screen.
+export component HotkeyBar inherits HorizontalLayout {
+    in property <[Hotkey]> hotkeys;
+    callback action(string);
+
+    vertical-stretch: 0;
+    padding: 10px;
+    padding-top: 16px;
+    spacing: 20px;
+    alignment: start;
+
+    for hotkey in root.hotkeys: Rectangle {
+        width: label.preferred-width;
+        height: label.preferred-height;
+
+        label := Text {
+            text: "[" + hotkey.key + "] " + hotkey.label;
+            color: touch.has-hover ? Theme.gold : Theme.text-secondary;
+            font-family: Theme.mono;
+            font-weight: 700;
+        }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.action(hotkey.action);
+            }
+        }
+    }
+}
+
+// A box of labelled values, like the details of an image or a device.
+export component InfoPanel inherits Rectangle {
+    in property <string> title;
+    in property <string> icon;
+    in property <string> heading;
+    in property <[InfoRow]> rows;
+
+    background: Theme.panel;
+    border-width: 3px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        alignment: start;
+
+        Text {
+            text: root.title;
+            color: Theme.gold;
+            font-weight: 700;
+            font-size: 13px;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            if Icons.get(root.icon).width > 0: Image {
+                source: Icons.get(root.icon);
+                width: 24px;
+                height: 24px;
+            }
+            Text {
+                text: root.heading;
+                color: Theme.text;
+                font-weight: 700;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+        }
+        for row in root.rows: HorizontalLayout {
+            spacing: 12px;
+
+            Text {
+                width: 110px;
+                text: row.label;
+                color: Theme.text-secondary;
+                font-size: 12px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: row.value;
+                color: Theme.text;
+                font-family: Theme.mono;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// A box in the middle of a darkened screen. Clicks don't go through to what
+// it covers.
+export component Dialog inherits Rectangle {
+    in property <color> accent: Theme.gold;
+    in property <length> box-width: 480px;
+    in property <brush> box-background: Theme.dialog;
+
+    background: #000000b4;
+
+    TouchArea { }
+
+    Rectangle {
+        width: min(root.box-width, root.width - 40px);
+        height: content.preferred-height;
+        background: root.box-background;
+        border-width: 2px;
+        border-color: root.accent;
+        border-radius: 8px;
+
+        content := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            @children
+        }
+    }
+}
+
+export component DialogTitle inherits Text {
+    in property <color> accent: Theme.gold;
+
+    color: self.accent;
+    font-weight: 700;
+    font-size: 20px;
+}
+
+// A button that looks like a hotkey: it's what the keyboard user presses.
+export component Choice inherits Rectangle {
+    in property <Hotkey> hotkey;
+    in property <bool> selected;
+    callback clicked();
+
+    height: label.preferred-height + 8px;
+    border-radius: 4px;
+    background: root.selected ? Theme.selection : touch.has-hover ? Theme.hover : transparent;
+
+    label := Text {
+        text: "[" + root.hotkey.key + "] " + root.hotkey.label;
+        color: root.selected ? Theme.gold : Theme.text;
+        font-size: 14px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

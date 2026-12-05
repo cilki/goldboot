@@ -1,47 +1,31 @@
-pub mod app;
-pub mod resources;
-pub mod screens;
+//! The UI shared by the desktop GUI and UKI mode: the images of a registry
+//! (and any on this machine), deploying them, and trying them out in test
+//! VMs on the registry. The UI itself is in `ui/`.
+
+mod app;
+mod block_grid;
+mod console;
+mod display;
+mod format;
 pub mod state;
-pub mod theme;
-pub mod widgets;
+#[cfg(feature = "debug-shell")]
+mod terminal;
 
 use std::process::ExitCode;
 
-use tracing::{debug, error};
+slint::include_modules!();
 
-pub fn run_gui(fullscreen: bool) -> ExitCode {
-    // In UKI mode, we always run as root (booted directly from firmware)
-    #[cfg(feature = "uki")]
-    let try_sudo = false;
+pub struct Options {
+    /// Take the whole screen
+    pub fullscreen: bool,
+    /// The registry to show; the user is asked for another when it can't be
+    /// reached
+    pub registry: String,
+    /// HTTP Basic Auth credentials for the registry
+    pub auth: Option<(String, String)>,
+}
 
-    #[cfg(not(feature = "uki"))]
-    let try_sudo = !whoami::username().map(|u| u == "root").unwrap_or(false);
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_fullscreen(fullscreen)
-        .with_decorations(!fullscreen)
-        .with_title("goldboot");
-
-    if !fullscreen {
-        viewport = viewport.with_inner_size([1920.0, 1080.0]);
-    }
-
-    debug!("Starting GUI");
-
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    match eframe::run_native(
-        "goldboot",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, try_sudo)))),
-    ) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(e) => {
-            error!(error = ?e, "Failed to start GUI");
-            ExitCode::FAILURE
-        }
-    }
+pub fn run_gui(options: Options) -> ExitCode {
+    tracing::debug!("Starting the UI");
+    app::run(options)
 }

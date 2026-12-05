@@ -7,8 +7,8 @@ use anyhow::Result;
 use goldboot::registry::{
     Client,
     protocol::{
-        BuildState, InputRequest, OsConfigRequest, OsConfigResponse, PromptAnswer, PromptQuestion,
-        VmStep,
+        BuildState, ErrorResponse, InputRequest, OsConfigRequest, OsConfigResponse, PromptAnswer,
+        PromptQuestion, StartTestVmRequest, TestVmListResponse, VmStep,
     },
 };
 use goldboot_image::{ImageHandle, test_support::build_synthetic_image};
@@ -17,14 +17,11 @@ use tempfile::TempDir;
 
 /// Start a registry on a free port and return a client for it.
 fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
-    start_registry_with_web_dir(None).map(|(dir, rt, client, _)| (dir, rt, client))
+    start_registry_with_url().map(|(dir, rt, client, _)| (dir, rt, client))
 }
 
-/// Start a registry, optionally serving a web UI, and return a client for it
-/// along with its base URL.
-fn start_registry_with_web_dir(
-    web_dir: Option<std::path::PathBuf>,
-) -> Result<(TempDir, tokio::runtime::Runtime, Client, String)> {
+/// Start a registry and return a client for it along with its base URL.
+fn start_registry_with_url() -> Result<(TempDir, tokio::runtime::Runtime, Client, String)> {
     // Per-build logs are collected by a tracing layer, which the binary
     // installs at startup
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -44,7 +41,6 @@ fn start_registry_with_web_dir(
         pxe: false,
         tftp_bind: "127.0.0.1:0".to_string(),
         pxe_stub: vec![],
-        web_dir,
     };
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -264,23 +260,51 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
 }
 
 #[test]
-fn web_ui_is_served_beside_the_api() -> Result<()> {
-    let web = TempDir::new()?;
-    std::fs::write(web.path().join("index.html"), "<canvas id=\"canvas\">")?;
-    std::fs::write(web.path().join("app.js"), "start()")?;
-    let (_dir, _rt, client, url) = start_registry_with_web_dir(Some(web.path().into()))?;
+fn test_vms_refuse_images_they_cannot_boot() -> Result<()> {
+    let (dir, _rt, _client, url) = start_registry_with_url()?;
     let http = reqwest::blocking::Client::new();
+    let start = |name: &str, tag: &str| {
+        http.post(format!("{url}/v1/vms"))
+            .json(&StartTestVmRequest {
+                name: name.into(),
+                tag: tag.into(),
+            })
+            .send()
+    };
 
-    let index = http.get(format!("{url}/")).send()?;
-    assert_eq!(index.status(), 200);
-    assert_eq!(index.text()?, "<canvas id=\"canvas\">");
-    assert_eq!(http.get(format!("{url}/app.js")).send()?.text()?, "start()");
-    assert_eq!(http.get(format!("{url}/missing.js")).send()?.status(), 404);
+    let missing = start("img", "v1")?;
+    assert_eq!(missing.status(), 404);
+    let message = missing.json::<ErrorResponse>()?.message;
+    assert!(message.contains("no image img:v1"), "{message}");
+    assert_eq!(start("..", "v1")?.status(), 400);
 
-    // The API still answers ahead of the UI
-    assert!(client.list_builds()?.is_empty());
+    let image_dir = dir.path().join("img");
+    std::fs::create_dir_all(&image_dir)?;
+    build_synthetic_image(
+        &image_dir.join("v1.gb"),
+        &[vec![1u8; 4096]],
+        4096,
+        Some("secret"),
+        None,
+    )?;
+    let encrypted = start("img", "v1")?;
+    assert_eq!(encrypted.status(), 400);
+    let message = encrypted.json::<ErrorResponse>()?.message;
+    assert!(message.contains("encrypted"), "{message}");
+
+    let vms: TestVmListResponse = http.get(format!("{url}/v1/vms")).send()?.json()?;
+    assert!(vms.vms.is_empty());
+    for path in ["", "/screenshot", "/display"] {
+        assert_eq!(
+            http.get(format!("{url}/v1/vms/missing{path}"))
+                .send()?
+                .status(),
+            404,
+            "{path}"
+        );
+    }
     assert_eq!(
-        http.get(format!("{url}/v1/builds/missing"))
+        http.delete(format!("{url}/v1/vms/missing"))
             .send()?
             .status(),
         404

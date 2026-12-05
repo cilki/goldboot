@@ -6,5 +6,7 @@ pub mod builder;
 pub mod builds;
 pub mod cmd;
 pub mod cpu;
+pub mod display;
 pub mod pxe;
 pub mod storage;
+pub mod vms;

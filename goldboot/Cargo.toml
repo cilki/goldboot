@@ -7,11 +7,13 @@ license = "Unlicense"
 name = "goldboot"
 readme = "README.md"
 repository = "https://github.com/fossable/goldboot"
-rust-version = "1.85"
+rust-version = "1.95"
 version = "0.0.10"
 
 [dependencies]
+alacritty_terminal = { version = "0.25.1", optional = true }
 anyhow = { workspace = true }
+base64 = { version = "0.22", optional = true }
 # TODO replace with sysinfo once it can get unmounted block devices
 block-utils = { version = "0.11.1", optional = true }
 byte-unit = "5.1.2"
@@ -23,24 +25,14 @@ clap = { version = "4.4.7", features = [
 ], optional = true }
 console = { version = "0.16.1", optional = true }
 dialoguer = { version = "0.12.0", optional = true }
-eframe = { version = "0.34.2", optional = true, default-features = false, features = [
-  "default_fonts",
-  "glow",
-  "persistence",
-  "wayland",
-] }
-egui = { version = "0.34.2", optional = true }
-egui_term = { git = "https://github.com/Harzu/egui_term", branch = "main", optional = true }
 libc = "0.2"
 fatfs = { version = "0.3.6", optional = true }
+fontdue = { version = "0.9", optional = true }
 fossable = { workspace = true }
 fscommon = { version = "0.1.1", optional = true }
 goldboot-image = { path = "../goldboot-image", version = "0.0.5" }
-image = { version = "0.25", optional = true, default-features = false, features = [
-  "png",
-] }
 indicatif = { version = "0.18.0", optional = true }
-poll-promise = { version = "0.3", optional = true }
+png = { version = "0.18", optional = true }
 rand = { workspace = true }
 reqwest = { workspace = true, features = [
   "stream",
@@ -53,18 +45,30 @@ webpki-roots = "0.26"
 rustls = { version = "0.23.23" }
 roniker = { workspace = true, features = ["lsp"], optional = true }
 serde_json = { version = "1.0.108" }
+slint = { version = "1.19", optional = true, default-features = false, features = [
+  "std",
+  "compat-1-18",
+  "renderer-software",
+] }
 serde = { workspace = true }
 strum = { workspace = true }
 sysinfo = { version = "0.39.2", optional = true }
 tar = { version = "0.4.40", optional = true }
 tokio = { version = "1.36.0", features = ["full"], optional = true }
 tracing = { workspace = true }
+tungstenite = { version = "0.29", optional = true, default-features = false, features = [
+  "handshake",
+  "rustls-tls-webpki-roots",
+] }
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 ubyte = "0.10.4"
 url = { version = "2.4.1", features = ["serde"] }
 uuid = { version = "1.7.0", features = ["v4"] }
 whoami = "2.1.1"
 efivar = "2.0.0"
+
+[build-dependencies]
+slint-build = { version = "1.19", optional = true }
 
 [dev-dependencies]
 fatfs = "0.3.6"
@@ -88,15 +92,33 @@ cli = [
   "dep:tokio",
 ]
 
-# GUI support using egui/eframe
-gui = [
-  "dep:eframe",
-  "dep:egui",
-  "dep:image",
-  "dep:poll-promise",
+# The Slint UI (ui/) shared by the desktop GUI and UKI mode. It needs one of
+# their backends to show anything, so enable "gui" or "uki" instead.
+ui = [
+  "dep:base64",
   "dep:block-utils",
+  "dep:png",
+  "dep:slint",
+  "dep:slint-build",
   "dep:sysinfo",
+  "dep:tungstenite",
 ]
 
-# UKI (Unified Kernel Image) mode - GUI with automatic reboot
-uki = ["gui", "dep:egui_term", "dep:fatfs", "dep:fscommon"]
+# Desktop GUI, in a window
+gui = ["ui", "slint/backend-winit"]
+
+# UKI (Unified Kernel Image) mode: a fullscreen UI drawn straight to the
+# display with DRM/KMS (no compositor), which reboots when it exits
+uki = [
+  "ui",
+  "debug-shell",
+  "slint/backend-linuxkms",
+  "slint/backend-linuxkms-libinput",
+  "slint/backend-linuxkms-noseat",
+  "dep:fatfs",
+  "dep:fscommon",
+]
+
+# The terminal UKI mode opens on F9. Enable it with "gui" to try it on the
+# desktop.
+debug-shell = ["ui", "dep:alacritty_terminal", "dep:fontdue"]

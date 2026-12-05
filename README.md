@@ -217,6 +217,11 @@ uses that registry instead.
 ### nginx in front of it
 
 ```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 443 ssl http2;
     server_name registry.example.com;
@@ -235,6 +240,11 @@ server {
         proxy_set_header   X-Forwarded-For   $remote_addr;
         proxy_request_buffering off;   # stream large image uploads
         proxy_read_timeout 30m;
+
+        # Test VM consoles are WebSockets
+        proxy_http_version 1.1;
+        proxy_set_header   Upgrade           $http_upgrade;
+        proxy_set_header   Connection        $connection_upgrade;
     }
 }
 ```
@@ -297,15 +307,15 @@ architectures. They are built on a weekly schedule against the latest version of
 
 | Linux                                                                                                                                             | Windows                                                                                                                                           | macos                                                                                                                                      |
 | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| ![Alpine](goldboot/src/gui/resources/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/src/gui/resources/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/src/gui/resources/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| ![Arch Linux](goldboot/src/gui/resources/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
-| ![Debian](goldboot/src/gui/resources/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
-| ![Ubuntu](goldboot/src/gui/resources/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
+| ![Alpine](goldboot/ui/images/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/ui/images/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/ui/images/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
+| ![Arch Linux](goldboot/ui/images/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
+| ![Debian](goldboot/ui/images/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
+| ![Ubuntu](goldboot/ui/images/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
 
 ## Example walkthrough
 
 Let's build a basic Arch Linux
-![ArchLinux](goldboot/src/gui/resources/os/arch_linux/icon.png) image to prove we're
+![ArchLinux](goldboot/ui/images/os/arch_linux/icon.png) image to prove we're
 _real_ Linux users.
 
 First, create a directory to hold our configuration (which can later be tracked

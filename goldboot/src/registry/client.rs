@@ -16,9 +16,10 @@
 use crate::registry::protocol::{
     BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ContinueRequest,
     ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest,
-    MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry, OsListResponse,
-    RegistryImageEntry, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER,
-    SerialResponse, TextResponse,
+    MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry, OsListResponse, PowerAction,
+    PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER,
+    SCREEN_WIDTH_HEADER, SerialResponse, StartTestVmRequest, TestVmListResponse, TestVmStatus,
+    TextResponse,
 };
 use anyhow::{Context, Result, bail};
 use goldboot_image::{
@@ -145,6 +146,13 @@ impl Client {
             Some((u, p)) => rb.basic_auth(u, Some(p)),
             None => rb,
         }
+    }
+
+    /// The registry's address, as shown to people.
+    pub fn address(&self) -> String {
+        let mut root = self.base.clone();
+        root.set_path(self.base.path().trim_end_matches("v1/"));
+        root.as_str().trim_end_matches('/').to_string()
     }
 
     pub fn list_images(&self) -> Result<Vec<RegistryImageEntry>> {
@@ -409,6 +417,101 @@ impl Client {
         Ok(())
     }
 
+    // ── Test VMs ────────────────────────────────────────────────────────
+
+    pub fn list_vms(&self) -> Result<Vec<TestVmStatus>> {
+        let url = self.base.join("vms")?;
+        let body: TestVmListResponse = check(self.auth(self.http.get(url)).send()?)?.json()?;
+        Ok(body.vms)
+    }
+
+    /// Boot an image from the library in a VM whose changes are discarded.
+    pub fn start_vm(&self, name: &str, tag: &str) -> Result<TestVmStatus> {
+        let url = self.base.join("vms")?;
+        let request = StartTestVmRequest {
+            name: name.to_string(),
+            tag: tag.to_string(),
+        };
+        Ok(check(self.auth(self.http.post(url)).json(&request).send()?)?.json()?)
+    }
+
+    pub fn stop_vm(&self, id: &str) -> Result<()> {
+        let url = self.base.join(&format!("vms/{id}"))?;
+        check(self.auth(self.http.delete(url)).send()?)?;
+        Ok(())
+    }
+
+    /// Press a VM's reset or power button.
+    pub fn vm_power(&self, id: &str, action: PowerAction) -> Result<()> {
+        let url = self.base.join(&format!("vms/{id}/power"))?;
+        let resp = self
+            .auth(self.http.post(url))
+            .json(&PowerRequest { action })
+            .send()?;
+        check(resp)?;
+        Ok(())
+    }
+
+    /// A PNG of a VM's screen.
+    pub fn vm_screenshot(&self, id: &str) -> Result<Vec<u8>> {
+        let url = self.base.join(&format!("vms/{id}/screenshot"))?;
+        Ok(check(self.auth(self.http.get(url)).send()?)?
+            .bytes()?
+            .to_vec())
+    }
+
+    /// Open a VM's display: a WebSocket carrying its screen one way and
+    /// keyboard and pointer input the other. Reads give up after
+    /// `read_timeout`, so one thread can both read and write.
+    #[cfg(feature = "ui")]
+    pub fn open_display(
+        &self,
+        id: &str,
+        read_timeout: Duration,
+    ) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>>
+    {
+        use base64::Engine;
+        use tungstenite::{client::IntoClientRequest, http::HeaderValue};
+
+        let mut url = self.base.join(&format!("vms/{id}/display"))?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("can't make a WebSocket URL of {url}"))?;
+        let host = url
+            .host_str()
+            .context("the registry URL has no host")?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .context("the registry URL has no port")?;
+
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("User-Agent", HeaderValue::from_static(USER_AGENT));
+        if let Some((user, password)) = &self.auth {
+            let token =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+            request.headers_mut().insert(
+                "Authorization",
+                HeaderValue::from_str(&format!("Basic {token}"))?,
+            );
+        }
+
+        let stream = std::net::TcpStream::connect((host.as_str(), port))
+            .with_context(|| format!("failed to connect to {host}:{port}"))?;
+        stream.set_nodelay(true)?;
+        // The handshake must not time out, so the timeout is set afterwards
+        // through a handle on the same socket
+        let control = stream.try_clone()?;
+        let connector = tungstenite::Connector::Rustls(std::sync::Arc::new(build_tls_config()?));
+        let (socket, _) =
+            tungstenite::client_tls_with_config(request, stream, None, Some(connector))
+                .map_err(|e| anyhow::anyhow!("failed to open the VM's display: {e}"))?;
+        control.set_read_timeout(Some(read_timeout))?;
+        Ok(socket)
+    }
+
     /// Download an image and reconstruct a valid `.gb` file at `dest`.
     pub fn pull_to_file(&self, name: &str, tag: &str, dest: &std::path::Path) -> Result<()> {
         let manifest_url = self
@@ -490,5 +593,13 @@ mod tests {
     #[test]
     fn registry_root_rejects_garbage() {
         assert!(registry_root("").is_err());
+    }
+
+    #[test]
+    fn addresses_leave_out_the_api_version() {
+        let address = |a: &str| Client::new(a, None).unwrap().address();
+        assert_eq!(address("example.com"), "https://example.com");
+        assert_eq!(address("http://lan:3000/"), "http://lan:3000");
+        assert_eq!(address("https://lan/goldboot"), "https://lan/goldboot");
     }
 }

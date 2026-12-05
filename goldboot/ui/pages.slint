@@ -1,0 +1,461 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Bar, Choice, Dialog, DialogTitle, Header, Hotkey, InfoPanel, InfoRow, ListItem, Prompt, SelectList } from "widgets.slint";
+
+// A prompt above a list to choose from: images, devices, or bootloaders.
+export component ListPage inherits VerticalLayout {
+    in property <string> version;
+    in property <string> prompt;
+    // A second line under the prompt, e.g. which registry the list is from
+    in property <string> status;
+    in property <bool> status-error;
+    in property <[ListItem]> items;
+    in property <int> current;
+    in property <string> empty-text;
+    callback select(int);
+    callback activate(int);
+
+    Header {
+        version: root.version;
+    }
+    Prompt {
+        text: root.prompt;
+    }
+    if root.status != "": Text {
+        vertical-stretch: 0;
+        text: root.status;
+        color: root.status-error ? Theme.danger : Theme.gold;
+        font-size: 14px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: center;
+        padding: 20px;
+        padding-top: 10px;
+        padding-bottom: 0;
+        vertical-stretch: 1;
+
+        SelectList {
+            max-width: 1100px;
+            preferred-width: 1100px;
+            horizontal-stretch: 1;
+            items: root.items;
+            current: root.current;
+            empty-text: root.empty-text;
+            select(i) => {
+                root.select(i);
+            }
+            activate(i) => {
+                root.activate(i);
+            }
+        }
+    }
+}
+
+// An image, and what can be done with it: deploy it, or try it in a VM.
+export component ImagePage inherits VerticalLayout {
+    in property <string> version;
+    in property <string> heading;
+    in property <string> icon;
+    in property <[InfoRow]> info;
+    in property <[ListItem]> items;
+    in property <int> current;
+    callback select(int);
+    callback activate(int);
+
+    Header {
+        version: root.version;
+    }
+    Prompt {
+        text: "What do you want to do with this image?";
+    }
+    HorizontalLayout {
+        alignment: center;
+        padding: 20px;
+        padding-top: 10px;
+        padding-bottom: 0;
+        spacing: 16px;
+        vertical-stretch: 1;
+
+        InfoPanel {
+            max-width: 480px;
+            preferred-width: 480px;
+            horizontal-stretch: 1;
+            title: "Image";
+            icon: root.icon;
+            heading: root.heading;
+            rows: root.info;
+        }
+        SelectList {
+            max-width: 620px;
+            preferred-width: 620px;
+            horizontal-stretch: 1;
+            items: root.items;
+            current: root.current;
+            select(i) => {
+                root.select(i);
+            }
+            activate(i) => {
+                root.activate(i);
+            }
+        }
+    }
+}
+
+// The last chance to back out before a device is overwritten.
+export component ConfirmPage inherits VerticalLayout {
+    in property <string> version;
+    in property <string> image-heading;
+    in property <string> image-icon;
+    in property <[InfoRow]> image-info;
+    in property <string> device-heading;
+    in property <string> device-icon;
+    in property <[InfoRow]> device-info;
+    // 0 to 1
+    in property <float> progress;
+    in property <string> confirm-key;
+
+    Header {
+        version: root.version;
+    }
+    Prompt {
+        text: "Are you sure?";
+        color: Theme.danger;
+    }
+    HorizontalLayout {
+        alignment: center;
+        padding: 20px;
+        padding-top: 10px;
+        spacing: 16px;
+        vertical-stretch: 0;
+
+        InfoPanel {
+            max-width: 540px;
+            preferred-width: 540px;
+            horizontal-stretch: 1;
+            title: "Image";
+            icon: root.image-icon;
+            heading: root.image-heading;
+            rows: root.image-info;
+        }
+        InfoPanel {
+            max-width: 540px;
+            preferred-width: 540px;
+            horizontal-stretch: 1;
+            title: "Target Device";
+            icon: root.device-icon;
+            heading: root.device-heading;
+            rows: root.device-info;
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            alignment: start;
+            spacing: 10px;
+            width: 400px;
+
+            Bar {
+                height: 20px;
+                value: root.progress;
+            }
+            Text {
+                text: Math.round(root.progress * 100) + "%";
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Press '" + root.confirm-key + "' 100 times to confirm";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+    Rectangle {
+        vertical-stretch: 1;
+    }
+}
+
+component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    Text {
+        text: root.label;
+        color: Theme.text-secondary;
+        font-size: 14px;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 16px;
+        font-weight: 700;
+    }
+}
+
+// An image being written to a device, or a device being verified, block by
+// block.
+export component ApplyPage inherits Rectangle {
+    // The state of every block, drawn by the caller to fit this page
+    in property <image> grid;
+    in property <string> title;
+    in property <float> progress;
+    in property <[InfoRow]> speeds;
+    in property <string> blocks;
+    in property <bool> blocks-warn;
+    in property <string> elapsed;
+    in property <string> error;
+    // Growing the filesystem after the write, which has no progress to show
+    in property <bool> expanding;
+    in property <bool> finished;
+    in property <string> finished-title;
+    in property <[Hotkey]> choices;
+    in property <int> choice;
+    callback action(string);
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.grid;
+        image-fit: fill;
+    }
+
+    if !root.expanding && !root.finished: Rectangle {
+        width: 500px;
+        height: progress-box.preferred-height;
+        background: #333333e6;
+        border-width: 3px;
+        border-color: Theme.gold;
+        border-radius: 5px;
+
+        progress-box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            DialogTitle {
+                text: root.title;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: Math.round(root.progress * 1000) / 10 + "%";
+                color: Theme.text;
+                font-size: 32px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Bar {
+                height: 20px;
+                value: root.progress;
+            }
+            HorizontalLayout {
+                spacing: 40px;
+                alignment: center;
+
+                for speed in root.speeds: Stat {
+                    label: speed.label;
+                    value: speed.value;
+                }
+            }
+            HorizontalLayout {
+                spacing: 20px;
+                alignment: center;
+
+                Text {
+                    text: root.blocks;
+                    color: root.blocks-warn ? Theme.danger : Theme.text-secondary;
+                    font-size: 12px;
+                }
+                if root.elapsed != "": Text {
+                    text: root.elapsed;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                }
+            }
+            if root.error != "": Text {
+                text: "Error: " + root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.expanding: Dialog {
+        box-width: 420px;
+
+        DialogTitle {
+            text: "Expanding Filesystem";
+            horizontal-alignment: center;
+        }
+        Bar {
+            busy: true;
+        }
+        Text {
+            text: "Growing the root partition to fill the device...";
+            color: Theme.text-secondary;
+            font-size: 13px;
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.finished: Dialog {
+        box-width: 420px;
+
+        DialogTitle {
+            text: root.finished-title;
+            horizontal-alignment: center;
+        }
+        if root.error != "": Text {
+            text: "Error: " + root.error;
+            color: Theme.danger;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "What would you like to do next?";
+            color: Theme.text-secondary;
+            font-size: 13px;
+            horizontal-alignment: center;
+        }
+        for choice[i] in root.choices: Choice {
+            hotkey: choice;
+            selected: i == root.choice;
+            clicked => {
+                root.action(choice.action);
+            }
+        }
+    }
+}
+
+// A test VM's screen, full size, passing on keyboard and pointer input.
+export component ConsolePage inherits VerticalLayout {
+    in property <string> title;
+    // Connection state of the display
+    in property <string> status;
+    in property <image> screen;
+
+    callback action(string);
+    // The text of a key, and whether it went down
+    callback key(string, bool);
+    // Pointer position and the size of the area it's in, the kind of event
+    // (0 move, 1 down, 2 up) and the button (1 left, 2 middle, 4 right)
+    callback pointer(float, float, float, float, int, int);
+    // Pointer position, area size, and vertical wheel movement
+    callback scroll(float, float, float, float, float);
+    // The screen lost the keyboard focus
+    callback blur();
+
+    public function focus-screen() {
+        keys.focus();
+    }
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+
+        Button {
+            text: "Back";
+            clicked => {
+                root.action("console-back");
+            }
+        }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.status;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Button {
+            text: "Ctrl+Alt+Del";
+            clicked => {
+                root.action("console-cad");
+                keys.focus();
+            }
+        }
+        Button {
+            text: "Reset";
+            clicked => {
+                root.action("console-reset");
+                keys.focus();
+            }
+        }
+        Button {
+            text: "Power off";
+            clicked => {
+                root.action("console-powerdown");
+                keys.focus();
+            }
+        }
+        Button {
+            text: "Stop and discard";
+            clicked => {
+                root.action("console-stop");
+            }
+        }
+    }
+
+    Rectangle {
+        vertical-stretch: 1;
+        background: #000;
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.screen;
+            image-fit: contain;
+        }
+
+        keys := FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                root.key(event.text, true);
+                EventResult.accept
+            }
+            key-released(event) => {
+                root.key(event.text, false);
+                EventResult.accept
+            }
+            changed has-focus => {
+                if !self.has-focus {
+                    root.blur();
+                }
+            }
+
+            TouchArea {
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        keys.focus();
+                    }
+                    root.pointer(
+                        self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px,
+                        event.kind == PointerEventKind.down ? 1 : event.kind == PointerEventKind.up ? 2 : 0,
+                        event.button == PointerEventButton.left ? 1 : event.button == PointerEventButton.middle ? 2 : event.button == PointerEventButton.right ? 4 : 0);
+                }
+                scroll-event(event) => {
+                    root.scroll(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, event.delta-y / 1px);
+                    EventResult.accept
+                }
+            }
+        }
+    }
+
+    Text {
+        text: "Tap Right Ctrl to leave the console";
+        color: Theme.text-secondary;
+        font-size: 11px;
+        horizontal-alignment: center;
+    }
+}

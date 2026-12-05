@@ -13,7 +13,7 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 
-# Mount /dev/shm for shared memory (required by wlroots for keymaps)
+# Mount /dev/shm for shared memory
 mkdir -p /dev/shm
 mount -t tmpfs tmpfs /dev/shm
 
@@ -135,20 +135,6 @@ for attempt in $(seq 1 6); do
   sleep 1
 done
 
-export XDG_RUNTIME_DIR=/tmp/xdg-runtime
-mkdir -p "$XDG_RUNTIME_DIR"
-chmod 0700 "$XDG_RUNTIME_DIR"
-
-export WLR_BACKENDS=drm,libinput
-# Bypass udev enumeration — directly specify the DRM device
-export WLR_DRM_DEVICES=/dev/dri/card0
-# Use libseat embedded backend (root-capable, no daemon required)
-export LIBSEAT_BACKEND=builtin
-# Use pixman renderer for the compositor (no GL needed for cage itself)
-export WLR_RENDERER=pixman
-# virtio-gpu-pci has no hardware cursor planes
-export WLR_NO_HARDWARE_CURSORS=1
-# Allow starting without input devices (they may enumerate later)
-export WLR_LIBINPUT_NO_DEVICES=1
-
-exec /sbin/cage -- /sbin/goldboot-launch
+# goldboot draws straight to the display with DRM/KMS and reads input with
+# libinput, so there's no compositor; it reboots when it exits
+exec /sbin/goldboot

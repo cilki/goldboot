@@ -1,10 +1,12 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
+use tracing::info;
 use validator::Validate;
 
 use crate::{
@@ -16,11 +18,68 @@ use crate::{
         qemu::{OsCategory, QemuBuilder},
         steps::{PostStep, PreStep},
     },
-    enter, wait, wait_text_ocr,
+    enter, wait, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
 use crate::builder::prompt::{Prompt, Prompter};
+
+/// Printed to the serial console once the install has succeeded.
+const INSTALL_DONE: &str = "goldboot: nixos install complete";
+
+/// The status (stable, beta, deprecated, ...) of every NixOS channel, as shown
+/// on status.nixos.org.
+const CHANNEL_STATUS_URL: &str = "https://prometheus.nixos.org/api/v1/query?query=channel_revision";
+
+/// Find the minimal ISO of the latest stable NixOS release.
+fn latest_iso(arch: ImageArch) -> Result<Iso> {
+    let system = match arch {
+        ImageArch::Amd64 => "x86_64-linux",
+        ImageArch::Arm64 => "aarch64-linux",
+        _ => bail!("NixOS has no install ISO for {arch:?}"),
+    };
+
+    // A release's channel exists while it's still in beta, so ask which one
+    // is stable rather than taking the newest
+    let status: serde_json::Value =
+        serde_json::from_reader(reqwest::blocking::get(CHANNEL_STATUS_URL)?.error_for_status()?)?;
+    let channel = status["data"]["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|result| &result["metric"])
+        .filter(|metric| metric["status"] == "stable" && metric["variant"] == "primary")
+        .filter_map(|metric| metric["channel"].as_str())
+        .filter(|channel| channel.starts_with("nixos-"))
+        .max()
+        .context("No stable NixOS channel listed")?;
+
+    // The channel's latest link redirects to the ISO of its current revision.
+    // Use that URL so the cache keeps one copy per revision.
+    let url = reqwest::blocking::Client::new()
+        .head(format!(
+            "https://channels.nixos.org/{channel}/latest-nixos-minimal-{system}.iso"
+        ))
+        .send()?
+        .error_for_status()?
+        .url()
+        .to_string();
+
+    let sums = reqwest::blocking::get(format!("{url}.sha256"))?
+        .error_for_status()?
+        .text()?;
+    let hash = sums
+        .split_whitespace()
+        .next()
+        .filter(|hash| hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .with_context(|| format!("Invalid checksum file for {url}"))?;
+
+    info!(channel, url, "Using the latest NixOS release");
+    Ok(Iso {
+        url: url.parse()?,
+        checksum: Some(format!("sha256:{hash}")),
+    })
+}
 
 /// NixOS is a free and open source Linux distribution based on the Nix package
 /// manager. NixOS uses an immutable design and an atomic update model. Its use
@@ -35,15 +94,16 @@ pub struct Nix {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
 
-    /// Path to configuration.nix to install
+    /// Path to configuration.nix to install. It should import
+    /// `./hardware-configuration.nix`, which `nixos-generate-config` writes
+    /// during the build; without it the initrd lacks the drivers to find the
+    /// root filesystem.
     #[default(ConfigurationPath("configuration.nix".parse().unwrap()))]
     pub configuration: ConfigurationPath,
 
-    #[default(Iso {
-        url: "https://channels.nixos.org/nixos-24.11/latest-nixos-minimal-x86_64-linux.iso".parse().unwrap(),
-        checksum: Some("sha256:acdcf8239f64e5acd20cf49c63f83e4c1b823b31d9f669033b48876b29b52177".to_string()),
-    })]
-    pub iso: Iso,
+    /// Install media. Defaults to the minimal ISO of the latest stable NixOS
+    /// release, looked up when the build starts.
+    pub iso: Option<Iso>,
 
     #[default(PartitionLayout::Uefi)]
     pub partition_layout: PartitionLayout,
@@ -63,10 +123,14 @@ pub struct Nix {
 impl BuildImage for Nix {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let has_post_steps = !self.post_steps.is_empty();
+        let iso = match &self.iso {
+            Some(iso) => iso.clone(),
+            None => latest_iso(self.arch.0)?,
+        };
 
         // TODO enable serial instead of VNC
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&iso)?
             // Forward the host SSH port to the installed system's sshd so
             // post-steps can connect after the VM reboots.
             .forward_ssh(22);
@@ -84,44 +148,52 @@ impl BuildImage for Nix {
             ]))?
             .start()?;
 
-        let mut cmds = vec![
+        let mut install = vec![
+            "mkdir /goldboot".to_string(),
+            "mount /dev/vdb /goldboot".into(),
+        ];
+        install.extend(self.partition_layout.mount_commands("/dev/vda"));
+        install.extend([
+            "nixos-generate-config --root /mnt".into(),
+            "cp /goldboot/configuration.nix /mnt/etc/nixos/configuration.nix".into(),
+            "nixos-install --no-root-passwd".into(),
+        ]);
+        if has_post_steps {
+            // Authorize the goldboot key for root so post-steps can run
+            // against the installed system over SSH.
+            install.extend([
+                "mkdir -p /mnt/root/.ssh".into(),
+                "cp /goldboot/public_key /mnt/root/.ssh/authorized_keys".into(),
+                "chmod 700 /mnt/root/.ssh".into(),
+                "chmod 600 /mnt/root/.ssh/authorized_keys".into(),
+            ]);
+        }
+        install.extend(["umount /goldboot".into(), format!("echo '{INSTALL_DONE}'")]);
+
+        qemu.vnc.run(vec![
             wait!(15),
             wait_text_ocr!("nixos login: nixos .automatic login."),
             enter!("sudo su -"),
-            enter!("mkdir /goldboot && mount /dev/vdb /goldboot"),
-        ];
-
-        for cmd in self.partition_layout.mount_commands("/dev/vda") {
-            cmds.push(enter!(cmd));
-        }
-
-        cmds.extend(vec![
-            enter!("nixos-generate-config --root /mnt"),
-            enter!("cp /goldboot/configuration.nix /mnt/etc/nixos/configuration.nix"),
-            enter!("nixos-install --no-root-passwd"),
-        ]);
-
-        if has_post_steps {
-            // Authorize the goldboot key for root, then reboot into the
-            // installed system so post-steps can run against it over SSH.
-            cmds.extend(vec![
-                enter!("mkdir -p /mnt/root/.ssh"),
-                enter!("cp /goldboot/public_key /mnt/root/.ssh/authorized_keys"),
-                enter!("chmod 700 /mnt/root/.ssh && chmod 600 /mnt/root/.ssh/authorized_keys"),
-                enter!("umount /goldboot"),
-                enter!("reboot"),
-            ]);
-        } else {
-            cmds.extend(vec![enter!("umount /goldboot"), enter!("poweroff")]);
-        }
-
-        qemu.vnc.run(cmds)?;
+            // Run the install as one chain so it stops at the first failure,
+            // and mirror its output to the serial port so we can wait for it
+            // without OCR (and see why it failed).
+            enter!(format!(
+                "{{ {}; }} 2>&1 | tee /dev/ttyS0",
+                install.join(" && ")
+            )),
+            wait_text_serial!(INSTALL_DONE),
+            // Post-steps run against the installed system, so boot into it
+            enter!(if has_post_steps { "reboot" } else { "poweroff" }),
+        ])?;
 
         if has_post_steps {
             let mut ssh = qemu.ssh("root")?;
             for step in &self.post_steps {
                 step.run(&mut ssh, &worker.context_dir)?;
             }
+
+            // The build's key must not stay authorized in the image
+            ssh.run("rm -f /root/.ssh/authorized_keys")?;
             ssh.shutdown("poweroff")?;
         }
 

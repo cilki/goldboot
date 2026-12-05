@@ -1,140 +1,1869 @@
-#[cfg(feature = "uki")]
-use super::widgets;
+//! Drives the UI (`ui/app.slint`): keeps what it shows up to date with the
+//! deploy state and the registry, and acts on what the user does.
+//!
+//! Everything here runs on the UI thread. Work that blocks (the registry, the
+//! test VM consoles, the debug shell) runs on threads of its own and hands
+//! its results back with [`post`].
+
 use super::{
-    resources::TextureCache,
-    screens::{Screen, registry_login, sudo_confirm},
-    state::AppState,
-    theme::Theme,
+    App, Hotkey, InfoRow, ListItem, Options, Page, block_grid, console, display, format,
+    state::{AppState, SelectedImage, scan_block_devices},
 };
+use crate::registry::{
+    Client,
+    protocol::{BuildStatus, PowerAction, RegistryImageEntry, TestVmState, TestVmStatus},
+};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    TimerMode, VecModel,
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tracing::{debug, error, info, warn};
 
-pub struct GuiApp {
-    pub screen: Screen,
-    pub state: AppState,
-    pub theme: Theme,
-    pub textures: TextureCache,
+/// How often the registry's library, builds, and VMs are refreshed
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How often the progress of a write is redrawn
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long the bootloader menu waits before booting the selection
+#[cfg(feature = "uki")]
+const BOOT_COUNTDOWN: Duration = Duration::from_secs(10);
+
+// Keys as Slint reports them
+const KEY_UP: &str = "\u{f700}";
+const KEY_DOWN: &str = "\u{f701}";
+const KEY_RETURN: &str = "\n";
+const KEY_ESCAPE: &str = "\u{1b}";
+const KEY_DELETE: &str = "\u{7f}";
+const KEY_PAGE_UP: &str = "\u{f72c}";
+const KEY_PAGE_DOWN: &str = "\u{f72d}";
+const KEY_HOME: &str = "\u{f729}";
+const KEY_END: &str = "\u{f72b}";
+const KEY_F5: &str = "\u{f708}";
+#[cfg(feature = "debug-shell")]
+const KEY_F9: &str = "\u{f70c}";
+#[cfg(feature = "uki")]
+const KEY_F10: &str = "\u{f70d}";
+
+thread_local! {
+    static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
 }
 
-impl GuiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, try_sudo: bool) -> Self {
-        let theme = Theme::default();
-        theme.apply_to_context(&cc.egui_ctx);
-
-        let mut state = AppState::new();
-        state.show_sudo_dialog = try_sudo;
-
-        // When goldboot.efi found chain-loadable bootloaders, offer them
-        // first; the image flow stays reachable via hotkey.
-        #[cfg(feature = "uki")]
-        let screen = if state.boot_targets.is_empty() {
-            Screen::SelectImage
-        } else {
-            Screen::SelectBootTarget
-        };
-        #[cfg(not(feature = "uki"))]
-        let screen = Screen::SelectImage;
-
-        Self {
-            screen,
-            state,
-            theme,
-            textures: TextureCache::new(&cc.egui_ctx),
-        }
-    }
-}
-
-impl eframe::App for GuiApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        // When debug shell is active, inject a synthetic pointer position so
-        // egui_term's contains_pointer() check passes. Otherwise filter all
-        // pointer events for keyboard-only UI.
-        #[cfg(feature = "uki")]
-        let debug_shell_active = self.state.debug_shell.is_some();
-        #[cfg(not(feature = "uki"))]
-        let debug_shell_active = false;
-
-        if debug_shell_active {
-            if let Some(screen_rect) = raw_input.screen_rect {
-                raw_input
-                    .events
-                    .push(egui::Event::PointerMoved(screen_rect.center()));
+/// Run something with the controller: now, or right after whatever has it
+/// now when the UI called back into it.
+fn with(f: impl FnOnce(&mut Controller) + 'static) {
+    CONTROLLER.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut controller) => {
+            if let Some(controller) = controller.as_mut() {
+                f(controller);
             }
-        } else {
-            raw_input.events.retain(|e| {
-                !matches!(
-                    e,
-                    egui::Event::PointerMoved(_)
-                        | egui::Event::PointerButton { .. }
-                        | egui::Event::PointerGone
-                        | egui::Event::MouseWheel { .. }
-                        | egui::Event::MouseMoved(_)
-                )
-            });
         }
-    }
+        Err(_) => Timer::single_shot(Duration::ZERO, move || with(f)),
+    });
+}
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        ctx.set_cursor_icon(egui::CursorIcon::None);
+/// Like [`with`], for callbacks that must answer right away.
+fn ask<R>(default: R, f: impl FnOnce(&mut Controller) -> R) -> R {
+    CONTROLLER.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut controller) => controller.as_mut().map(f).unwrap_or(default),
+        Err(_) => default,
+    })
+}
 
-        self.theme.render_background(&ctx);
-        self.handle_hotkeys(&ctx);
+/// Hand something from another thread to the controller.
+fn post(event: Event) {
+    let _ = slint::invoke_from_event_loop(move || with(move |c| c.event(event)));
+}
 
-        // Drain any pending registry login / list events before rendering.
-        registry_login::poll_login_events(&mut self.state);
-        registry_login::poll_list_events(&mut self.state);
+enum Event {
+    Connected {
+        result: Result<Arc<Client>, String>,
+        /// Whether the user asked for it, rather than it being tried at
+        /// startup
+        asked: bool,
+    },
+    Refreshed(Result<Snapshot, String>),
+    /// Something done in the background, and why it failed if it did
+    Done(Result<(), String>),
+    VmStarted(TestVmStatus),
+    Console {
+        id: String,
+        update: console::Update,
+    },
+    #[cfg(feature = "debug-shell")]
+    Terminal(super::terminal::Notice),
+}
 
-        self.screen
-            .render(ui, &mut self.state, &self.textures, &self.theme);
+/// The registry's state at one point.
+struct Snapshot {
+    images: Vec<RegistryImageEntry>,
+    builds: Vec<BuildStatus>,
+    vms: Vec<TestVmStatus>,
+    build_screens: HashMap<String, SharedPixelBuffer<Rgba8Pixel>>,
+    vm_screens: HashMap<String, SharedPixelBuffer<Rgba8Pixel>>,
+}
 
-        // Render registry login dialog if open
-        registry_login::render(&ctx, &mut self.state, &self.theme);
+/// What a row of a list stands for. Selections are kept as rows rather than
+/// indices so they stay put when the registry's lists change.
+#[derive(Debug, Clone, PartialEq)]
+enum Row {
+    /// A `.gb` file on this machine, by id
+    Local(String),
+    Registry {
+        name: String,
+        tag: String,
+    },
+    /// A build in progress, by id
+    Build(String),
+    Deploy,
+    Test,
+    /// A test VM, by id
+    Vm(String),
+    /// A device, by name
+    Device(String),
+    /// A bootloader, by index
+    #[cfg(feature = "uki")]
+    Target(usize),
+}
 
-        // Render sudo re-invoke dialog if needed
-        sudo_confirm::render(&ctx, &mut self.state, &self.theme);
+/// What to do once the post-write dialog is answered.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Next {
+    Verify,
+    Reboot,
+    Back,
+}
 
-        // Display local IP addresses in the bottom-right corner (UKI only, SelectImage screen only)
-        #[cfg(feature = "uki")]
-        if self.screen == Screen::SelectImage {
-            widgets::ip_address::render(&ctx, &self.state, &self.theme);
+impl Next {
+    fn hotkey(self) -> Hotkey {
+        let (key, label, action) = match self {
+            Next::Verify => ("V", "Verify written data", "post-verify"),
+            Next::Reboot => ("R", "Reboot", "post-reboot"),
+            Next::Back => ("B", "Back to the images", "post-back"),
+        };
+        Hotkey {
+            key: key.into(),
+            label: label.into(),
+            action: action.into(),
         }
     }
 }
 
-impl GuiApp {
-    fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
-            // Esc - Quit/Reboot (only on SelectImage, not if any dialog is open)
-            #[cfg(feature = "uki")]
-            let debug_shell_active = self.state.debug_shell.is_some();
-            #[cfg(not(feature = "uki"))]
-            let debug_shell_active = false;
+#[derive(Default)]
+struct Login {
+    open: bool,
+    busy: bool,
+    error: String,
+    /// Open the dialog once the image list is shown
+    deferred: bool,
+}
 
-            if i.key_pressed(egui::Key::Escape)
-                && !self.state.show_registry_dialog
-                && !self.state.show_sudo_dialog
-                && !debug_shell_active
-                && self.state.error_message.is_none()
-                && self.screen == Screen::SelectImage
-            {
-                #[cfg(feature = "uki")]
-                {
-                    // In UKI mode, we're PID 1 so we need to use reboot syscall
-                    unsafe {
-                        libc::sync();
-                        libc::reboot(libc::RB_AUTOBOOT);
+/// The models behind the UI's lists, kept for the life of the UI so updates
+/// only touch the rows that changed.
+#[derive(Default)]
+struct Models {
+    items: Rc<VecModel<ListItem>>,
+    hotkeys: Rc<VecModel<Hotkey>>,
+    image_info: Rc<VecModel<InfoRow>>,
+    device_info: Rc<VecModel<InfoRow>>,
+    apply_speeds: Rc<VecModel<InfoRow>>,
+    apply_choices: Rc<VecModel<Hotkey>>,
+    addresses: Rc<VecModel<SharedString>>,
+}
+
+/// Replace the rows of a model, touching only those that changed.
+fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&row) {
+            model.set_row_data(i, row);
+        }
+    }
+}
+
+fn hotkey(key: &str, label: &str, action: &str) -> Hotkey {
+    Hotkey {
+        key: key.into(),
+        label: label.into(),
+        action: action.into(),
+    }
+}
+
+fn info(label: &str, value: impl Into<SharedString>) -> InfoRow {
+    InfoRow {
+        label: label.into(),
+        value: value.into(),
+    }
+}
+
+fn item(title: impl Into<SharedString>) -> ListItem {
+    ListItem {
+        title: title.into(),
+        enabled: true,
+        progress: -1.0,
+        ..Default::default()
+    }
+}
+
+/// Map a loader's vendor directory to the OS name icons are known by.
+#[cfg(feature = "uki")]
+fn loader_icon(loader_dir: &str) -> &'static str {
+    match loader_dir.to_ascii_lowercase().as_str() {
+        "alpine" => "AlpineLinux",
+        "arch" => "ArchLinux",
+        "debian" => "Debian",
+        "ubuntu" => "Ubuntu",
+        "fedora" => "Fedora",
+        _ => "",
+    }
+}
+
+enum AddressValidity {
+    Empty,
+    Valid { secure: bool },
+    BadScheme,
+    MissingHost,
+    ParseError,
+}
+
+fn validate_address(address: &str) -> AddressValidity {
+    if address.is_empty() {
+        return AddressValidity::Empty;
+    }
+    let Ok(url) = url::Url::parse(address) else {
+        return AddressValidity::ParseError;
+    };
+    match url.scheme() {
+        "https" | "http" => {
+            if url.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+                AddressValidity::MissingHost
+            } else {
+                AddressValidity::Valid {
+                    secure: url.scheme() == "https",
+                }
+            }
+        }
+        _ => AddressValidity::BadScheme,
+    }
+}
+
+/// Restart the machine (UKI mode), or ask the system to.
+fn reboot() {
+    #[cfg(feature = "uki")]
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_AUTOBOOT);
+    }
+    #[cfg(not(feature = "uki"))]
+    {
+        let _ = std::process::Command::new("reboot").status();
+    }
+}
+
+struct Controller {
+    app: slint::Weak<App>,
+    models: Models,
+    state: AppState,
+    page: Page,
+    /// Whether the process can write to devices
+    is_root: bool,
+
+    /// The registry the UI is (or is trying to get) connected to
+    address: String,
+    auth: Option<(String, String)>,
+    connecting: bool,
+    builds: Vec<BuildStatus>,
+    vms: Vec<TestVmStatus>,
+    build_screens: HashMap<String, Image>,
+    vm_screens: HashMap<String, Image>,
+    /// Why the last refresh failed
+    registry_error: Option<String>,
+    refreshing: bool,
+    last_refresh: Option<Instant>,
+
+    /// The selected row of each list
+    image_row: Option<Row>,
+    action_row: Option<Row>,
+    device_row: Option<Row>,
+    #[cfg(feature = "uki")]
+    target_row: Option<Row>,
+    /// When the selected bootloader is booted, unless a key is pressed
+    #[cfg(feature = "uki")]
+    countdown: Option<Instant>,
+
+    error: Option<String>,
+    login: Login,
+    sudo_open: bool,
+
+    /// The answer the post-write dialog has selected, once it's shown
+    next: Option<Next>,
+    last_progress: Option<Instant>,
+
+    console: Option<console::Session>,
+    console_title: String,
+    console_status: String,
+    /// Open the console of this VM once it's running
+    pending_console: Option<String>,
+
+    #[cfg(feature = "debug-shell")]
+    terminal: Option<super::terminal::Terminal>,
+    #[cfg(feature = "debug-shell")]
+    terminal_redraw: bool,
+}
+
+pub fn run(options: Options) -> std::process::ExitCode {
+    let app = match App::new() {
+        Ok(app) => app,
+        Err(e) => {
+            error!(error = %e, "Failed to start the UI");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if options.fullscreen {
+        app.window().set_fullscreen(true);
+    }
+
+    let models = Models::default();
+    app.set_items(ModelRc::from(models.items.clone()));
+    app.set_hotkeys(ModelRc::from(models.hotkeys.clone()));
+    app.set_image_info(ModelRc::from(models.image_info.clone()));
+    app.set_device_info(ModelRc::from(models.device_info.clone()));
+    app.set_apply_speeds(ModelRc::from(models.apply_speeds.clone()));
+    app.set_apply_choices(ModelRc::from(models.apply_choices.clone()));
+    app.set_addresses(ModelRc::from(models.addresses.clone()));
+
+    #[cfg(debug_assertions)]
+    app.set_version(
+        format!(
+            "goldboot v{}-{} ({})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("GIT_HASH").unwrap_or("unknown"),
+            option_env!("BUILD_DATE").unwrap_or("unknown"),
+        )
+        .into(),
+    );
+
+    let state = AppState::new();
+    #[cfg(feature = "uki")]
+    let page = if state.boot_targets.is_empty() {
+        Page::Images
+    } else {
+        Page::BootTargets
+    };
+    #[cfg(not(feature = "uki"))]
+    let page = Page::Images;
+
+    let controller = Controller {
+        app: app.as_weak(),
+        models,
+        #[cfg(feature = "uki")]
+        countdown: (page == Page::BootTargets).then(|| Instant::now() + BOOT_COUNTDOWN),
+        page,
+        state,
+        is_root: whoami::username().map(|u| u == "root").unwrap_or(false),
+        address: options.registry.clone(),
+        auth: options.auth.clone(),
+        connecting: false,
+        builds: Vec::new(),
+        vms: Vec::new(),
+        build_screens: HashMap::new(),
+        vm_screens: HashMap::new(),
+        registry_error: None,
+        refreshing: false,
+        last_refresh: None,
+        image_row: None,
+        action_row: None,
+        device_row: None,
+        #[cfg(feature = "uki")]
+        target_row: None,
+        error: None,
+        login: Login::default(),
+        sudo_open: false,
+        next: None,
+        last_progress: None,
+        console: None,
+        console_title: String::new(),
+        console_status: String::new(),
+        pending_console: None,
+        #[cfg(feature = "debug-shell")]
+        terminal: None,
+        #[cfg(feature = "debug-shell")]
+        terminal_redraw: false,
+    };
+    CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
+
+    connect_callbacks(&app);
+    with(move |c| {
+        // Go straight to the registry's library when there's one where
+        // it's expected; ask where it is otherwise
+        c.connect(options.registry, options.auth, false);
+        c.sync();
+    });
+
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), || {
+        with(|c| c.tick())
+    });
+
+    let result = app.run();
+    drop(timer);
+    // Close consoles and the debug shell before the event loop goes away
+    CONTROLLER.with(|cell| cell.borrow_mut().take());
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            error!(error = %e, "The UI failed");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn connect_callbacks(app: &App) {
+    app.on_key(|text, control, alt, shift| ask(false, |c| c.key(&text, control, alt, shift)));
+    app.on_action(|name| with(move |c| c.action(&name)));
+    app.on_list_select(|index| with(move |c| c.select_index(index)));
+    app.on_list_activate(|index| {
+        with(move |c| {
+            c.select_index(index);
+            c.activate();
+        })
+    });
+
+    app.on_login_edited(|| with(|c| c.sync_login()));
+    app.on_login_connect(|| with(|c| c.login_connect()));
+
+    app.on_console_key(|text, down| {
+        with(move |c| {
+            let leave = c
+                .console
+                .as_mut()
+                .map(|console| console.key(&text, down))
+                .unwrap_or(false);
+            if leave {
+                c.close_console();
+            }
+        })
+    });
+    app.on_console_pointer(|x, y, width, height, kind, button| {
+        with(move |c| {
+            if let Some(console) = c.console.as_mut() {
+                console.pointer(x, y, width, height, kind, button);
+            }
+        })
+    });
+    app.on_console_scroll(|x, y, width, height, delta| {
+        with(move |c| {
+            if let Some(console) = c.console.as_mut() {
+                console.scroll(x, y, width, height, delta);
+            }
+        })
+    });
+    app.on_console_blur(|| {
+        with(|c| {
+            if let Some(console) = c.console.as_mut() {
+                console.release_keys();
+            }
+        })
+    });
+
+    #[cfg(feature = "debug-shell")]
+    {
+        app.on_terminal_key(|text, control, alt, shift| {
+            ask(false, |c| {
+                if text == KEY_F9 {
+                    c.close_shell();
+                    return true;
+                }
+                let used = c
+                    .terminal
+                    .as_ref()
+                    .map(|t| t.key(&text, control, alt, shift))
+                    .unwrap_or(false);
+                // Scrolling back doesn't go through the shell
+                c.redraw_terminal();
+                used
+            })
+        });
+        app.on_terminal_scroll(|delta| {
+            with(move |c| {
+                if let Some(terminal) = &c.terminal {
+                    terminal.scroll((delta / 20.0).round() as i32);
+                    c.redraw_terminal();
+                }
+            })
+        });
+        app.on_terminal_resized(|width, height| {
+            with(move |c| {
+                let Some(app) = c.app.upgrade() else { return };
+                let scale = app.window().scale_factor();
+                if let Some(terminal) = c.terminal.as_mut() {
+                    terminal.resize((width * scale) as u32, (height * scale) as u32);
+                    c.redraw_terminal();
+                }
+            })
+        });
+    }
+}
+
+impl Controller {
+    fn client(&self) -> Option<Arc<Client>> {
+        self.state.registry_client.clone()
+    }
+
+    fn focus_main(&self) {
+        if let Some(app) = self.app.upgrade() {
+            app.invoke_focus_main();
+        }
+    }
+
+    fn show_error(&mut self, error: impl Into<String>) {
+        let error = error.into();
+        warn!(error, "Showing an error");
+        self.error = Some(error);
+    }
+
+    // ── Things happening ────────────────────────────────────────────────
+
+    fn tick(&mut self) {
+        let mut changed = false;
+
+        #[cfg(feature = "uki")]
+        if let (Page::BootTargets, Some(deadline)) = (self.page, self.countdown) {
+            if Instant::now() >= deadline {
+                self.countdown = None;
+                self.activate();
+            }
+            changed = true;
+        }
+
+        if self.page == Page::Apply
+            && self
+                .last_progress
+                .is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
+        {
+            self.sync_apply();
+            changed = true;
+        }
+
+        if matches!(self.page, Page::Images | Page::Image)
+            && !self.refreshing
+            && self
+                .last_refresh
+                .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
+        {
+            self.refresh();
+        }
+
+        if changed {
+            self.sync();
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Connected { result, asked } => {
+                self.connecting = false;
+                self.login.busy = false;
+                match result {
+                    Ok(client) => {
+                        info!(registry = %client.address(), "Connected to the registry");
+                        self.address = client.address();
+                        self.state.registry_client = Some(client);
+                        self.state.registry_images.clear();
+                        self.builds.clear();
+                        self.vms.clear();
+                        self.registry_error = None;
+                        self.login = Login::default();
+                        if let Some(app) = self.app.upgrade() {
+                            app.set_login_password("".into());
+                        }
+                        self.focus_main();
+                        self.refresh();
+                    }
+                    Err(e) if asked => self.login.error = e,
+                    Err(e) => {
+                        info!(registry = %self.address, error = %e, "No registry");
+                        self.login.error = format!("Couldn't reach {}: {e}", self.address);
+                        self.login.deferred = true;
                     }
                 }
+            }
+            Event::Refreshed(result) => {
+                self.refreshing = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.registry_error = None;
+                        self.state.registry_images = snapshot.images;
+                        self.builds = snapshot.builds;
+                        self.vms = snapshot.vms;
+                        self.build_screens = snapshot
+                            .build_screens
+                            .into_iter()
+                            .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
+                            .collect();
+                        self.vm_screens = snapshot
+                            .vm_screens
+                            .into_iter()
+                            .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
+                            .collect();
+                        self.open_pending_console();
+                    }
+                    Err(e) => self.registry_error = Some(e),
+                }
+            }
+            Event::Done(result) => {
+                if let Err(e) = result {
+                    self.show_error(e);
+                }
+                self.refresh();
+            }
+            Event::VmStarted(vm) => {
+                info!(vm = %vm.id, image = %vm.name, tag = %vm.tag, "Started a test VM");
+                self.action_row = Some(Row::Vm(vm.id.clone()));
+                self.pending_console = Some(vm.id.clone());
+                self.vms.push(vm);
+                self.refresh();
+            }
+            Event::Console { id, update } => {
+                let Some(console) = self.console.as_mut().filter(|c| c.id == id) else {
+                    return;
+                };
+                let Some(app) = self.app.upgrade() else {
+                    return;
+                };
+                match update {
+                    console::Update::Frame(pixels) => {
+                        console.screen = (pixels.width(), pixels.height());
+                        app.set_console_screen(Image::from_rgba8(pixels));
+                        // Frames come often, and change nothing else
+                        return;
+                    }
+                    console::Update::Status(status) => self.console_status = status,
+                }
+            }
+            #[cfg(feature = "debug-shell")]
+            Event::Terminal(notice) => match notice {
+                super::terminal::Notice::Wakeup => {
+                    self.redraw_terminal();
+                    return;
+                }
+                super::terminal::Notice::Exit => self.close_shell(),
+            },
+        }
+        self.sync();
+    }
+
+    // ── The registry ────────────────────────────────────────────────────
+
+    fn connect(&mut self, address: String, auth: Option<(String, String)>, asked: bool) {
+        self.connecting = true;
+        self.login.busy = true;
+        self.login.error.clear();
+        self.address = address.clone();
+        self.auth = auth.clone();
+        std::thread::spawn(move || {
+            // Listing the images is also what checks the credentials
+            let result = Client::new(&address, auth)
+                .and_then(|client| client.list_images().map(|_| Arc::new(client)))
+                .map_err(|e| format!("{e:#}"));
+            post(Event::Connected { result, asked });
+        });
+    }
+
+    fn refresh(&mut self) {
+        let Some(client) = self.client() else { return };
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
+
+        // Only fetch the screens that are on show
+        let show_builds = self.page == Page::Images;
+        let show_vms = match (&self.page, &self.state.selected_image) {
+            (Page::Image, Some(SelectedImage::Registry { name, tag, .. })) => {
+                Some((name.clone(), tag.clone()))
+            }
+            _ => None,
+        };
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Snapshot> {
+                let images = client.list_images()?;
+                let builds = client.list_builds()?;
+                // Registries from before test VMs have none
+                let vms = client.list_vms().unwrap_or_default();
+
+                let mut build_screens = HashMap::new();
+                if show_builds {
+                    for build in builds.iter().filter(|b| b.state.is_active()) {
+                        if let Some(pixels) = client
+                            .screenshot(&build.id, None)
+                            .ok()
+                            .and_then(|s| display::decode_screenshot(&s.png))
+                        {
+                            build_screens.insert(build.id.clone(), pixels);
+                        }
+                    }
+                }
+                let mut vm_screens = HashMap::new();
+                if let Some((name, tag)) = show_vms {
+                    for vm in vms.iter().filter(|vm| {
+                        vm.state == TestVmState::Running && vm.name == name && vm.tag == tag
+                    }) {
+                        if let Some(pixels) = client
+                            .vm_screenshot(&vm.id)
+                            .ok()
+                            .and_then(|png| display::decode_screenshot(&png))
+                        {
+                            vm_screens.insert(vm.id.clone(), pixels);
+                        }
+                    }
+                }
+                Ok(Snapshot {
+                    images,
+                    builds,
+                    vms,
+                    build_screens,
+                    vm_screens,
+                })
+            })()
+            .map_err(|e| format!("{e:#}"));
+            post(Event::Refreshed(result));
+        });
+    }
+
+    /// Do something with the registry in the background.
+    fn in_background(&self, work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static) {
+        let Some(client) = self.client() else { return };
+        std::thread::spawn(move || {
+            post(Event::Done(work(&client).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn start_vm(&mut self) {
+        let (Some(client), Some(SelectedImage::Registry { name, tag, .. })) =
+            (self.client(), self.state.selected_image.clone())
+        else {
+            return;
+        };
+        std::thread::spawn(move || match client.start_vm(&name, &tag) {
+            Ok(vm) => post(Event::VmStarted(vm)),
+            Err(e) => post(Event::Done(Err(format!("{e:#}")))),
+        });
+    }
+
+    fn stop_vm(&mut self, id: String) {
+        if self.pending_console.as_ref() == Some(&id) {
+            self.pending_console = None;
+        }
+        self.in_background(move |client| client.stop_vm(&id));
+    }
+
+    // ── Test VM consoles ────────────────────────────────────────────────
+
+    fn open_pending_console(&mut self) {
+        let Some(id) = self.pending_console.clone() else {
+            return;
+        };
+        match self.vms.iter().find(|vm| vm.id == id).map(|vm| vm.state) {
+            Some(TestVmState::Running) => {
+                self.pending_console = None;
+                if self.page == Page::Image {
+                    self.open_console(id);
+                }
+            }
+            Some(TestVmState::Stopped | TestVmState::Failed) => self.pending_console = None,
+            // Still starting, or started after this refresh's list was taken
+            Some(TestVmState::Preparing) | None => {}
+        }
+    }
+
+    fn open_console(&mut self, id: String) {
+        let Some(client) = self.client() else { return };
+        let Some(vm) = self.vms.iter().find(|vm| vm.id == id) else {
+            return;
+        };
+        self.console_title = format!("{}:{}", vm.name, vm.tag);
+        self.console_status = "Connecting".into();
+        if let Some(app) = self.app.upgrade() {
+            app.set_console_screen(Image::default());
+        }
+        let vm = id.clone();
+        self.console = Some(console::Session::open(client, id, move |update| {
+            post(Event::Console {
+                id: vm.clone(),
+                update,
+            })
+        }));
+        self.page = Page::Console;
+    }
+
+    fn close_console(&mut self) {
+        self.console = None;
+        self.page = Page::Image;
+        self.focus_main();
+        self.refresh();
+    }
+
+    // ── The debug shell ─────────────────────────────────────────────────
+
+    #[cfg(feature = "debug-shell")]
+    fn open_shell(&mut self) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        match super::terminal::Terminal::spawn(app.window().scale_factor(), |notice| {
+            post(Event::Terminal(notice))
+        }) {
+            Ok(terminal) => self.terminal = Some(terminal),
+            Err(e) => self.show_error(format!("Failed to open the debug shell: {e:#}")),
+        }
+    }
+
+    #[cfg(feature = "debug-shell")]
+    fn close_shell(&mut self) {
+        if self.terminal.take().is_some() {
+            self.focus_main();
+        }
+        self.sync();
+    }
+
+    /// Draw the terminal soon; output often comes in many small pieces.
+    #[cfg(feature = "debug-shell")]
+    fn redraw_terminal(&mut self) {
+        if self.terminal_redraw {
+            return;
+        }
+        self.terminal_redraw = true;
+        Timer::single_shot(Duration::from_millis(16), || {
+            with(|c| {
+                c.terminal_redraw = false;
+                let (Some(app), Some(terminal)) = (c.app.upgrade(), c.terminal.as_mut()) else {
+                    return;
+                };
+                app.set_terminal_screen(Image::from_rgba8(terminal.render()));
+            })
+        });
+    }
+
+    // ── Input ───────────────────────────────────────────────────────────
+
+    /// A key pressed outside of text fields, the console, and the debug
+    /// shell. Returns whether it did something.
+    fn key(&mut self, text: &str, control: bool, _alt: bool, _shift: bool) -> bool {
+        if self.error.is_some() {
+            if text == KEY_ESCAPE || text == KEY_RETURN {
+                self.action("error-close");
+            }
+            return true;
+        }
+        if self.sudo_open {
+            match text.to_ascii_lowercase().as_str() {
+                "y" => self.action("sudo-yes"),
+                "n" | KEY_ESCAPE => self.action("sudo-no"),
+                _ => {}
+            }
+            return true;
+        }
+        if self.login.open {
+            if text == KEY_ESCAPE {
+                self.action("login-cancel");
+                return true;
+            }
+            return false;
+        }
+        if control {
+            return false;
+        }
+
+        #[cfg(feature = "uki")]
+        if self.page == Page::BootTargets && self.countdown.take().is_some() {
+            // Any key stops the countdown, and still does what it does
+            self.sync();
+        }
+
+        #[cfg(feature = "debug-shell")]
+        if text == KEY_F9 && self.page != Page::Console {
+            self.action("shell");
+            return true;
+        }
+
+        let lower = text.to_lowercase();
+        let action = match (self.page, text) {
+            (_, KEY_UP) => return self.move_selection(-1),
+            (_, KEY_DOWN) => return self.move_selection(1),
+            (_, KEY_PAGE_UP) => return self.move_selection(-10),
+            (_, KEY_PAGE_DOWN) => return self.move_selection(10),
+            (_, KEY_HOME) => return self.move_selection(-10_000),
+            (_, KEY_END) => return self.move_selection(10_000),
+            (Page::Images, KEY_ESCAPE) => "quit",
+            (Page::Images, KEY_F5) => "login",
+            (Page::Image, "s" | "S" | KEY_DELETE) => "stop-vm",
+            (Page::Devices, "v" | "V") => "verify-only",
+            #[cfg(feature = "uki")]
+            (Page::BootTargets, KEY_ESCAPE) => "quit",
+            #[cfg(feature = "uki")]
+            (Page::BootTargets, KEY_F10) => "deploy-images",
+            (Page::Confirm, KEY_ESCAPE) => "back",
+            (Page::Confirm, _) if lower == self.state.confirm_char.to_string() => "confirm-press",
+            (Page::Apply, _) => match lower.as_str() {
+                "v" => "post-verify",
+                "r" => "post-reboot",
+                "b" => "post-back",
+                KEY_RETURN => "select",
+                _ => return false,
+            },
+            (_, KEY_ESCAPE) => "back",
+            (_, KEY_RETURN) => "select",
+            _ => return false,
+        };
+        self.action(action);
+        true
+    }
+
+    /// Do what a hotkey or button stands for.
+    fn action(&mut self, name: &str) {
+        debug!(name, "Action");
+        match name {
+            "quit" => {
+                #[cfg(feature = "uki")]
+                reboot();
                 #[cfg(not(feature = "uki"))]
+                let _ = slint::quit_event_loop();
+            }
+            "login" => self.open_login(),
+            "login-cancel" => {
+                self.login.open = false;
+                self.login.error.clear();
+                if let Some(app) = self.app.upgrade() {
+                    app.set_login_password("".into());
+                }
+                self.focus_main();
+            }
+            "select" => self.activate(),
+            "back" => self.back(),
+            #[cfg(feature = "debug-shell")]
+            "shell" => self.open_shell(),
+            "stop-vm" => {
+                if let Some(Row::Vm(id)) = self.action_row.clone()
+                    && self
+                        .vms
+                        .iter()
+                        .any(|vm| vm.id == id && vm.state.is_active())
+                {
+                    self.stop_vm(id);
+                }
+            }
+            "verify-only" => {
+                if self.page == Page::Devices && self.selected_device() {
+                    match self.state.start_verify_only() {
+                        Ok(()) => self.show_progress(),
+                        Err(e) => self.show_error(e),
+                    }
+                }
+            }
+            #[cfg(feature = "uki")]
+            "deploy-images" => {
+                self.countdown = None;
+                self.page = Page::Images;
+            }
+            "confirm-press" => {
+                self.state.confirm_progress += 0.01;
+                if self.state.confirm_progress >= 0.995 {
+                    self.state.confirm_progress = 1.0;
+                    match self.state.start_write() {
+                        Ok(()) => self.show_progress(),
+                        Err(e) => {
+                            error!(error = %e, "Failed to start the write");
+                            self.show_error(e);
+                            self.page = Page::Devices;
+                        }
+                    }
+                }
+            }
+            "post-verify" | "post-reboot" | "post-back" => {
+                if self.next.is_none() {
+                    return;
+                }
+                let next = match name {
+                    "post-verify" => Next::Verify,
+                    "post-reboot" => Next::Reboot,
+                    _ => Next::Back,
+                };
+                if self.next_choices().contains(&next) {
+                    self.finish(next);
+                }
+            }
+            "console-back" => self.close_console(),
+            "console-cad" => {
+                if let Some(console) = &self.console {
+                    console.chord("ctrl+alt+delete");
+                }
+            }
+            "console-reset" | "console-powerdown" => {
+                if let Some(id) = self.console.as_ref().map(|c| c.id.clone()) {
+                    let action = if name == "console-reset" {
+                        PowerAction::Reset
+                    } else {
+                        PowerAction::Powerdown
+                    };
+                    self.in_background(move |client| client.vm_power(&id, action));
+                }
+            }
+            "console-stop" => {
+                if let Some(id) = self.console.as_ref().map(|c| c.id.clone()) {
+                    self.close_console();
+                    self.stop_vm(id);
+                }
+            }
+            "error-close" => {
+                self.error = None;
+                self.focus_main();
+            }
+            "sudo-yes" => {
+                let args: Vec<String> = std::env::args().collect();
+                let _ = std::process::Command::new("sudo").args(&args).status();
                 std::process::exit(0);
             }
-
-            // F5 - Open registry login dialog
-            if i.key_pressed(egui::Key::F5)
-                && self.screen == Screen::SelectImage
-                && !self.state.show_sudo_dialog
-            {
-                self.state.show_registry_dialog = true;
+            "sudo-no" => {
+                self.sudo_open = false;
+                self.focus_main();
+                self.show_devices();
             }
-        });
+            _ => warn!(name, "Unknown action"),
+        }
+        self.sync();
+    }
+
+    fn back(&mut self) {
+        match self.page {
+            Page::Image => self.page = Page::Images,
+            Page::Devices => self.page = Page::Image,
+            Page::Confirm => self.page = Page::Devices,
+            Page::Console => self.close_console(),
+            _ => {}
+        }
+    }
+
+    // ── Lists ───────────────────────────────────────────────────────────
+
+    fn selection(&mut self) -> Option<&mut Option<Row>> {
+        match self.page {
+            Page::Images => Some(&mut self.image_row),
+            Page::Image => Some(&mut self.action_row),
+            Page::Devices => Some(&mut self.device_row),
+            #[cfg(feature = "uki")]
+            Page::BootTargets => Some(&mut self.target_row),
+            _ => None,
+        }
+    }
+
+    /// The selected row of the list on show, and its index.
+    fn selected(&self, rows: &[(Row, ListItem)]) -> Option<usize> {
+        let selected = match self.page {
+            Page::Images => &self.image_row,
+            Page::Image => &self.action_row,
+            Page::Devices => &self.device_row,
+            #[cfg(feature = "uki")]
+            Page::BootTargets => &self.target_row,
+            _ => return None,
+        };
+        selected
+            .as_ref()
+            .and_then(|row| rows.iter().position(|(r, item)| r == row && item.enabled))
+            .or_else(|| rows.iter().position(|(_, item)| item.enabled))
+    }
+
+    fn select_index(&mut self, index: i32) {
+        let rows = self.rows();
+        let Some((row, item)) = usize::try_from(index).ok().and_then(|i| rows.get(i)) else {
+            return;
+        };
+        if item.enabled {
+            let row = row.clone();
+            if let Some(selection) = self.selection() {
+                *selection = Some(row);
+            }
+        }
+        self.sync();
+    }
+
+    /// Move the selection by a number of selectable rows.
+    fn move_selection(&mut self, by: i32) -> bool {
+        let rows = self.rows();
+        let selectable: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.enabled).collect();
+        let Some(current) = self.selected(&rows) else {
+            return false;
+        };
+        let position = selectable.iter().position(|&i| i == current).unwrap_or(0) as i32;
+        let target = (position + by).clamp(0, selectable.len() as i32 - 1) as usize;
+        let row = rows[selectable[target]].0.clone();
+        if let Some(selection) = self.selection() {
+            *selection = Some(row);
+        }
+        self.sync();
+        true
+    }
+
+    /// Act on the selected row.
+    fn activate(&mut self) {
+        let rows = self.rows();
+        let Some(row) = self.selected(&rows).map(|i| rows[i].0.clone()) else {
+            return;
+        };
+        match row {
+            Row::Local(id) => self.show_image(SelectedImage::Local(id)),
+            Row::Registry { name, tag } => self.show_image(SelectedImage::Registry {
+                host: self.address.clone(),
+                name,
+                tag,
+            }),
+            Row::Build(_) => {}
+            Row::Deploy => {
+                if cfg!(feature = "uki") || self.is_root {
+                    self.show_devices();
+                } else {
+                    self.sudo_open = true;
+                }
+            }
+            Row::Test => self.start_vm(),
+            Row::Vm(id) => {
+                if self
+                    .vms
+                    .iter()
+                    .any(|vm| vm.id == id && vm.state == TestVmState::Running)
+                {
+                    self.open_console(id);
+                }
+            }
+            Row::Device(name) => {
+                self.state.selected_device =
+                    self.state.devices.iter().find(|d| d.name == name).cloned();
+                self.state.reset_confirm();
+                self.page = Page::Confirm;
+            }
+            #[cfg(feature = "uki")]
+            Row::Target(index) => {
+                let target = &self.state.boot_targets[index];
+                match crate::boot_scan::chain_load(target) {
+                    Ok(id) => {
+                        info!(target = %target.label, boot_id = id, "Chain-loading boot target");
+                        reboot();
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to chain-load boot target");
+                        self.show_error(e.to_string());
+                    }
+                }
+            }
+        }
+        self.sync();
+    }
+
+    fn show_image(&mut self, image: SelectedImage) {
+        self.state.selected_image = Some(image);
+        self.action_row = Some(Row::Deploy);
+        self.page = Page::Image;
+        self.refresh();
+    }
+
+    fn show_devices(&mut self) {
+        self.state.devices = scan_block_devices();
+        self.state.selected_device = None;
+        self.device_row = None;
+        self.page = Page::Devices;
+    }
+
+    /// Whether a device is selected, after making the selected row the one.
+    fn selected_device(&mut self) -> bool {
+        let rows = self.rows();
+        let Some(Row::Device(name)) = self.selected(&rows).map(|i| rows[i].0.clone()) else {
+            return false;
+        };
+        self.state.selected_device = self.state.devices.iter().find(|d| d.name == name).cloned();
+        self.state.selected_device.is_some()
+    }
+
+    fn show_progress(&mut self) {
+        self.next = None;
+        self.last_progress = None;
+        self.page = Page::Apply;
+        self.sync_apply();
+    }
+
+    /// The answers the post-write dialog offers.
+    fn next_choices(&self) -> Vec<Next> {
+        let verified = self
+            .state
+            .write_progress
+            .as_ref()
+            .and_then(|p| {
+                p.lock()
+                    .ok()
+                    .map(|p| p.verify_only || p.blocks_verified() > 0)
+            })
+            .unwrap_or(false);
+        // Registry images are checked block by block as they're written
+        let local = matches!(self.state.selected_image, Some(SelectedImage::Local(_)));
+        if verified || !local {
+            vec![Next::Reboot, Next::Back]
+        } else {
+            vec![Next::Verify, Next::Reboot, Next::Back]
+        }
+    }
+
+    fn finish(&mut self, next: Next) {
+        match next {
+            Next::Verify => {
+                self.next = None;
+                if let Err(e) = self.state.start_verify() {
+                    error!(error = %e, "Failed to start verification");
+                    self.show_error(e);
+                }
+                self.last_progress = None;
+            }
+            Next::Reboot => reboot(),
+            Next::Back => {
+                self.next = None;
+                self.state.write_progress = None;
+                self.page = Page::Images;
+            }
+        }
+    }
+
+    fn open_login(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        self.login.open = true;
+        self.login.deferred = false;
+        app.set_login_address(self.address.clone().into());
+        let (username, password) = self.auth.clone().unwrap_or_default();
+        app.set_login_username(username.into());
+        app.set_login_password(password.into());
+    }
+
+    fn login_connect(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        if self.login.busy {
+            return;
+        }
+        let address = app.get_login_address().trim().to_string();
+        if !matches!(validate_address(&address), AddressValidity::Valid { .. }) {
+            return;
+        }
+        let username = app.get_login_username().to_string();
+        let password = app.get_login_password().to_string();
+        let auth = (!username.is_empty() || !password.is_empty()).then_some((username, password));
+        self.connect(address, auth, true);
+        self.sync();
+    }
+
+    // ── What the UI shows ───────────────────────────────────────────────
+
+    /// The rows of the list on show.
+    fn rows(&self) -> Vec<(Row, ListItem)> {
+        let mut rows = Vec::new();
+        match self.page {
+            Page::Images => {
+                for build in self.builds.iter().filter(|b| b.state.is_active()) {
+                    let screen = self.build_screens.get(&build.id);
+                    rows.push((
+                        Row::Build(build.id.clone()),
+                        ListItem {
+                            tag: format::build_state(build).into(),
+                            subtitle: format::build_detail(build).into(),
+                            enabled: false,
+                            has_thumbnail: screen.is_some(),
+                            thumbnail: screen.cloned().unwrap_or_default(),
+                            progress: build.progress.map(|p| p as f32 / 100.0).unwrap_or(-1.0),
+                            busy: build.progress.is_none(),
+                            ..item(format!("{}:{}", build.name, build.tag))
+                        },
+                    ));
+                }
+                for image in &self.state.images {
+                    let header = &image.primary_header;
+                    rows.push((
+                        Row::Local(image.id.clone()),
+                        ListItem {
+                            icon: header
+                                .elements
+                                .first()
+                                .map(|e| e.os())
+                                .unwrap_or_default()
+                                .into(),
+                            badge: format::arch(&header.arch).into(),
+                            tag: "local".into(),
+                            subtitle: format!(
+                                "{} compressed / {} expanded",
+                                format::size(image.file_size),
+                                format::size(header.size)
+                            )
+                            .into(),
+                            ..item(header.name_str())
+                        },
+                    ));
+                }
+                let mut images: Vec<_> = self.state.registry_images.iter().collect();
+                images.sort_by(|a, b| a.name.cmp(&b.name).then(b.timestamp.cmp(&a.timestamp)));
+                for image in images {
+                    rows.push((
+                        Row::Registry {
+                            name: image.name.clone(),
+                            tag: image.tag.clone(),
+                        },
+                        ListItem {
+                            badge: format::arch(&image.arch).into(),
+                            subtitle: format!(
+                                "{} expanded · built {}",
+                                format::size(image.size),
+                                format::timestamp(image.timestamp)
+                            )
+                            .into(),
+                            ..item(format!("{}:{}", image.name, image.tag))
+                        },
+                    ));
+                }
+            }
+            Page::Image => {
+                rows.push((
+                    Row::Deploy,
+                    ListItem {
+                        subtitle: "Write the image to a disk of this machine".into(),
+                        ..item("Deploy")
+                    },
+                ));
+                if let Some(SelectedImage::Registry { name, tag, .. }) = &self.state.selected_image
+                {
+                    rows.push((
+                        Row::Test,
+                        ListItem {
+                            subtitle: "Boot it in a VM on the registry; nothing it writes is kept"
+                                .into(),
+                            enabled: self.client().is_some(),
+                            ..item("Test in a VM")
+                        },
+                    ));
+                    for vm in self
+                        .vms
+                        .iter()
+                        .rev()
+                        .filter(|vm| &vm.name == name && &vm.tag == tag)
+                    {
+                        let screen = self.vm_screens.get(&vm.id);
+                        rows.push((
+                            Row::Vm(vm.id.clone()),
+                            ListItem {
+                                tag: format::vm_state(vm).into(),
+                                subtitle: format::vm_detail(vm).into(),
+                                has_thumbnail: screen.is_some(),
+                                thumbnail: screen.cloned().unwrap_or_default(),
+                                progress: match (vm.state, vm.progress) {
+                                    (TestVmState::Preparing, Some(p)) => p as f32 / 100.0,
+                                    _ => -1.0,
+                                },
+                                busy: vm.state == TestVmState::Preparing && vm.progress.is_none(),
+                                ..item(format!(
+                                    "Test VM {}",
+                                    vm.id.chars().take(8).collect::<String>()
+                                ))
+                            },
+                        ));
+                    }
+                }
+            }
+            Page::Devices => {
+                let required = self.state.selected_image_size();
+                for device in &self.state.devices {
+                    let too_small = required.is_some_and(|required| device.capacity < required);
+                    let path = format!("/dev/{}", device.name);
+                    rows.push((
+                        Row::Device(device.name.clone()),
+                        ListItem {
+                            icon: format::media_icon(&device.media_type).into(),
+                            subtitle: if too_small {
+                                format!(
+                                    "{} · too small for the image",
+                                    format::size(device.capacity)
+                                )
+                            } else {
+                                format::size(device.capacity)
+                            }
+                            .into(),
+                            subtitle_warn: too_small,
+                            enabled: !too_small,
+                            ..item(match &device.serial_number {
+                                Some(serial) => format!("{path} ({serial})"),
+                                None => path,
+                            })
+                        },
+                    ));
+                }
+            }
+            #[cfg(feature = "uki")]
+            Page::BootTargets => {
+                for (i, target) in self.state.boot_targets.iter().enumerate() {
+                    rows.push((
+                        Row::Target(i),
+                        ListItem {
+                            icon: loader_icon(&target.loader_dir).into(),
+                            subtitle: target.efi_path.clone().into(),
+                            ..item(target.label.clone())
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+        rows
+    }
+
+    fn hotkeys(&self) -> Vec<Hotkey> {
+        match self.page {
+            #[cfg(feature = "uki")]
+            Page::BootTargets => vec![
+                hotkey("Enter", "Boot", "select"),
+                hotkey("F10", "Deploy Images", "deploy-images"),
+                hotkey("Esc", "Reboot", "quit"),
+            ],
+            Page::Images => {
+                let mut hotkeys = vec![
+                    hotkey(
+                        "Esc",
+                        if cfg!(feature = "uki") {
+                            "Reboot"
+                        } else {
+                            "Quit"
+                        },
+                        "quit",
+                    ),
+                    hotkey("F5", "Registry Login", "login"),
+                    hotkey("Enter", "Select Image", "select"),
+                ];
+                if cfg!(feature = "debug-shell") {
+                    hotkeys.push(hotkey("F9", "Debug Shell", "shell"));
+                }
+                hotkeys
+            }
+            Page::Image => {
+                let mut hotkeys = vec![
+                    hotkey("Esc", "Back", "back"),
+                    hotkey("Enter", "Select", "select"),
+                ];
+                if let Some(Row::Vm(id)) = &self.action_row
+                    && self
+                        .vms
+                        .iter()
+                        .any(|vm| &vm.id == id && vm.state.is_active())
+                {
+                    hotkeys.push(hotkey("S", "Stop VM", "stop-vm"));
+                }
+                hotkeys
+            }
+            Page::Devices => {
+                let mut hotkeys = vec![
+                    hotkey("Esc", "Back", "back"),
+                    hotkey("Enter", "Overwrite", "select"),
+                ];
+                if matches!(self.state.selected_image, Some(SelectedImage::Local(_))) {
+                    hotkeys.push(hotkey("V", "Verify", "verify-only"));
+                }
+                hotkeys
+            }
+            Page::Confirm => vec![
+                hotkey("Esc", "Back", "back"),
+                hotkey(
+                    &format!("'{}'", self.state.confirm_char),
+                    "Confirm (x100)",
+                    "confirm-press",
+                ),
+            ],
+            Page::Apply if self.next.is_some() => vec![
+                hotkey("↑↓", "Navigate", "none"),
+                hotkey("Enter", "Select", "select"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The prompt over the list on show, and the line under it.
+    fn prompt(&self) -> (String, String, bool) {
+        match self.page {
+            #[cfg(feature = "uki")]
+            Page::BootTargets => {
+                let countdown = self.countdown.map(|deadline| {
+                    let remaining =
+                        deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
+                    let label = self
+                        .selected(&self.rows())
+                        .and_then(|i| self.state.boot_targets.get(i))
+                        .map(|t| t.label.clone())
+                        .unwrap_or_default();
+                    format!("Booting {label} in {remaining}s — press any key to cancel")
+                });
+                (
+                    "Choose an operating system to boot".into(),
+                    countdown.unwrap_or_default(),
+                    false,
+                )
+            }
+            Page::Images => {
+                let (status, error) = if self.connecting {
+                    (format!("Connecting to {}…", self.address), false)
+                } else if self.client().is_none() {
+                    (
+                        "Not connected to a registry — press F5 to log in".into(),
+                        false,
+                    )
+                } else if let Some(e) = &self.registry_error {
+                    (format!("{}: {e}", self.address), true)
+                } else {
+                    (format!("Registry: {}", self.address), false)
+                };
+                ("First, choose an image".into(), status, error)
+            }
+            Page::Devices => (
+                "Now choose a device below to OVERWRITE".into(),
+                String::new(),
+                false,
+            ),
+            _ => Default::default(),
+        }
+    }
+
+    /// The heading, icon, and details of the selected image.
+    fn image_info(&self) -> (String, String, Vec<InfoRow>) {
+        match &self.state.selected_image {
+            Some(SelectedImage::Local(id)) => {
+                let Some(image) = self.state.images.iter().find(|i| &i.id == id) else {
+                    return ("Image not found".into(), String::new(), Vec::new());
+                };
+                let header = &image.primary_header;
+                (
+                    header.name_str(),
+                    header.elements.first().map(|e| e.os()).unwrap_or_default(),
+                    vec![
+                        info("Source", "local file"),
+                        info("Path", image.path.display().to_string()),
+                        info("Architecture", format::arch(&header.arch)),
+                        info("Size on disk", format::size(image.file_size)),
+                        info("Expanded size", format::size(header.size)),
+                        info(
+                            "Elements",
+                            header
+                                .elements
+                                .iter()
+                                .map(|e| e.name())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        info("Encryption", format!("{:?}", header.encryption_type)),
+                        info("ID", image.id.chars().take(12).collect::<String>()),
+                    ],
+                )
+            }
+            Some(SelectedImage::Registry { host, name, tag }) => {
+                let mut rows = vec![info("Source", format!("registry · {host}"))];
+                if let Some(entry) = self
+                    .state
+                    .registry_images
+                    .iter()
+                    .find(|e| &e.name == name && &e.tag == tag)
+                {
+                    rows.extend([
+                        info("Architecture", format::arch(&entry.arch)),
+                        info("Size on disk", format::size(entry.file_size)),
+                        info("Expanded size", format::size(entry.size)),
+                        info("Built", format::timestamp(entry.timestamp)),
+                        info("ID", entry.id.chars().take(12).collect::<String>()),
+                    ]);
+                }
+                (format!("{name}:{tag}"), String::new(), rows)
+            }
+            None => ("No image selected".into(), String::new(), Vec::new()),
+        }
+    }
+
+    fn device_info(&self) -> (String, String, Vec<InfoRow>) {
+        let Some(device) = &self.state.selected_device else {
+            return ("No device selected".into(), String::new(), Vec::new());
+        };
+        let block = |size: Option<u64>| size.map(format::size).unwrap_or_else(|| "—".into());
+        (
+            format!("/dev/{}", device.name),
+            format::media_icon(&device.media_type).into(),
+            vec![
+                info("Capacity", format::size(device.capacity)),
+                info("Type", format::media_type(&device.media_type)),
+                info("Filesystem", format!("{:?}", device.fs_type)),
+                info("Serial", device.serial_number.as_deref().unwrap_or("—")),
+                info("Logical block", block(device.logical_block_size)),
+                info("Physical block", block(device.physical_block_size)),
+            ],
+        )
+    }
+
+    /// Show the progress of the write or verification, and the grid of its
+    /// blocks.
+    fn sync_apply(&mut self) {
+        self.last_progress = Some(Instant::now());
+        let (Some(app), Some(progress)) = (self.app.upgrade(), self.state.write_progress.clone())
+        else {
+            return;
+        };
+        let finished = {
+            let Ok(p) = progress.lock() else { return };
+
+            let window = app.window().size();
+            app.set_apply_grid(Image::from_rgba8(block_grid::render(
+                &p,
+                window.width,
+                window.height,
+                app.window().scale_factor(),
+            )));
+            app.set_apply_title(
+                if p.verifying {
+                    "Verifying Image"
+                } else {
+                    "Writing Image"
+                }
+                .into(),
+            );
+            app.set_apply_progress(p.percentage());
+            let mut speeds = vec![info("Read Speed", format::speed(p.read_speed))];
+            if !p.verifying && !p.verify_only {
+                speeds.push(info("Write Speed", format::speed(p.write_speed)));
+            }
+            update(&self.models.apply_speeds, speeds);
+            let failed = p.blocks_failed();
+            let blocks = if p.verifying || p.verify_only || p.blocks_verified() > 0 {
+                if failed > 0 {
+                    format!(
+                        "Verified: {}  Failed: {failed}  /  {}",
+                        p.blocks_verified(),
+                        p.cluster_count
+                    )
+                } else {
+                    format!("Verified: {}/{}", p.blocks_verified(), p.cluster_count)
+                }
+            } else {
+                format!(
+                    "Blocks: {}/{} written, {} up to date",
+                    p.blocks_written(),
+                    p.cluster_count,
+                    p.blocks_up_to_date()
+                )
+            };
+            app.set_apply_blocks(blocks.into());
+            app.set_apply_blocks_warn(failed > 0);
+            app.set_apply_elapsed(
+                format!("Elapsed: {}", format::duration(p.elapsed_seconds())).into(),
+            );
+            app.set_apply_error(p.error.clone().unwrap_or_default().into());
+            app.set_apply_expanding(p.expanding_fs);
+            app.set_apply_finished_title(
+                if p.error.is_some() {
+                    "Failed"
+                } else if p.verify_only || p.blocks_verified() > 0 || p.blocks_failed() > 0 {
+                    "Verify Complete"
+                } else {
+                    "Write Complete"
+                }
+                .into(),
+            );
+            p.finished
+        };
+
+        if finished && self.next.is_none() {
+            // Offer the most likely next step first
+            let choices = self.next_choices();
+            self.next = Some(if choices.contains(&Next::Verify) {
+                Next::Verify
+            } else {
+                Next::Reboot
+            });
+        }
+        let choices = self.next_choices();
+        app.set_apply_finished(self.next.is_some());
+        update(
+            &self.models.apply_choices,
+            choices.iter().map(|c| c.hotkey()).collect(),
+        );
+        app.set_apply_choice(
+            self.next
+                .and_then(|next| choices.iter().position(|&c| c == next))
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+        );
+    }
+
+    /// Bring everything the UI shows up to date.
+    fn sync(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+
+        if self.page == Page::Images && self.login.deferred && !self.login.open {
+            self.open_login();
+        }
+
+        app.set_page(self.page);
+        let rows = self.rows();
+        let current = self.selected(&rows);
+        update(
+            &self.models.items,
+            rows.into_iter().map(|(_, item)| item).collect(),
+        );
+        app.set_current(current.map(|i| i as i32).unwrap_or(-1));
+        update(&self.models.hotkeys, self.hotkeys());
+
+        let (prompt, status, status_error) = self.prompt();
+        app.set_prompt(prompt.into());
+        app.set_status(status.into());
+        app.set_status_error(status_error);
+        app.set_empty_text(
+            match self.page {
+                Page::Images if self.connecting => "Loading…",
+                Page::Images => "No images found",
+                Page::Devices => "No devices found",
+                _ => "",
+            }
+            .into(),
+        );
+
+        if matches!(self.page, Page::Image | Page::Confirm) {
+            let (heading, icon, rows) = self.image_info();
+            app.set_image_heading(heading.into());
+            app.set_image_icon(icon.into());
+            update(&self.models.image_info, rows);
+        }
+        if self.page == Page::Confirm {
+            let (heading, icon, rows) = self.device_info();
+            app.set_device_heading(heading.into());
+            app.set_device_icon(icon.into());
+            update(&self.models.device_info, rows);
+            app.set_confirm_progress(self.state.confirm_progress);
+            app.set_confirm_key(self.state.confirm_char.to_string().into());
+        }
+        if self.page == Page::Apply {
+            // The progress itself is redrawn by the timer
+            app.set_apply_finished(self.next.is_some());
+            let choices = self.next_choices();
+            app.set_apply_choice(
+                self.next
+                    .and_then(|next| choices.iter().position(|&c| c == next))
+                    .map(|i| i as i32)
+                    .unwrap_or(-1),
+            );
+        }
+        app.set_console_title(self.console_title.clone().into());
+        app.set_console_status(self.console_status.clone().into());
+
+        app.set_error(self.error.clone().unwrap_or_default().into());
+        app.set_sudo_open(self.sudo_open);
+        app.set_login_open(self.login.open);
+        app.set_login_busy(self.login.busy);
+        app.set_login_error(self.login.error.clone().into());
+        self.sync_login();
+
+        #[cfg(feature = "debug-shell")]
+        app.set_terminal_open(self.terminal.is_some());
+
+        #[cfg(feature = "uki")]
+        {
+            update(
+                &self.models.addresses,
+                self.state.ip_addresses.iter().map(|a| a.into()).collect(),
+            );
+            app.set_show_addresses(self.page == Page::Images);
+        }
+    }
+
+    /// Check the address typed into the login dialog.
+    fn sync_login(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let address = app.get_login_address();
+        let has_credentials =
+            !app.get_login_username().is_empty() || !app.get_login_password().is_empty();
+        let green = slint::Color::from_rgb_u8(0x4c, 0xaf, 0x50);
+        let orange = slint::Color::from_rgb_u8(0xff, 0xa5, 0x00);
+        let red = slint::Color::from_rgb_u8(0xff, 0x4d, 0x4d);
+        let (hint, color, valid) = match validate_address(address.trim()) {
+            AddressValidity::Empty => (String::new(), green, false),
+            AddressValidity::Valid { secure: true } => ("✓ Valid".into(), green, true),
+            AddressValidity::Valid { secure: false } if has_credentials => (
+                "⚠ HTTP: the credentials will travel unencrypted".into(),
+                red,
+                true,
+            ),
+            AddressValidity::Valid { secure: false } => {
+                ("⚠ HTTP: the connection is unencrypted".into(), orange, true)
+            }
+            AddressValidity::BadScheme => {
+                ("✗ Must start with https:// or http://".into(), red, false)
+            }
+            AddressValidity::MissingHost => (
+                "✗ Missing host (e.g. https://registry.example.com)".into(),
+                red,
+                false,
+            ),
+            AddressValidity::ParseError => ("✗ Invalid URL".into(), red, false),
+        };
+        app.set_login_hint(hint.into());
+        app.set_login_hint_color(color);
+        app.set_login_can_connect(valid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_checked() {
+        assert!(matches!(validate_address(""), AddressValidity::Empty));
+        assert!(matches!(
+            validate_address("https://registry.example.com"),
+            AddressValidity::Valid { secure: true }
+        ));
+        assert!(matches!(
+            validate_address("http://127.0.0.1:3000"),
+            AddressValidity::Valid { secure: false }
+        ));
+        assert!(matches!(
+            validate_address("ftp://x"),
+            AddressValidity::BadScheme
+        ));
+        assert!(matches!(
+            validate_address("registry"),
+            AddressValidity::ParseError
+        ));
+    }
+
+    #[test]
+    fn models_only_change_the_rows_that_differ() {
+        let model = VecModel::from(vec![1, 2, 3]);
+        update(&model, vec![1, 5, 3]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5, 3]);
+        update(&model, vec![4]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [4]);
     }
 }

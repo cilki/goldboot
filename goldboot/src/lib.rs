@@ -8,12 +8,12 @@ pub mod cli;
 pub mod config;
 pub mod fs;
 pub mod gpt;
-#[cfg(feature = "gui")]
+#[cfg(feature = "ui")]
 pub mod gui;
 pub mod registry;
 
 /// Returns whether a buffer of `size` bytes can fit in available memory (with a 2% safety buffer).
-#[cfg(any(feature = "cli", feature = "gui"))]
+#[cfg(any(feature = "cli", feature = "ui"))]
 pub fn can_preload(size: u64) -> bool {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();

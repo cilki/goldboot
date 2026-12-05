@@ -2,6 +2,7 @@ pub mod builds;
 pub mod images;
 pub mod os;
 pub mod pxe;
+pub mod vms;
 
 use axum::{
     Json,

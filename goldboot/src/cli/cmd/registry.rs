@@ -25,7 +25,7 @@ pub struct RegistryArgs {
 }
 
 impl RegistryArgs {
-    fn auth(&self) -> Result<Option<(String, String)>> {
+    pub fn auth(&self) -> Result<Option<(String, String)>> {
         match (self.username.clone(), self.password.clone()) {
             (Some(u), Some(p)) => Ok(Some((u, p))),
             (None, None) => Ok(None),

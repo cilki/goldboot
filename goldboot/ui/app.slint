@@ -1,0 +1,497 @@
+import { Button, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Background, Dialog, DialogTitle, Hotkey, HotkeyBar, InfoRow, ListItem } from "widgets.slint";
+import { ApplyPage, ConfirmPage, ConsolePage, ImagePage, ListPage } from "pages.slint";
+
+import "fonts/Inter-VariableFont.ttf";
+import "fonts/DejaVuSansMono.ttf";
+
+export { Hotkey, InfoRow, ListItem }
+
+export enum Page {
+    // Bootloaders found on this machine's disks (UKI mode)
+    boot-targets,
+    images,
+    image,
+    devices,
+    confirm,
+    apply,
+    console,
+}
+
+component LoginDialog inherits Dialog {
+    in-out property <string> address;
+    in-out property <string> username;
+    in-out property <string> password;
+    // How the address looks, and its color
+    in property <string> hint;
+    in property <color> hint-color;
+    in property <string> error;
+    in property <bool> busy;
+    in property <bool> can-connect;
+    callback edited();
+    callback connect();
+    callback cancel();
+
+    box-width: 460px;
+
+    DialogTitle {
+        text: "Registry Login";
+    }
+    Text {
+        text: "Address";
+        color: Theme.text-secondary;
+    }
+    address-edit := LineEdit {
+        text <=> root.address;
+        placeholder-text: "https://registry.example.com";
+        init => {
+            self.focus();
+        }
+        edited => {
+            root.edited();
+        }
+        accepted => {
+            username-edit.focus();
+        }
+    }
+    if root.hint != "": Text {
+        text: root.hint;
+        color: root.hint-color;
+        wrap: word-wrap;
+    }
+    Text {
+        text: "Username (optional)";
+        color: Theme.text-secondary;
+    }
+    username-edit := LineEdit {
+        text <=> root.username;
+        edited => {
+            root.edited();
+        }
+        accepted => {
+            password-edit.focus();
+        }
+    }
+    Text {
+        text: "Password (optional)";
+        color: Theme.text-secondary;
+    }
+    password-edit := LineEdit {
+        text <=> root.password;
+        input-type: InputType.password;
+        edited => {
+            root.edited();
+        }
+        accepted => {
+            if root.can-connect {
+                root.connect();
+            }
+        }
+    }
+    if root.error != "": Text {
+        text: root.error;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                root.cancel();
+            }
+        }
+        Button {
+            text: root.busy ? "Connecting…" : "Connect";
+            primary: true;
+            enabled: root.can-connect && !root.busy;
+            clicked => {
+                root.connect();
+            }
+        }
+    }
+}
+
+// The debug shell: a terminal drawn by the caller.
+component TerminalDialog inherits Dialog {
+    in property <image> screen;
+    // The text of a key and the modifiers held
+    callback key(string, bool, bool, bool) -> bool;
+    callback scroll(float);
+    // The size of the area the terminal is drawn into
+    callback resized(length, length);
+
+    box-width: 1200px;
+    box-background: #1e1e1e;
+
+    HorizontalLayout {
+        DialogTitle {
+            text: "Debug Shell";
+            font-size: 16px;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: "Press F9 or run exit to close";
+            color: Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        height: max(200px, min(720px, root.height - 140px));
+
+        init => {
+            root.resized(self.width, self.height);
+        }
+        changed width => {
+            root.resized(self.width, self.height);
+        }
+        changed height => {
+            root.resized(self.width, self.height);
+        }
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.screen;
+            image-fit: fill;
+        }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                root.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift) ? EventResult.accept : EventResult.reject
+            }
+            TouchArea {
+                scroll-event(event) => {
+                    root.scroll(event.delta-y / 1px);
+                    EventResult.accept
+                }
+            }
+        }
+    }
+}
+
+export component App inherits Window {
+    title: "goldboot";
+    preferred-width: 1280px;
+    preferred-height: 900px;
+    default-font-family: "Inter";
+    background: Theme.background;
+
+    in property <Page> page: Page.images;
+    // Build details, shown in debug builds
+    in property <string> version;
+    in property <[Hotkey]> hotkeys;
+
+    // List pages
+    in property <string> prompt;
+    in property <string> status;
+    in property <bool> status-error;
+    in property <[ListItem]> items;
+    in property <int> current;
+    in property <string> empty-text;
+
+    // The selected image, and the device it's going to
+    in property <string> image-heading;
+    in property <string> image-icon;
+    in property <[InfoRow]> image-info;
+    in property <string> device-heading;
+    in property <string> device-icon;
+    in property <[InfoRow]> device-info;
+    in property <float> confirm-progress;
+    in property <string> confirm-key;
+
+    in property <image> apply-grid;
+    in property <string> apply-title;
+    in property <float> apply-progress;
+    in property <[InfoRow]> apply-speeds;
+    in property <string> apply-blocks;
+    in property <bool> apply-blocks-warn;
+    in property <string> apply-elapsed;
+    in property <string> apply-error;
+    in property <bool> apply-expanding;
+    in property <bool> apply-finished;
+    in property <string> apply-finished-title;
+    in property <[Hotkey]> apply-choices;
+    in property <int> apply-choice;
+
+    in property <string> console-title;
+    in property <string> console-status;
+    in property <image> console-screen;
+
+    // An error to acknowledge, if not empty
+    in property <string> error;
+
+    in property <bool> login-open;
+    in-out property <string> login-address;
+    in-out property <string> login-username;
+    in-out property <string> login-password;
+    in property <string> login-hint;
+    in property <color> login-hint-color;
+    in property <string> login-error;
+    in property <bool> login-busy;
+    in property <bool> login-can-connect;
+
+    // Offer to restart under sudo, which writing to devices needs
+    in property <bool> sudo-open;
+
+    in property <bool> terminal-open;
+    in property <image> terminal-screen;
+
+    // This machine's addresses, shown in a corner (UKI mode)
+    in property <[string]> addresses;
+    in property <bool> show-addresses;
+
+    // A key pressed outside of text fields, the console, and the terminal,
+    // with whether Control, Alt, and Shift were held. Returns whether it did
+    // something.
+    callback key(string, bool, bool, bool) -> bool;
+    // A hotkey or button was clicked
+    callback action(string);
+    callback list-select(int);
+    callback list-activate(int);
+
+    callback login-edited();
+    callback login-connect();
+
+    callback console-key(string, bool);
+    callback console-pointer(float, float, float, float, int, int);
+    callback console-scroll(float, float, float, float, float);
+    callback console-blur();
+
+    callback terminal-key(string, bool, bool, bool) -> bool;
+    callback terminal-scroll(float);
+    // The size of the terminal's area, in logical pixels
+    callback terminal-resized(float, float);
+
+    // Give the keyboard back to the pages once a dialog closed
+    public function focus-main() {
+        keys.focus();
+    }
+
+    Background {
+        width: 100%;
+        height: 100%;
+    }
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            root.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift) ? EventResult.accept : EventResult.reject
+        }
+
+        VerticalLayout {
+            if root.page == Page.boot-targets || root.page == Page.images || root.page == Page.devices: ListPage {
+                vertical-stretch: 1;
+                version: root.version;
+                prompt: root.prompt;
+                status: root.status;
+                status-error: root.status-error;
+                items: root.items;
+                current: root.current;
+                empty-text: root.empty-text;
+                select(i) => {
+                    root.list-select(i);
+                }
+                activate(i) => {
+                    root.list-activate(i);
+                }
+            }
+            if root.page == Page.image: ImagePage {
+                vertical-stretch: 1;
+                version: root.version;
+                heading: root.image-heading;
+                icon: root.image-icon;
+                info: root.image-info;
+                items: root.items;
+                current: root.current;
+                select(i) => {
+                    root.list-select(i);
+                }
+                activate(i) => {
+                    root.list-activate(i);
+                }
+            }
+            if root.page == Page.confirm: ConfirmPage {
+                vertical-stretch: 1;
+                version: root.version;
+                image-heading: root.image-heading;
+                image-icon: root.image-icon;
+                image-info: root.image-info;
+                device-heading: root.device-heading;
+                device-icon: root.device-icon;
+                device-info: root.device-info;
+                progress: root.confirm-progress;
+                confirm-key: root.confirm-key;
+            }
+            if root.page == Page.apply: ApplyPage {
+                vertical-stretch: 1;
+                grid: root.apply-grid;
+                title: root.apply-title;
+                progress: root.apply-progress;
+                speeds: root.apply-speeds;
+                blocks: root.apply-blocks;
+                blocks-warn: root.apply-blocks-warn;
+                elapsed: root.apply-elapsed;
+                error: root.apply-error;
+                expanding: root.apply-expanding;
+                finished: root.apply-finished;
+                finished-title: root.apply-finished-title;
+                choices: root.apply-choices;
+                choice: root.apply-choice;
+                action(name) => {
+                    root.action(name);
+                }
+            }
+            if root.page == Page.console: ConsolePage {
+                vertical-stretch: 1;
+                title: root.console-title;
+                status: root.console-status;
+                screen: root.console-screen;
+                action(name) => {
+                    root.action(name);
+                }
+                key(text, down) => {
+                    root.console-key(text, down);
+                }
+                pointer(x, y, width, height, kind, button) => {
+                    root.console-pointer(x, y, width, height, kind, button);
+                }
+                scroll(x, y, width, height, delta) => {
+                    root.console-scroll(x, y, width, height, delta);
+                }
+                blur => {
+                    root.console-blur();
+                }
+            }
+            if root.page != Page.console: HotkeyBar {
+                hotkeys: root.hotkeys;
+                action(name) => {
+                    root.action(name);
+                }
+            }
+        }
+    }
+
+    if root.show-addresses: VerticalLayout {
+        x: root.width - self.width - 10px;
+        y: root.height - self.height - 10px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+
+        if root.addresses.length == 0: Text {
+            text: "offline";
+            color: #d63b3b;
+            font-family: Theme.mono;
+            font-weight: 700;
+            font-size: 12px;
+            horizontal-alignment: right;
+        }
+        for address in root.addresses: Text {
+            text: address;
+            color: Theme.text-secondary;
+            font-family: Theme.mono;
+            font-size: 12px;
+            horizontal-alignment: right;
+        }
+    }
+
+    if root.sudo-open: Dialog {
+        DialogTitle {
+            text: "Elevated Permissions Required";
+        }
+        Text {
+            text: "Elevated permissions are required to write images. Restart goldboot with sudo?";
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            Button {
+                text: "[N] No";
+                clicked => {
+                    root.action("sudo-no");
+                }
+            }
+            Button {
+                text: "[Y] Yes";
+                primary: true;
+                clicked => {
+                    root.action("sudo-yes");
+                }
+            }
+        }
+    }
+
+    if root.login-open: LoginDialog {
+        address <=> root.login-address;
+        username <=> root.login-username;
+        password <=> root.login-password;
+        hint: root.login-hint;
+        hint-color: root.login-hint-color;
+        error: root.login-error;
+        busy: root.login-busy;
+        can-connect: root.login-can-connect;
+        edited => {
+            root.login-edited();
+        }
+        connect => {
+            root.login-connect();
+        }
+        cancel => {
+            root.action("login-cancel");
+        }
+    }
+
+    if root.terminal-open: TerminalDialog {
+        screen: root.terminal-screen;
+        key(text, control, alt, shift) => {
+            root.terminal-key(text, control, alt, shift)
+        }
+        scroll(delta) => {
+            root.terminal-scroll(delta);
+        }
+        resized(width, height) => {
+            root.terminal-resized(width / 1px, height / 1px);
+        }
+    }
+
+    if root.error != "": Dialog {
+        accent: #c85050;
+        box-background: #281e1e;
+
+        DialogTitle {
+            text: "Error";
+            accent: #c85050;
+        }
+        Text {
+            text: root.error;
+            color: Theme.text;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+
+            Button {
+                text: "Close";
+                clicked => {
+                    root.action("error-close");
+                }
+            }
+        }
+    }
+}

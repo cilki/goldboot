@@ -7,7 +7,6 @@ members = [
   "goldboot-image",
   "goldboot-macros",
   "goldboot-registry",
-  "goldboot-registry-web",
 ]
 resolver = "3"
 

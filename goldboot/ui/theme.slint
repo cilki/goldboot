@@ -1,0 +1,68 @@
+export global Theme {
+    out property <color> background: #333333;
+    out property <color> grid: #4a4a4a;
+    out property <color> gold: #c8ab37;
+    out property <color> text: #ffffff;
+    out property <color> text-secondary: #aea79f;
+    out property <color> panel: #333333bf;
+    out property <color> border: #c8ab37bf;
+    out property <color> selection: #c8ab3733;
+    out property <color> hover: #ffffff14;
+    out property <color> danger: #ff6060;
+    out property <color> dialog: #222222f5;
+    out property <color> badge: #27578a;
+    out property <color> badge-text: #60b4ff;
+    out property <string> mono: "DejaVu Sans Mono";
+}
+
+// Icons by name: an OS type (the struct name in goldboot.ron) or a kind of
+// device.
+export global Icons {
+    out property <image> none;
+
+    pure public function get(name: string) -> image {
+        if name == "AlpineLinux" {
+            return @image-url("images/os/alpine_linux/icon@2x.png");
+        }
+        if name == "ArchLinux" {
+            return @image-url("images/os/arch_linux/icon@2x.png");
+        }
+        if name == "Debian" {
+            return @image-url("images/os/debian/icon@2x.png");
+        }
+        if name == "Fedora" {
+            return @image-url("images/os/fedora/icon@2x.png");
+        }
+        if name == "LinuxMint" {
+            return @image-url("images/os/linux_mint/icon@2x.png");
+        }
+        if name == "MacOs" {
+            return @image-url("images/os/mac_os/icon@2x.png");
+        }
+        if name == "OpenSuse" {
+            return @image-url("images/os/open_suse/icon@2x.png");
+        }
+        if name == "Slackware" {
+            return @image-url("images/os/slackware/icon@2x.png");
+        }
+        if name == "Ubuntu" {
+            return @image-url("images/os/ubuntu/icon@2x.png");
+        }
+        if name == "Windows10" {
+            return @image-url("images/os/windows_10/icon@2x.png");
+        }
+        if name == "hdd" {
+            return @image-url("images/icons/hdd.png");
+        }
+        if name == "ssd" {
+            return @image-url("images/icons/ssd.png");
+        }
+        if name == "nvme" {
+            return @image-url("images/icons/nvme.png");
+        }
+        if name == "ram" {
+            return @image-url("images/icons/ram.png");
+        }
+        return self.none;
+    }
+}

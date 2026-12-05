@@ -9,6 +9,6 @@ mkShell rec {
   # (share/qemu/edk2-*.fd), which the registry finds through the firmware
   # descriptors in share/qemu/firmware. swtpm emulates the TPM some OSes need
   # (e.g. Windows 11).
-  buildInputs = [ cmake libclang openssl udev wayland libxkbcommon libGL qemu swtpm ];
+  buildInputs = [ cmake libclang openssl udev libinput fontconfig wayland libxkbcommon libGL qemu swtpm ];
   LD_LIBRARY_PATH = lib.makeLibraryPath buildInputs;
 }

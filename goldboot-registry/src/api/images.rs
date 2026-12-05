@@ -1,6 +1,6 @@
 //! Image endpoints: list, manifest, clusters (range-supported), push, delete.
 
-use crate::{cmd::start::ServerConfig, storage::Storage};
+use crate::{cmd::start::ServerConfig, storage::Storage, vms::VmManager};
 use anyhow::Result;
 use axum::{
     Json,
@@ -196,6 +196,7 @@ fn parse_range_header(headers: &HeaderMap, total_len: u64) -> Result<(u64, u64)>
 /// by the global RequestBodyLimitLayer applied during router construction.
 pub async fn push(
     storage: axum::extract::Extension<Arc<Storage>>,
+    vms: axum::extract::Extension<Arc<VmManager>>,
     server_config: axum::extract::Extension<ServerConfig>,
     Path((name, tag)): Path<(String, String)>,
     req: Request,
@@ -247,6 +248,7 @@ pub async fn push(
                 tag = %tag,
                 bytes = written
             );
+            prune_vm_disks(vms.0.clone());
             Ok(StatusCode::CREATED)
         }
         Err(e) => {
@@ -256,14 +258,21 @@ pub async fn push(
     }
 }
 
+/// Drop the cached test VM disks of images that were deleted or replaced.
+fn prune_vm_disks(vms: Arc<VmManager>) {
+    tokio::task::spawn_blocking(move || vms.prune_disks());
+}
+
 /// `DELETE /v1/images/:name/tags/:tag`
 pub async fn delete(
     storage: axum::extract::Extension<Arc<Storage>>,
+    vms: axum::extract::Extension<Arc<VmManager>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<StatusCode, super::ApiError> {
     match storage.delete(&name, &tag) {
         Ok(true) => {
             info!(event = "delete.ok", image = %name, tag = %tag);
+            prune_vm_disks(vms.0.clone());
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(super::ApiError::not_found(format!(

@@ -13,7 +13,7 @@ rust-version = "1.85"
 [dependencies]
 anyhow = { workspace = true }
 async-tftp = "0.4.2"
-axum = { version = "0.8.1", features = ["macros"] }
+axum = { version = "0.8.1", features = ["macros", "ws"] }
 byte-unit = "5.1.2"
 chrono = "0.4.31"
 clap = { version = "4.4.7", features = ["derive", "string"] }
@@ -69,4 +69,5 @@ binrw = "0.15.0"
 goldboot-image = { path = "../goldboot-image", version = "0.0.5", features = ["test-fixtures"] }
 object = { version = "0.37", default-features = false, features = ["read_core", "pe", "std"] }
 portpicker = "0.1"
+serde_yaml_ng = "0.10"
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }

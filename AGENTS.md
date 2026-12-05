@@ -6,15 +6,18 @@ the registry over HTTP and never launches it.
 
 - `goldboot/` — the client (CLI, GUI, UKI mode) plus the HTTP protocol types
   shared with the registry (`goldboot/src/registry/protocol.rs`)
+- `goldboot/ui/` — the Slint UI, shared by the desktop GUI (winit) and UKI
+  mode (LinuxKMS, drawn straight to the display); `goldboot/src/gui/` drives
+  it. The registry has no UI of its own: this one browses its library and
+  builds, deploys images, and opens consoles of test VMs.
 - `goldboot-registry/` — the daemon: HTTP API (`src/api/`), build manager
-  (`src/builds.rs`), image storage, PXE
+  (`src/builds.rs`), test VMs booted from library images (`src/vms.rs`, with
+  the VNC-to-WebSocket display bridge in `src/display.rs`), image storage, PXE
 - `goldboot-registry/src/builder/` — everything that builds: QEMU, VNC, serial,
   SSH, and the OS definitions
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
   `Timezone`, `Ntp`, `Packages`, `UnixUsers`, etc.)
-- `goldboot-registry-web/` — the registry's web UI (Slint, built for wasm by
-  its `build.sh` and served by the registry with `--web-dir`)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 
@@ -69,8 +72,9 @@ qemu.vnc.run(vec![
 Then loop:
 
 1. Run the registry from the working tree in the background, on a scratch data
-   directory: `cargo run -p goldboot-registry -- --data-dir /tmp/goldboot-data`
-   (inside `nix-shell`, which provides QEMU and its firmware). It must be
+   directory: `cargo run --release -p goldboot-registry -- --data-dir /tmp/goldboot-data`
+   (inside `nix-shell`, which provides QEMU and its firmware). A debug build
+   runs OCR so slowly that `wait_text_ocr!` misses boot menus with timeouts. It must be
    restarted after every change to a builder, because the builders are
    compiled into it. Give it a `TMPDIR` that outlives the shell you start it
    from.

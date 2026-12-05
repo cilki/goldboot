@@ -187,15 +187,7 @@ impl Builder {
             bail!("All elements of a multiboot image must share the same architecture");
         }
 
-        // Disable VM acceleration if requested, or when it can't work because
-        // the image is for another architecture
-        let native = match arch {
-            ImageArch::I386 => matches!(std::env::consts::ARCH, "x86" | "x86_64"),
-            _ => ovmf::qemu_arch(arch)? == std::env::consts::ARCH,
-        };
-        if options.no_accel || !native {
-            self.accel = Accel::Tcg;
-        }
+        self.accel = qemu::select_accel(arch, options.no_accel)?;
 
         let firmware = ovmf::resolve(arch, &options.firmware)?;
         info!(code = %firmware.code.display(), "Using UEFI firmware");

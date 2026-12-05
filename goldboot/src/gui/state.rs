@@ -22,12 +22,6 @@ pub enum SelectedImage {
     },
 }
 
-#[cfg(feature = "uki")]
-pub struct DebugShell {
-    pub terminal_backend: egui_term::TerminalBackend,
-    pub pty_event_receiver: std::sync::mpsc::Receiver<(u64, egui_term::PtyEvent)>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BlockState {
     /// Not yet processed
@@ -46,14 +40,6 @@ pub enum BlockState {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PostWriteDialog {
-    /// Waiting for user choice
-    Visible,
-    /// Dialog dismissed (verifying or done)
-    Hidden,
-}
-
 pub struct WriteProgress {
     /// Total number of clusters
     pub cluster_count: usize,
@@ -70,8 +56,8 @@ pub struct WriteProgress {
     /// Post-write filesystem extension is in progress (indeterminate-duration
     /// step that runs after the per-block write loop completes).
     pub expanding_fs: bool,
-    /// Dialog state after operation completes
-    pub post_write_dialog: Option<PostWriteDialog>,
+    /// The operation finished and the user is asked what to do next
+    pub finished: bool,
     /// Set if write or verify failed
     pub error: Option<String>,
     /// When the operation started
@@ -102,7 +88,7 @@ impl WriteProgress {
             verifying: false,
             verify_only: false,
             expanding_fs: false,
-            post_write_dialog: None,
+            finished: false,
             error: None,
             start_time: now,
             elapsed_final: None,
@@ -243,31 +229,13 @@ pub struct AppState {
     pub confirm_progress: f32, // 0.0 to 1.0
     pub confirm_char: char,    // Random ASCII char to press 100 times
 
-    // Sudo re-invoke dialog
-    pub show_sudo_dialog: bool,
-
-    // Registry login
-    pub registry_address: String,
-    pub registry_username: String,
-    pub registry_password: String,
-    pub show_registry_dialog: bool,
-    pub registry_login_error: Option<String>,
-    pub registry_login_in_progress: bool,
-
-    /// Authenticated registry client (shared between background threads).
-    pub registry_client: Option<Arc<Mutex<Client>>>,
-    /// Images available from the currently-logged-in registry.
+    /// Client of the registry the UI is connected to.
+    pub registry_client: Option<Arc<Client>>,
+    /// Images available from the registry.
     pub registry_images: Vec<RegistryImageEntry>,
-    pub registry_list_loading: bool,
-    pub registry_list_error: Option<String>,
 
     // Image writing progress (shared with write thread)
     pub write_progress: Option<Arc<Mutex<WriteProgress>>>,
-
-    // Debug shell (UKI mode only)
-    #[cfg(feature = "uki")]
-    pub debug_shell: Option<DebugShell>,
-    pub error_message: Option<String>,
 
     /// Non-loopback IP addresses gathered once at startup, shown in the GUI corner.
     #[cfg(feature = "uki")]
@@ -276,12 +244,6 @@ pub struct AppState {
     /// Chain-loadable bootloaders found on attached disks at startup.
     #[cfg(feature = "uki")]
     pub boot_targets: Vec<crate::boot_scan::BootTarget>,
-    #[cfg(feature = "uki")]
-    pub selected_boot_target: usize,
-    /// When set, the selected boot target is chain-loaded automatically at
-    /// this instant; any keypress on the selection screen cancels it.
-    #[cfg(feature = "uki")]
-    pub boot_countdown_deadline: Option<std::time::Instant>,
 }
 
 impl Default for AppState {
@@ -379,6 +341,11 @@ fn collect_ip_addresses() -> Vec<String> {
         .collect()
 }
 
+fn random_confirm_char() -> char {
+    use rand::RngExt;
+    rand::rng().sample(rand::distr::Uniform::new(b'a', b'z' + 1).unwrap()) as char
+}
+
 pub(crate) fn scan_block_devices() -> Vec<block_utils::Device> {
     let block_devices = match block_utils::get_block_devices() {
         Ok(devs) => devs,
@@ -446,46 +413,27 @@ fn scan_local_images() -> Vec<ImageHandle> {
 
 impl AppState {
     pub fn new() -> Self {
-        #[cfg(feature = "uki")]
-        let boot_targets = crate::boot_scan::scan_boot_targets();
-        #[cfg(feature = "uki")]
-        let boot_countdown_deadline = (!boot_targets.is_empty())
-            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
-
         Self {
             images: scan_local_images(),
             selected_image: None,
-            devices: scan_block_devices(),
+            devices: Vec::new(),
             selected_device: None,
             confirm_progress: 0.0,
-            confirm_char: {
-                use rand::RngExt;
-                rand::rng().sample(rand::distr::Uniform::new(b'a', b'z' + 1).unwrap()) as char
-            },
-            show_sudo_dialog: false,
-            registry_address: String::new(),
-            registry_username: String::new(),
-            registry_password: String::new(),
-            show_registry_dialog: false,
-            registry_login_error: None,
-            registry_login_in_progress: false,
+            confirm_char: random_confirm_char(),
             registry_client: None,
             registry_images: Vec::new(),
-            registry_list_loading: false,
-            registry_list_error: None,
             write_progress: None,
-            #[cfg(feature = "uki")]
-            debug_shell: None,
-            error_message: None,
             #[cfg(feature = "uki")]
             ip_addresses: collect_ip_addresses(),
             #[cfg(feature = "uki")]
-            boot_targets,
-            #[cfg(feature = "uki")]
-            selected_boot_target: 0,
-            #[cfg(feature = "uki")]
-            boot_countdown_deadline,
+            boot_targets: crate::boot_scan::scan_boot_targets(),
         }
+    }
+
+    /// Start over on the confirmation, with a new key to press.
+    pub fn reset_confirm(&mut self) {
+        self.confirm_progress = 0.0;
+        self.confirm_char = random_confirm_char();
     }
 
     /// Return the expanded byte size of the currently selected image, if one is selected.
@@ -561,7 +509,7 @@ impl AppState {
                 if let Err(e) = result {
                     p.error = Some(e.to_string());
                 } else {
-                    p.post_write_dialog = Some(PostWriteDialog::Visible);
+                    p.finished = true;
                 }
             }
         });
@@ -585,7 +533,6 @@ impl AppState {
         // Fetch the manifest synchronously so we can build the progress
         // tracker before kicking off the streaming download.
         let (cluster_count, block_size) = {
-            let client = client.lock().map_err(|_| "client poisoned")?;
             let (_p, protected, _d, digest, _start) = client
                 .fetch_manifest(&name, &tag)
                 .map_err(|e| e.to_string())?;
@@ -596,9 +543,6 @@ impl AppState {
 
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
-                let client = client
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("client poisoned"))?;
                 let progress_inner = progress.clone();
                 client.stream_write_to_dest(
                     &name,
@@ -619,7 +563,7 @@ impl AppState {
                 if let Err(e) = result {
                     p.error = Some(e.to_string());
                 } else {
-                    p.post_write_dialog = Some(PostWriteDialog::Visible);
+                    p.finished = true;
                 }
             }
         });
@@ -665,7 +609,7 @@ impl AppState {
             }
             p.done = false;
             p.verifying = true;
-            p.post_write_dialog = None;
+            p.finished = false;
             p.elapsed_final = None;
             p.start_time = Instant::now();
         }
@@ -684,7 +628,7 @@ impl AppState {
                 if let Err(e) = result {
                     p.error = Some(e.to_string());
                 }
-                p.post_write_dialog = Some(PostWriteDialog::Visible);
+                p.finished = true;
             }
         });
 
@@ -747,7 +691,7 @@ impl AppState {
                 if let Err(e) = result {
                     p.error = Some(e.to_string());
                 }
-                p.post_write_dialog = Some(PostWriteDialog::Visible);
+                p.finished = true;
             }
         });
 

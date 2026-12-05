@@ -199,6 +199,11 @@ pub struct BuildStatus {
     /// Absent while the build has no VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_usage: Option<f32>,
+    /// How far along a running build is, in percent, estimated from how long
+    /// the last successful build of the image took. Absent when there's no
+    /// such build to go by, or the build isn't running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
     /// Creation time (Unix seconds).
     pub created: u64,
     pub finished: Option<u64>,
@@ -319,9 +324,123 @@ impl VmStep {
     }
 }
 
+// ── Test VMs ────────────────────────────────────────────────────────────────
+
+/// The lifecycle of a VM booted from an image in the library. Whatever the
+/// guest writes is discarded when the VM stops.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestVmState {
+    /// Expanding the image into the disk the VM boots from.
+    Preparing,
+    Running,
+    /// The guest powered off or the VM was stopped.
+    Stopped,
+    Failed,
+}
+
+impl TestVmState {
+    /// Whether the VM is still starting or running.
+    pub fn is_active(&self) -> bool {
+        matches!(self, TestVmState::Preparing | TestVmState::Running)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TestVmStatus {
+    pub id: String,
+    pub name: String,
+    pub tag: String,
+    pub state: TestVmState,
+    /// How much of the image has been expanded, in percent, while preparing
+    /// a disk no other VM has prepared yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    pub error: Option<String>,
+    /// CPU used by the VM, in percent of one host CPU, averaged since the
+    /// previous status request. Absent while the VM isn't running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage: Option<f32>,
+    /// Creation time (Unix seconds).
+    pub created: u64,
+    pub finished: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct TestVmListResponse {
+    pub vms: Vec<TestVmStatus>,
+}
+
+/// `POST /v1/vms` request body: the library image to boot.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct StartTestVmRequest {
+    pub name: String,
+    pub tag: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    /// Press the reset button.
+    Reset,
+    /// Press the power button, asking the guest to shut down (ACPI).
+    Powerdown,
+}
+
+/// `POST /v1/vms/{id}/power` request body.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PowerRequest {
+    pub action: PowerAction,
+}
+
+/// Binary message on `/v1/vms/{id}/display`: the screen is now
+/// `u16 width, u16 height` (big-endian) and its contents are unknown until
+/// the updates that follow.
+pub const DISPLAY_RESIZE: u8 = 0;
+
+/// Binary message on `/v1/vms/{id}/display`: `u16 x, u16 y, u16 width,
+/// u16 height` (big-endian), then a PNG of that part of the screen.
+pub const DISPLAY_UPDATE: u8 = 1;
+
+/// Text (JSON) message a client sends on `/v1/vms/{id}/display`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DisplayInput {
+    /// Press or release the key with the given X11 keysym.
+    Key { keysym: u32, down: bool },
+    /// Move the pointer to a point of the screen with the given buttons held
+    /// (bit 0 left, 1 middle, 2 right, 3/4 wheel up/down).
+    Pointer { x: u16, y: u16, buttons: u8 },
+    /// Press and release a key chord like `ctrl+alt+delete`, which browsers
+    /// won't pass on.
+    Chord { keys: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_input_is_tagged_json() {
+        let input: DisplayInput =
+            serde_json::from_str(r#"{"type": "pointer", "x": 1, "y": 2, "buttons": 4}"#).unwrap();
+        assert_eq!(
+            input,
+            DisplayInput::Pointer {
+                x: 1,
+                y: 2,
+                buttons: 4
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&DisplayInput::Key {
+                keysym: 0xff0d,
+                down: true
+            })
+            .unwrap(),
+            r#"{"type":"key","keysym":65293,"down":true}"#
+        );
+    }
 
     #[test]
     fn steps_render_as_macros() {

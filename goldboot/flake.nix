@@ -15,15 +15,13 @@
         pkgs = import nixpkgs { inherit system; };
 
         # nixpkgs' goldboot, built from this working tree instead of a tag
-        goldboot = pkgs.goldboot.overrideAttrs (_: {
+        goldboot = pkgs.goldboot.overrideAttrs (old: {
           src = ../.;
           cargoDeps = pkgs.rustPlatform.importCargoLock {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "egui_term-0.1.0" =
-                "sha256-LpaxSfr6S9nUgLw8KS2O/0wVDwV5SLn/XZqTElfXZ18=";
-            };
           };
+          # Slint finds fonts with fontconfig
+          buildInputs = old.buildInputs ++ [ pkgs.fontconfig ];
         });
 
         # The UKI feature build, the initramfs, and ukify are defined in

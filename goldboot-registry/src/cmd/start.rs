@@ -14,6 +14,7 @@ use crate::{
     builds::{BuildConfig, BuildManager},
     pxe::PxeState,
     storage::Storage,
+    vms::{TestVmConfig, VmManager},
 };
 use anyhow::{Context, Result, bail};
 use axum::{Router, routing::get};
@@ -21,8 +22,7 @@ use clap::Args;
 use goldboot_image::ImageArch;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tower_http::{
-    limit::RequestBodyLimitLayer, services::ServeDir, set_header::SetResponseHeaderLayer,
-    trace::TraceLayer,
+    limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
 };
 use tracing::{info, warn};
 
@@ -75,11 +75,6 @@ pub struct StartArgs {
     /// --pxe-stub arm64=/usr/lib/systemd/boot/efi/linuxaa64.efi.stub
     #[clap(long = "pxe-stub", value_name = "[ARCH=]PATH")]
     pub pxe_stub: Vec<String>,
-
-    /// Serve the web UI (the output of `goldboot-registry-web/build.sh`) from
-    /// this directory at `/`.
-    #[clap(long, value_name = "DIR")]
-    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -110,17 +105,26 @@ pub async fn run(args: StartArgs) -> Result<()> {
         max_upload_size: args.max_upload_size,
     };
     let max_upload = args.max_upload_size as usize;
+    let firmware: Vec<_> = args
+        .ovmf_path
+        .iter()
+        .map(|arg| crate::builder::ovmf::parse_override(arg))
+        .collect::<Result<_>>()?;
     let builds = BuildManager::new(
         &data_dir,
         storage.clone(),
         BuildConfig {
             no_accel: args.no_accel,
-            firmware: args
-                .ovmf_path
-                .iter()
-                .map(|arg| crate::builder::ovmf::parse_override(arg))
-                .collect::<Result<_>>()?,
+            firmware: firmware.clone(),
             goldboot_efi: args.goldboot_efi.clone(),
+        },
+    )?;
+    let vms = VmManager::new(
+        &data_dir,
+        storage.clone(),
+        TestVmConfig {
+            no_accel: args.no_accel,
+            firmware,
         },
     )?;
 
@@ -156,17 +160,12 @@ pub async fn run(args: StartArgs) -> Result<()> {
             axum::routing::put(api::images::push).delete(api::images::delete),
         )
         .merge(api::builds::router())
+        .merge(api::vms::router())
         .merge(api::os::router());
     if let Some(pxe) = &pxe_state {
         app = app
             .merge(api::pxe::router())
             .layer(axum::Extension(pxe.clone()));
-    }
-    if let Some(web_dir) = &args.web_dir {
-        if !web_dir.join("index.html").is_file() {
-            warn!(dir = %web_dir.display(), "--web-dir has no index.html");
-        }
-        app = app.fallback_service(ServeDir::new(web_dir));
     }
     let app = app
         .layer(SetResponseHeaderLayer::overriding(
@@ -177,6 +176,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(storage.clone()))
         .layer(axum::Extension(builds))
+        .layer(axum::Extension(vms))
         .layer(axum::Extension(server_config));
 
     info!(

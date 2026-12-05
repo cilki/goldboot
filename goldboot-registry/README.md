@@ -22,8 +22,7 @@ goldboot-registry \
   --data-dir /var/lib/goldboot-registry \
   [--no-accel] [--ovmf-path [ARCH=]CODE[,VARS]]... [--goldboot-efi PATH] \
   [--max-upload-size <bytes>] \
-  [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]... \
-  [--web-dir DIR]
+  [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]...
 ```
 
 ### Builds
@@ -61,26 +60,54 @@ drive it (`enter`, `input`, `key`, `wait-ocr`, ...) before resuming it with
 The OS types themselves live only in this crate. The client's `goldboot init`
 and `goldboot lsp` are thin wrappers over `/v1/os` and `/v1/schema`.
 
-### Web UI
+### UI
 
-`goldboot-registry-web` is a browser UI, written with Slint and compiled to
-WebAssembly, that shows the images in the library and the registry's builds,
-each with its VM's screen and CPU usage, refreshed every two seconds. Build it
-(this needs the `wasm32-unknown-unknown` Rust target and a `wasm-bindgen` CLI
-matching the `wasm-bindgen` version in `Cargo.lock`) and point the registry at
-the output:
-
-```sh
-goldboot-registry-web/build.sh target/web
-goldboot-registry --web-dir target/web
-```
-
-The UI is then served at `/`, next to the API under `/v1` it reads from, so the
-same reverse proxy covers both. Without `--web-dir`, only the API is served.
+The registry serves only the API. Its UI is the `goldboot` client's: run
+`goldboot` without a command (or boot goldboot.efi) to see the images in the
+library and the builds in progress, deploy an image, or try it out in a test
+VM.
 
 `GET /v1/builds` reports each build's `cpu_usage`: the CPU its VM used since
 the previous request, in percent of one host CPU (a VM keeping two vCPUs busy
-reads 200).
+reads 200). A running build also reports its `progress` in percent, estimated
+from how long the last successful build of the same image took (builds run
+with `--hold` aren't counted); it's absent until there is one.
+
+### Test VMs
+
+To try an image out before deploying it to hardware, select it in the
+`goldboot` UI and choose **Test in a VM**, then open the VM's console to see
+its screen and use it with your keyboard and mouse. Nothing the guest writes is
+kept: the VM boots from a qcow2 overlay whose backing file is the image, and
+the overlay is deleted as soon as the VM stops (when the guest powers off, or
+on **Stop and discard**).
+
+A VM gets the same virtual hardware the image was built on (virtio for Linux,
+IDE and e1000e for Windows) and a fresh UEFI variable store, like the empty
+NVRAM of new hardware. The backing file is the image expanded into a raw disk
+under `<data-dir>/.build/vms/base/`; it's read-only, shared by every VM of the
+image, and deleted once the image is no longer in the library. Encrypted
+images can't be booted yet.
+
+The API behind it:
+
+- `POST /v1/vms` with `{"name": ..., "tag": ...}` boots an image, and
+  `GET /v1/vms` and `GET /v1/vms/{id}` report the VMs (`preparing` while the
+  image is expanded, with its `progress`, then `running`, then `stopped` or
+  `failed`).
+- `DELETE /v1/vms/{id}` stops a VM, and `POST /v1/vms/{id}/power` with
+  `{"action": "reset"}` or `{"action": "powerdown"}` presses its reset or
+  power button.
+- `GET /v1/vms/{id}/screenshot` is a PNG of its screen.
+- `GET /v1/vms/{id}/display` is a WebSocket. The registry sends binary
+  messages: `0, width, height` when the screen changes size, and
+  `1, x, y, width, height` followed by a PNG of the part of the screen that
+  changed (every number a big-endian `u16`). The client sends JSON:
+  `{"type": "key", "keysym": ..., "down": ...}` with an X11 keysym,
+  `{"type": "pointer", "x": ..., "y": ..., "buttons": ...}`, and
+  `{"type": "chord", "keys": "ctrl+alt+delete"}` for key combinations the
+  client's own system would act on. A reverse proxy must pass WebSocket upgrades on
+  (see the nginx example in the top-level README).
 
 ### PXE netboot
 

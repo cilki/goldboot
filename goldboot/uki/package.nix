@@ -10,16 +10,12 @@
   linux-firmware,
   systemdUkify,
   busybox,
-  cage,
-  wlroots_0_20,
   eudev,
   libinput,
+  libxkbcommon,
+  fontconfig,
   kmod,
   iproute2,
-  mesa,
-  wayland,
-  libxkbcommon,
-  libGL,
   xz,
   zstd,
 }:
@@ -27,9 +23,11 @@
 let
   kernel = linuxPackages_latest.kernel;
 
-  # The UKI runs the fullscreen GUI and reboots when it exits; the "cli" and
-  # "uki" cargo features are mutually exclusive upstream.
-  goldbootUki = goldboot.overrideAttrs (_: {
+  # The UKI runs the fullscreen UI and reboots when it exits; the "cli" and
+  # "uki" cargo features are mutually exclusive upstream. The UI draws straight
+  # to the display with DRM/KMS and reads input with libinput, so the image
+  # needs no compositor and no OpenGL.
+  goldbootUki = goldboot.overrideAttrs (old: {
     pname = "goldboot-uki-bin";
     buildAndTestSubdir = null;
     cargoBuildFlags = [
@@ -39,24 +37,20 @@ let
       "--features"
       "uki"
     ];
-    WINIT_UNIX_BACKEND = "wayland";
+    buildInputs = old.buildInputs ++ [
+      libinput
+      libxkbcommon
+      fontconfig
+    ];
     # There is no CLI to ask for --version
     doInstallCheck = false;
   });
-
-  # The initramfs boots straight into a kiosk compositor, so neither X11 nor
-  # XWayland is ever used; dropping them keeps them out of the image.
-  cageNoXwayland = cage.override {
-    wlroots_0_20 = wlroots_0_20.override { enableXWayland = false; };
-    xwayland = null;
-  };
 
   # Copied out of the source tree rather than referenced in place: makeInitrd
   # copies the whole store path of every object into the image, and that would
   # pull in all of goldboot's sources.
   ukiScripts = runCommand "goldboot-uki-scripts" { } ''
     install -Dm755 ${goldbootUki.src}/goldboot/uki/init $out/init
-    install -Dm755 ${goldbootUki.src}/goldboot/uki/goldboot-launch $out/goldboot-launch
     install -Dm755 ${goldbootUki.src}/goldboot/uki/udhcpc.script $out/udhcpc.script
   '';
 
@@ -143,11 +137,6 @@ let
         mode = "0755";
       }
       {
-        object = "${ukiScripts}/goldboot-launch";
-        symlink = "/sbin/goldboot-launch";
-        mode = "0755";
-      }
-      {
         object = "${ukiScripts}/udhcpc.script";
         symlink = "/etc/udhcpc.script";
         mode = "0755";
@@ -160,11 +149,6 @@ let
       {
         object = "${busybox}/bin/busybox";
         symlink = "/bin/busybox";
-        mode = "0755";
-      }
-      {
-        object = "${cageNoXwayland}/bin/cage";
-        symlink = "/sbin/cage";
         mode = "0755";
       }
       {
@@ -191,25 +175,8 @@ let
         symlink = "/lib/xz";
       }
       {
-        object = mesa;
-        symlink = "/run/opengl-driver";
-      }
-      {
         object = "${modulesClosure}/lib/modules";
         symlink = "/lib/modules";
-      }
-      # winit and glutin dlopen these, so they are not in the binary's RUNPATH
-      {
-        object = "${wayland}/lib";
-        symlink = "/lib/wayland";
-      }
-      {
-        object = "${libxkbcommon}/lib";
-        symlink = "/lib/xkbcommon";
-      }
-      {
-        object = "${libGL}/lib";
-        symlink = "/lib/libgl";
       }
       # eudev assigns the device properties libinput needs
       {

@@ -1,6 +1,7 @@
 use crate::{
     builder::{
         Builder,
+        ovmf::Firmware,
         serial::SerialConnection,
         session::{BuildSession, VmHandle},
         ssh::SshConnection,
@@ -49,7 +50,20 @@ impl OsCategory {
     }
 }
 
+impl OsCategory {
+    /// The category of an OS by its name, as recorded in an image's element
+    /// headers (e.g. `Windows11`).
+    pub fn from_os_name(os: &str) -> Self {
+        if os.starts_with("Windows") {
+            OsCategory::Windows
+        } else {
+            OsCategory::Linux
+        }
+    }
+}
+
 /// Supported VM hardware acceleration.
+#[derive(Clone, Copy)]
 pub enum Accel {
     /// "Kernel VM" which requires Intel VT or AMD-V
     Kvm,
@@ -80,6 +94,20 @@ pub fn detect_accel() -> Accel {
                 .any(|flag| cpuinfo.contains(flag))
         });
     if kvm { Accel::Kvm } else { Accel::Tcg }
+}
+
+/// The acceleration a VM of the given architecture gets: none when disabled
+/// or when it can't work because the guest is another architecture.
+pub fn select_accel(arch: ImageArch, no_accel: bool) -> Result<Accel> {
+    let native = match arch {
+        ImageArch::I386 => matches!(std::env::consts::ARCH, "x86" | "x86_64"),
+        _ => crate::builder::ovmf::qemu_arch(arch)? == std::env::consts::ARCH,
+    };
+    Ok(if no_accel || !native {
+        Accel::Tcg
+    } else {
+        detect_accel()
+    })
 }
 
 /// Command line that starts sshdog on a Windows guest from the drive attached
@@ -133,7 +161,7 @@ impl Drop for QemuProcess {
 
 /// Make a child process die along with the thread that spawns it, so VMs
 /// don't outlive a registry that exits without cleaning up.
-fn die_with_parent(command: &mut Command) {
+pub(crate) fn die_with_parent(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -273,6 +301,133 @@ pub struct QemuArgs {
     pub vnc: Vec<String>,
 }
 
+/// The virtual machine a goldboot image runs on, whether it's being built or
+/// booted to try it out.
+pub struct Hardware<'a> {
+    pub arch: ImageArch,
+    pub accel: Accel,
+    pub os_category: OsCategory,
+    pub firmware: &'a Firmware,
+    /// The VM's own UEFI variable store, for split firmware
+    pub vars_path: Option<&'a Path>,
+    /// The qcow2 the VM boots from and writes to
+    pub disk: &'a Path,
+    pub vnc_port: u16,
+    pub qmp_socket: &'a Path,
+}
+
+impl QemuArgs {
+    pub fn new(hardware: Hardware) -> Self {
+        // TODO nvme?
+        let mut drive = vec![format!(
+            "file={},if={},cache=writeback,discard=ignore,format=qcow2",
+            hardware.disk.display(),
+            match hardware.os_category {
+                OsCategory::Darwin => "virtio",
+                OsCategory::Linux => "virtio",
+                OsCategory::Windows => "ide",
+            },
+        )];
+
+        // Split firmware goes in flash next to the VM's own variable store;
+        // a combined image is loaded with -bios, which keeps variables in
+        // memory only.
+        let bios = match hardware.vars_path {
+            Some(vars_path) => {
+                drive.push(format!(
+                    "if=pflash,unit=0,format=raw,readonly=on,file={}",
+                    hardware.firmware.code.display()
+                ));
+                drive.push(format!(
+                    "if=pflash,unit=1,format=qcow2,file={}",
+                    vars_path.display()
+                ));
+                None
+            }
+            None => Some(hardware.firmware.code.display().to_string()),
+        };
+
+        let (machine, cpu, vga, device) = match hardware.arch {
+            // The virt machine has no legacy VGA or PS/2, so the screen and
+            // keyboard VNC needs are PCI/USB devices
+            ImageArch::Arm64 => (
+                "virt",
+                Some(match hardware.accel {
+                    Accel::Kvm => "host",
+                    Accel::Tcg => "max",
+                }),
+                "none",
+                vec![
+                    String::from("virtio-gpu-pci"),
+                    String::from("qemu-xhci"),
+                    String::from("usb-kbd"),
+                ],
+            ),
+            // QEMU's default CPU model lacks instructions current OSes
+            // require (e.g. POPCNT and SSE4.2 for Windows 11 24H2)
+            _ => (
+                "pc",
+                match hardware.accel {
+                    Accel::Kvm => Some("host"),
+                    Accel::Tcg => None,
+                },
+                "std",
+                vec![],
+            ),
+        };
+
+        // Windows has no virtio drivers out of the box
+        let nic = match hardware.os_category {
+            OsCategory::Windows => "e1000e,netdev=user.0",
+            _ => "virtio-net,netdev=user.0",
+        };
+
+        QemuArgs {
+            bios,
+            loadvm: None,
+            blockdev: vec![],
+            chardev: vec![format!(
+                "socket,id=qmp,path={},server=on,wait=off",
+                hardware.qmp_socket.display()
+            )],
+            mon: vec![String::from("chardev=qmp,mode=control")],
+            tpmdev: vec![],
+            boot: String::from("order=c"),
+            cpu: cpu.map(String::from),
+            device: [String::from(nic)].into_iter().chain(device).collect(),
+
+            // The VM is only ever seen through VNC
+            display: String::from("none"),
+
+            drive,
+
+            // This seems to be necessary for the EFI variables to persist
+            global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
+            machine: format!("type={machine},accel={}", hardware.accel),
+
+            // Default to 4GB of memory
+            memory: String::from("4G"),
+            name: String::from("goldboot"),
+            netdev: vec!["user,id=user.0".into()],
+            serial: vec![],
+            smbios: None,
+            smp: String::from("4,sockets=1,cores=4,threads=1"),
+            usbdevice: vec![],
+            vnc: vec![format!("127.0.0.1:{}", hardware.vnc_port % 5900)],
+            vga: String::from(vga),
+        }
+    }
+
+    /// Add a USB tablet, which puts the guest's pointer where a VNC client
+    /// points rather than moving it relative to where it was.
+    pub fn add_tablet(&mut self) {
+        if !self.device.iter().any(|d| d == "qemu-xhci") {
+            self.device.push(String::from("qemu-xhci"));
+        }
+        self.device.push(String::from("usb-tablet"));
+    }
+}
+
 impl From<QemuArgs> for Vec<String> {
     fn from(val: QemuArgs) -> Self {
         let mut cmdline = Vec::new();
@@ -339,116 +494,28 @@ impl QemuBuilder {
         let serial_socket = worker.tmp.path().join("serial.sock");
         let arch = worker.arch().expect("arch must be known");
 
-        // Add the output image as a drive
-        // TODO nvme?
-        let mut drive = vec![format!(
-            "file={},if={},cache=writeback,discard=ignore,format=qcow2",
-            worker.qcow_path.display(),
-            match os_category {
-                OsCategory::Darwin => "virtio",
-                OsCategory::Linux => "virtio",
-                OsCategory::Windows => "ide",
-            },
+        let mut args = QemuArgs::new(Hardware {
+            arch,
+            accel: worker.accel,
+            os_category,
+            firmware: worker
+                .firmware
+                .as_ref()
+                .expect("firmware is resolved before building"),
+            vars_path: worker.vars_path.as_deref(),
+            disk: &worker.qcow_path,
+            vnc_port: worker.vnc_port,
+            qmp_socket: &qmp_socket,
+        });
+        args.loadvm = worker.resume_from.clone();
+        args.boot = String::from("once=d");
+        args.serial = vec![format!(
+            "unix:{},server=on,wait=off",
+            serial_socket.display()
         )];
 
-        // Split firmware goes in flash next to the VM's own variable store;
-        // a combined image is loaded with -bios, which keeps variables in
-        // memory only.
-        let firmware = worker
-            .firmware
-            .as_ref()
-            .expect("firmware is resolved before building");
-        let bios = match &worker.vars_path {
-            Some(vars_path) => {
-                drive.push(format!(
-                    "if=pflash,unit=0,format=raw,readonly=on,file={}",
-                    firmware.code.display()
-                ));
-                drive.push(format!(
-                    "if=pflash,unit=1,format=qcow2,file={}",
-                    vars_path.display()
-                ));
-                None
-            }
-            None => Some(firmware.code.display().to_string()),
-        };
-
-        let (machine, cpu, vga, device) = match arch {
-            // The virt machine has no legacy VGA or PS/2, so the screen and
-            // keyboard VNC needs are PCI/USB devices
-            ImageArch::Arm64 => (
-                "virt",
-                Some(match worker.accel {
-                    Accel::Kvm => "host",
-                    Accel::Tcg => "max",
-                }),
-                "none",
-                vec![
-                    String::from("virtio-gpu-pci"),
-                    String::from("qemu-xhci"),
-                    String::from("usb-kbd"),
-                ],
-            ),
-            // QEMU's default CPU model lacks instructions current OSes
-            // require (e.g. POPCNT and SSE4.2 for Windows 11 24H2)
-            _ => (
-                "pc",
-                match worker.accel {
-                    Accel::Kvm => Some("host"),
-                    Accel::Tcg => None,
-                },
-                "std",
-                vec![],
-            ),
-        };
-
-        // Windows has no virtio drivers out of the box
-        let nic = match os_category {
-            OsCategory::Windows => "e1000e,netdev=user.0",
-            _ => "virtio-net,netdev=user.0",
-        };
-
         Self {
-            args: QemuArgs {
-                bios,
-                loadvm: worker.resume_from.clone(),
-                blockdev: vec![],
-                chardev: vec![format!(
-                    "socket,id=qmp,path={},server=on,wait=off",
-                    qmp_socket.display()
-                )],
-                mon: vec![String::from("chardev=qmp,mode=control")],
-                tpmdev: vec![],
-                boot: String::from("once=d"),
-                cpu: cpu.map(String::from),
-                device: [String::from(nic)]
-                    .into_iter()
-                    .chain(device)
-                    .collect(),
-
-                // The VM is only ever seen through VNC
-                display: String::from("none"),
-
-                drive,
-
-                // This seems to be necessary for the EFI variables to persist
-                global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
-                machine: format!("type={machine},accel={}", worker.accel),
-
-                // Default to 4GB of memory
-                memory: String::from("4G"),
-                name: String::from("goldboot"),
-                netdev: vec!["user,id=user.0".into()],
-                serial: vec![format!(
-                    "unix:{},server=on,wait=off",
-                    serial_socket.display()
-                )],
-                smbios: None,
-                smp: String::from("4,sockets=1,cores=4,threads=1"),
-                usbdevice: vec![],
-                vnc: vec![format!("127.0.0.1:{}", worker.vnc_port % 5900)],
-                vga: String::from(vga),
-            },
+            args,
             arch,
             session: worker.session.clone(),
             sources_dir: worker.work_dir.join("sources"),
