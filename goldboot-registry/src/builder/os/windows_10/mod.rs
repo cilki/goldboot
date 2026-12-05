@@ -11,7 +11,7 @@ use crate::{
         Builder,
         options::{
             arch::Arch, hostname::Hostname, iso::Iso, locale::Locale, minimum_size::MinimumSize,
-            product_key, timezone::Timezone, unix_users::UnixUsers,
+            product_key, timezone::Timezone, windows_users::WindowsUsers,
         },
         qemu::{OsCategory, QemuBuilder},
         unattend::*,
@@ -42,7 +42,7 @@ pub struct Windows10 {
     pub timezone: Timezone,
 
     /// Additional local user accounts to create
-    pub users: Option<UnixUsers>,
+    pub users: Option<WindowsUsers>,
 
     /// Windows product key (leave unset to use a generic/evaluation key)
     pub product_key: Option<product_key::ProductKey>,
@@ -96,7 +96,7 @@ impl Windows10 {
                     RequiresUserInput: None,
                     action: None,
                 });
-                if user.sudo {
+                if user.administrator {
                     first_logon_commands.push(SynchronousCommand {
                         CommandLine: format!(
                             r#"powershell -Command "Add-LocalGroupMember -Group 'Administrators' -Member '{}'""#,

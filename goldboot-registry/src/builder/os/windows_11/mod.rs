@@ -18,7 +18,7 @@ use crate::{
             packages::Packages,
             product_key,
             timezone::Timezone,
-            unix_users::{UnixUser, UnixUsers},
+            windows_users::{WindowsUser, WindowsUsers},
         },
         prompt::{Prompt, Prompter, select_from},
         qemu::{Accel, OsCategory, QemuBuilder, WINDOWS_SSH_READY, WINDOWS_START_SSH},
@@ -58,14 +58,15 @@ pub struct Windows11 {
     #[serde(default)]
     pub timezone: Timezone,
 
-    /// Local user accounts (`sudo` makes one an administrator). Windows needs
-    /// at least one to log in with, so this is required.
-    #[default(UnixUsers(vec![UnixUser {
+    /// Local user accounts. The built-in Administrator account is only used
+    /// by the build and is disabled afterwards, so at least one of these must
+    /// be an administrator.
+    #[default(WindowsUsers(vec![WindowsUser {
         username: "admin".to_string(),
         password: "admin".to_string(),
-        sudo: true,
+        administrator: true,
     }]))]
-    pub users: UnixUsers,
+    pub users: WindowsUsers,
 
     /// Windows product key. Leave unset to install with the edition's
     /// generic key, which doesn't activate Windows.
@@ -134,9 +135,33 @@ pub struct Win11Debloat {
     /// Win11Debloat parameters (e.g. `["-RunDefaults", "-DisableBing"]`).
     /// `-Silent` and `-Sysprep` are always added, so the changes apply to
     /// every user rather than the account that runs the build.
+    /// `-RunDefaults` and `-RunDefaultsLite` apply Win11Debloat's defaults
+    /// except for the system restore point, which an image doesn't need.
     #[default(vec!["-RunDefaults".to_string()])]
     pub parameters: Vec<String>,
 }
+
+/// Win11Debloat's default settings (`Config/DefaultSettings.json`) without
+/// `CreateRestorePoint`. `-RunDefaults` would load them along with the
+/// restore point, which can't be left out of it, takes minutes in the build
+/// VM, and fails the run when it times out. Settings that don't apply to the
+/// installed build are skipped by Win11Debloat.
+const DEBLOAT_DEFAULT_SETTINGS: [&str; 14] = [
+    "-DisableTelemetry",
+    "-DisableSuggestions",
+    "-DisableEdgeAds",
+    "-DisableLockscreenTips",
+    "-DisableBing",
+    "-DisableStoreSearchSuggestions",
+    "-DisableCopilot",
+    "-DisableRecall",
+    "-DisableAISvcAutoStart",
+    "-DisableWidgets",
+    "-HideChat",
+    "-ShowKnownFileExt",
+    "-Hide3dObjects",
+    "-DisableModernStandbyNetworking",
+];
 
 impl Prompt for Win11Debloat {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
@@ -160,7 +185,14 @@ impl Win11Debloat {
             "-Silent".to_string(),
             "-Sysprep".to_string(),
             format!("-LogPath '{DEBLOAT_LOG_DIR}'"),
+            // The backup would only be left in the build account's profile
+            "-SkipRegistryBackup".to_string(),
         ];
+        fn add_switch(parameters: &mut Vec<String>, switch: &str) {
+            if !parameters.iter().any(|p| p.eq_ignore_ascii_case(switch)) {
+                parameters.push(switch.to_string());
+            }
+        }
         for parameter in &self.parameters {
             if parameter.contains('"') {
                 bail!("Win11Debloat parameter {parameter} can't contain double quotes");
@@ -173,17 +205,24 @@ impl Win11Debloat {
                 if parameter.eq_ignore_ascii_case("-LogPath") {
                     bail!("Win11Debloat's -LogPath is set by the build");
                 }
-                if parameters.iter().any(|p| p.eq_ignore_ascii_case(parameter)) {
-                    continue;
+                if parameter.eq_ignore_ascii_case("-CreateRestorePoint") {
+                    bail!("Win11Debloat's -CreateRestorePoint isn't supported in images");
                 }
-                parameters.push(parameter.clone());
+                let lite = parameter.eq_ignore_ascii_case("-RunDefaultsLite");
+                if lite || parameter.eq_ignore_ascii_case("-RunDefaults") {
+                    if !lite {
+                        // Apps defaults to the "Default" selection
+                        add_switch(&mut parameters, "-RemoveApps");
+                    }
+                    for setting in DEBLOAT_DEFAULT_SETTINGS {
+                        add_switch(&mut parameters, setting);
+                    }
+                } else {
+                    add_switch(&mut parameters, parameter);
+                }
             } else {
-                // A parameter's value, quoted for PowerShell. The command
-                // runs from a batch file, where % starts a variable.
-                parameters.push(format!(
-                    "'{}'",
-                    parameter.replace('\'', "''").replace('%', "%%")
-                ));
+                // A parameter's value
+                parameters.push(powershell_string(parameter));
             }
         }
 
@@ -232,6 +271,12 @@ fn chocolatey_commands(packages: &Packages) -> Result<Vec<String>> {
     ])
 }
 
+/// Quote a string for PowerShell in a command run from a batch file, where %
+/// starts a variable.
+fn powershell_string(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''").replace('%', "%%"))
+}
+
 /// A command run in a pass of Windows Setup.
 fn run_command(order: usize, description: &str, path: &str) -> RunSynchronousCommand {
     RunSynchronousCommand {
@@ -243,6 +288,32 @@ fn run_command(order: usize, description: &str, path: &str) -> RunSynchronousCom
 }
 
 impl Windows11 {
+    /// Check the user accounts before anything is installed.
+    fn validate_users(&self) -> Result<()> {
+        self.users
+            .validate()
+            .map_err(|errors| anyhow::anyhow!("Invalid users: {errors}"))?;
+
+        // The build disables the built-in Administrator when it finishes, and
+        // nobody could administer the image without another
+        if self.users.administrators().next().is_none() {
+            bail!(
+                "At least one user must be an administrator (`administrator: true`); the built-in Administrator account is disabled after the build"
+            );
+        }
+
+        for user in &self.users.0 {
+            // Windows resolves the name to the computer's account instead
+            if user.username.eq_ignore_ascii_case(&self.hostname.0) {
+                bail!(
+                    "User '{}' can't have the same name as the computer",
+                    user.username
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Generate Autounattend.xml. The build logs on once as the built-in
     /// Administrator, with the given password, to start sshdog; everything
     /// after that happens over SSH.
@@ -276,7 +347,7 @@ impl Windows11 {
             .map(|user| LocalAccount {
                 Description: None,
                 DisplayName: Some(user.username.clone()),
-                Group: Some(if user.sudo { "Administrators" } else { "Users" }.into()),
+                Group: Some(if user.administrator { "Administrators" } else { "Users" }.into()),
                 Name: user.username.clone(),
                 Password: Password::plain(&user.password),
                 action: Some("add".into()),
@@ -479,19 +550,8 @@ impl Windows11 {
 
 impl BuildImage for Windows11 {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
+        self.validate_users()?;
         let users = &self.users.0;
-        if users.is_empty() {
-            bail!("Windows needs at least one user account to log in with");
-        }
-        for user in users {
-            // Windows resolves the name to the computer's account instead
-            if user.username.eq_ignore_ascii_case(&self.hostname.0) {
-                bail!(
-                    "User '{}' can't have the same name as the computer",
-                    user.username
-                );
-            }
-        }
 
         let debloat = self
             .debloat
@@ -558,12 +618,16 @@ impl BuildImage for Windows11 {
         // Setup only logs a warning when it can't add an account to a group
         let members = ssh.exec_capture("net localgroup Administrators")?;
         for user in users {
-            if user.sudo && !members.lines().any(|line| line.trim() == user.username) {
+            if user.administrator
+                && !members
+                    .lines()
+                    .any(|line| line.trim().eq_ignore_ascii_case(&user.username))
+            {
                 bail!("Setup didn't make '{}' an administrator", user.username);
             }
             ssh.run(&format!(
-                "powershell -NoProfile -Command \"Set-LocalUser -Name '{}' -PasswordNeverExpires $true\"",
-                user.username
+                "powershell -NoProfile -Command \"Set-LocalUser -Name {} -PasswordNeverExpires $true\"",
+                powershell_string(&user.username)
             ))?;
         }
 
@@ -661,9 +725,25 @@ mod tests {
     #[test]
     fn debloat_command() -> Result<()> {
         let default = Win11Debloat::default().command()?;
-        assert!(default.ends_with(
-            r#"(irm 'https://debloat.raphi.re/'))) -Silent -Sysprep -LogPath 'C:\Windows\Temp\goldboot-debloat' -RunDefaults""#
+        assert!(default.contains(
+            r#"(irm 'https://debloat.raphi.re/'))) -Silent -Sysprep -LogPath 'C:\Windows\Temp\goldboot-debloat' -SkipRegistryBackup -RemoveApps -DisableTelemetry "#
         ));
+        assert!(default.ends_with(" -DisableModernStandbyNetworking\""));
+        assert!(!default.contains("RunDefaults"));
+        assert!(!default.contains("RestorePoint"));
+
+        // Defaults that are also given separately are only passed once
+        let debloat = Win11Debloat {
+            parameters: vec![
+                "-DisableBing".into(),
+                "-RunDefaultsLite".into(),
+                "-EnableDarkMode".into(),
+            ],
+        };
+        let command = debloat.command()?;
+        assert_eq!(command.matches("-DisableBing").count(), 1);
+        assert!(!command.contains("-RemoveApps"));
+        assert!(command.ends_with(" -DisableModernStandbyNetworking -EnableDarkMode\""));
 
         let debloat = Win11Debloat {
             parameters: vec![
@@ -679,7 +759,13 @@ mod tests {
                 .ends_with("-RemoveApps -Apps 'Microsoft.OneDrive,It''s%%Odd'\"")
         );
 
-        for bad in ["-Run\"Defaults", "-Run Defaults", "a\"b", "-logpath"] {
+        for bad in [
+            "-Run\"Defaults",
+            "-Run Defaults",
+            "a\"b",
+            "-logpath",
+            "-CreateRestorePoint",
+        ] {
             let debloat = Win11Debloat {
                 parameters: vec![bad.into()],
             };
@@ -728,12 +814,18 @@ mod tests {
             r#"Windows11(
                 minimum_size: MinimumSize("64G"),
                 iso: Iso(url: "file:///Win11.iso"),
-                users: UnixUsers([UnixUser(username: "user", password: "pass", sudo: true)]),
+                users: WindowsUsers([
+                    WindowsUser(username: "user", password: "pass", administrator: true),
+                    WindowsUser(username: "guest1", password: "pass"),
+                ]),
                 chocolatey: Packages(["git"]),
                 debloat: Win11Debloat(),
             )"#,
         )?;
         assert_eq!(windows.users.0[0].username, "user");
+        assert!(windows.users.0[0].administrator);
+        assert!(!windows.users.0[1].administrator);
+        windows.validate_users()?;
         assert_eq!(windows.chocolatey.unwrap().0, ["git"]);
         assert_eq!(windows.debloat.unwrap().parameters, ["-RunDefaults"]);
         Ok(())
@@ -750,6 +842,36 @@ mod tests {
         .err()
         .expect("config without users was accepted");
         assert!(error.to_string().contains("users"), "{error}");
+    }
+
+    #[test]
+    fn an_administrator_is_required() -> Result<()> {
+        let user = |username: &str, administrator| WindowsUser {
+            username: username.to_string(),
+            password: "pass".to_string(),
+            administrator,
+        };
+        let windows = |users| Windows11 {
+            users: WindowsUsers(users),
+            ..Default::default()
+        };
+
+        windows(vec![user("admin", true), user("user", false)]).validate_users()?;
+        for users in [
+            vec![],
+            vec![user("user", false)],
+            // The built-in account is disabled after the build
+            vec![user("Administrator", true)],
+            vec![user("admin", true), user("ADMIN", false)],
+            // The default hostname
+            vec![user("goldboot", true)],
+        ] {
+            assert!(
+                windows(users.clone()).validate_users().is_err(),
+                "{users:?} accepted"
+            );
+        }
+        Ok(())
     }
 
     #[test]

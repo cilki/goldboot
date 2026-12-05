@@ -17,7 +17,7 @@ the registry over HTTP and never launches it.
   SSH, and the OS definitions
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
-  `Timezone`, `Ntp`, `Packages`, `UnixUsers`, etc.)
+  `Timezone`, `Ntp`, `Packages`, `UnixUsers`, `WindowsUsers`, etc.)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 
@@ -195,9 +195,3 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   `--clean` to get past it. Possible causes to rule out: the TPM state lives in
   a fresh temp directory on each run and isn't part of the checkpoint, and the
   guest's network or clock after `loadvm`.
-- `windows_11` `debloat`: `-RunDefaults` makes Win11Debloat create a system
-  restore point, which the image never needs. Find a way to skip it, e.g.
-  passing the default settings as individual switches without
-  `CreateRestorePoint`, or turning System Restore off before running it (check
-  that Win11Debloat doesn't report that as a failure, which would fail the
-  build's log check).
