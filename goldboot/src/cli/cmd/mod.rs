@@ -85,7 +85,7 @@ pub enum Commands {
         confirm: bool,
 
         /// After writing, grow the trailing partition's filesystem to fill
-        /// the device (ext4 only). No-op when output is a regular file.
+        /// the device (ext2/3/4 and NTFS). No-op when output is a regular file.
         #[clap(long, num_args = 0)]
         extend_fs: bool,
 

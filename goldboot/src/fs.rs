@@ -2,10 +2,10 @@ use crate::gpt::ExtendedPartition;
 use anyhow::{Result, anyhow};
 use std::{
     fs::OpenOptions,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     os::unix::{fs::FileTypeExt, io::AsRawFd},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 use tracing::{info, warn};
 
@@ -38,17 +38,28 @@ pub fn is_block_device(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Read the first 4 KiB of the partition (relative to its start) and check
-/// for filesystem magic bytes. Returns `Ok(true)` for ext2/3/4 (magic
-/// `0xEF53` at offset `0x438` from the partition start).
-fn is_ext_filesystem(partition_path: &Path) -> Result<bool> {
+/// A filesystem that [`resize_partition_fs`] knows how to grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filesystem {
+    Ext,
+    Ntfs,
+}
+
+/// Read the first 2 KiB of the partition and check for filesystem magic
+/// bytes: the `"NTFS    "` OEM ID at offset 3 of the NTFS boot sector, or the
+/// ext2/3/4 superblock magic `0xEF53` at offset `0x438` (offset `0x38` within
+/// the superblock, which starts 1024 bytes into the partition).
+fn detect_filesystem(partition_path: &Path) -> Result<Option<Filesystem>> {
     let mut f = OpenOptions::new().read(true).open(partition_path)?;
-    f.seek(SeekFrom::Start(1024))?;
-    let mut sb = [0u8; 1024];
-    f.read_exact(&mut sb)?;
-    // The ext superblock magic lives at offset 0x38 within the superblock,
-    // which itself starts at byte 1024 from the partition start.
-    Ok(sb[0x38] == 0x53 && sb[0x39] == 0xEF)
+    let mut buf = [0u8; 2048];
+    f.read_exact(&mut buf)?;
+    if &buf[3..11] == b"NTFS    " {
+        Ok(Some(Filesystem::Ntfs))
+    } else if buf[0x438] == 0x53 && buf[0x439] == 0xEF {
+        Ok(Some(Filesystem::Ext))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Query the kernel's view of a block device's size in bytes via `BLKGETSIZE64`.
@@ -68,7 +79,7 @@ pub fn blkgetsize64(path: &Path) -> Result<u64> {
 /// `partx -u` which uses `BLKPG_RESIZE_PARTITION` to update individual
 /// partitions even when siblings are held open. Finally, `udevadm settle`
 /// blocks until udev finishes processing the resulting change events so the
-/// /dev node is up to date by the time `resize2fs` opens it.
+/// /dev node is up to date by the time the filesystem resize opens it.
 fn refresh_partition_table(parent: &Path) {
     let _ = Command::new("partprobe").arg(parent).status();
     match Command::new("partx").arg("-u").arg(parent).status() {
@@ -114,7 +125,7 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
     }
 
     // Sanity check: confirm the kernel actually picked up the new partition
-    // size. Without this guard, a stale kernel size silently turns resize2fs
+    // size. Without this guard, a stale kernel size silently turns the resize
     // into a no-op (the filesystem is "already" the partition size as far as
     // the kernel knows), and the disk reboots with the same small FS.
     let expected_size = (extended.new_last_lba - extended.first_lba + 1) * 512;
@@ -129,20 +140,30 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
         ));
     }
 
-    if !is_ext_filesystem(&partition_path)? {
-        warn!(
-            partition = %partition_path.display(),
-            "FS extension skipped: not an ext2/3/4 filesystem (only ext is currently supported)"
-        );
-        return Ok(());
+    match detect_filesystem(&partition_path)? {
+        Some(fs) => {
+            info!(
+                partition = %partition_path.display(),
+                size_bytes = expected_size,
+                filesystem = ?fs,
+                "Resizing filesystem to fill partition"
+            );
+            match fs {
+                Filesystem::Ext => resize_ext(&partition_path),
+                Filesystem::Ntfs => resize_ntfs(&partition_path),
+            }
+        }
+        None => {
+            warn!(
+                partition = %partition_path.display(),
+                "FS extension skipped: not an ext2/3/4 or NTFS filesystem"
+            );
+            Ok(())
+        }
     }
+}
 
-    info!(
-        partition = %partition_path.display(),
-        size_bytes = expected_size,
-        "Resizing ext filesystem to fill partition"
-    );
-
+fn resize_ext(partition_path: &Path) -> Result<()> {
     // resize2fs refuses to operate on a filesystem that hasn't been checked
     // recently. `-f -p` forces a check in preen mode (auto-fix safe errors,
     // no prompts). Exit codes 0/1/2 indicate clean or auto-corrected; 4+
@@ -150,7 +171,7 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
     let fsck = Command::new("e2fsck")
         .arg("-f")
         .arg("-p")
-        .arg(&partition_path)
+        .arg(partition_path)
         .status()?;
     let fsck_code = fsck.code().unwrap_or(-1);
     if !matches!(fsck_code, 0..=2) {
@@ -161,7 +182,7 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
         ));
     }
 
-    let status = Command::new("resize2fs").arg(&partition_path).status()?;
+    let status = Command::new("resize2fs").arg(partition_path).status()?;
     if !status.success() {
         return Err(anyhow!(
             "resize2fs {} exited with status {:?}",
@@ -170,4 +191,49 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
         ));
     }
     Ok(())
+}
+
+fn resize_ntfs(partition_path: &Path) -> Result<()> {
+    // Without a size, ntfsresize grows the filesystem to fill the partition.
+    // The first --force lets it proceed on a volume marked for a consistency
+    // check, the second skips its confirmation prompt. With stdin closed, any
+    // other prompt reads EOF and aborts instead of hanging.
+    let status = Command::new("ntfsresize")
+        .arg("--force")
+        .arg("--force")
+        .arg("--no-progress-bar")
+        .arg(partition_path)
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(anyhow!(
+            "ntfsresize {} exited with status {:?}",
+            partition_path.display(),
+            status.code()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn detect(contents: &[(usize, &[u8])]) -> Option<Filesystem> {
+        let mut buf = [0u8; 4096];
+        for (offset, bytes) in contents {
+            buf[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&buf).unwrap();
+        detect_filesystem(file.path()).unwrap()
+    }
+
+    #[test]
+    fn detects_filesystems() {
+        assert_eq!(detect(&[(3, b"NTFS    ")]), Some(Filesystem::Ntfs));
+        assert_eq!(detect(&[(0x438, &[0x53, 0xEF])]), Some(Filesystem::Ext));
+        assert_eq!(detect(&[]), None);
+    }
 }

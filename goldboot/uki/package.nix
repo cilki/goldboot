@@ -16,6 +16,9 @@
   fontconfig,
   kmod,
   iproute2,
+  util-linuxMinimal,
+  e2fsprogs,
+  ntfs3g,
   xz,
   zstd,
 }:
@@ -154,6 +157,23 @@ let
       {
         object = "${iproute2}/bin/ip";
         symlink = "/bin/ip";
+      }
+      # Growing the trailing partition's filesystem after a deploy
+      {
+        object = lib.getExe' util-linuxMinimal "partx";
+        symlink = "/bin/partx";
+      }
+      {
+        object = lib.getExe' e2fsprogs "e2fsck";
+        symlink = "/bin/e2fsck";
+      }
+      {
+        object = lib.getExe' e2fsprogs "resize2fs";
+        symlink = "/bin/resize2fs";
+      }
+      {
+        object = "${ntfs3g}/sbin/ntfsresize";
+        symlink = "/bin/ntfsresize";
       }
       {
         object = "${kmod}/bin/kmod";

@@ -634,8 +634,11 @@ impl BuildImage for Windows11 {
         if let Some(command) = debloat {
             info!("Running Win11Debloat");
             // Win11Debloat removes some apps with WinGet, which Windows only
-            // registers for a user a while after their first logon
-            ssh.run("powershell -NoProfile -Command \"Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\"")?;
+            // registers for a user a while after their first logon, and
+            // which some install media leave out entirely
+            ssh.upload(include_bytes!("winget.ps1"), "C:/Windows/Temp/goldboot-winget.ps1")?;
+            ssh.run(r"powershell -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\goldboot-winget.ps1")?;
+            ssh.run(r"del C:\Windows\Temp\goldboot-winget.ps1")?;
             ssh.run("where winget")?;
             // The log directory must exist, or the log goes to the profile
             ssh.run(&format!("mkdir {DEBLOAT_LOG_DIR} 2>nul & exit /b 0"))?;

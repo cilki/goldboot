@@ -259,7 +259,7 @@ impl Default for AppState {
 /// is purpose-built for "deploy and reboot this machine."
 ///
 /// `progress` is used to signal indeterminate-duration steps to the UI
-/// (currently just `expanding_fs` around the `resize2fs` call).
+/// (currently just `expanding_fs` around the filesystem resize).
 fn post_write_hooks(
     device_path: &Path,
     device_size: u64,
