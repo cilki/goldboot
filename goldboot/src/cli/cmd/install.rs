@@ -242,72 +242,42 @@ pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
 
 /// Build an [`EspInfo`] for the partition currently mounted at `/boot`. Used
 /// by the `install` command, which writes goldboot.efi onto the running
-/// system's ESP rather than a freshly-deployed disk.
+/// system's ESP rather than a freshly-deployed disk. The partition is found
+/// through sysfs and read from its disk's GPT, like the ESPs of deployed disks.
 fn esp_from_boot_mount() -> anyhow::Result<EspInfo> {
-    let source = {
-        let out = std::process::Command::new("findmnt")
-            .args(["--noheadings", "--output", "SOURCE", "/boot"])
-            .output()?;
-        let s = String::from_utf8(out.stdout)?.trim().to_owned();
-        if s.is_empty() {
-            anyhow::bail!("/boot is not a separate mount point");
-        }
-        s
-    };
+    use anyhow::Context;
+    use std::os::unix::fs::MetadataExt;
 
-    let (partuuid_str, part_start_lba, part_size_bytes) = parse_lsblk(&source)?;
-    let partition_guid = partuuid_str.parse::<uuid::Uuid>()?;
-    let partition_number: u32 = source
-        .trim_start_matches(|c: char| !c.is_ascii_digit())
-        .parse()
-        .unwrap_or(1);
-
-    Ok(EspInfo {
-        partition_number,
-        partition_start_lba: part_start_lba,
-        // lsblk SIZE is in bytes (because --bytes); EFI HARD_DRIVE wants LBAs.
-        partition_size_lba: part_size_bytes / 512,
-        partition_guid,
-    })
-}
-
-/// Run `lsblk --pairs` on `device` and return `(partuuid, start_lba, size_bytes)`.
-///
-/// `lsblk START` is always reported in 512-byte sectors; `SIZE` is in bytes
-/// because we pass `--bytes`. Callers must convert size to LBAs themselves if
-/// they need consistent units.
-fn parse_lsblk(device: &str) -> anyhow::Result<(String, u64, u64)> {
-    let out = std::process::Command::new("lsblk")
-        .args([
-            "--noheadings",
-            "--output",
-            "PARTUUID,START,SIZE",
-            "--bytes",
-            "--pairs",
-            device,
-        ])
-        .output()?;
-    let text = String::from_utf8(out.stdout)?;
-
-    let mut partuuid = String::new();
-    let mut start: u64 = 0;
-    let mut size: u64 = 0;
-
-    for token in text.split_whitespace() {
-        if let Some(v) = token.strip_prefix("PARTUUID=") {
-            partuuid = v.trim_matches('"').to_owned();
-        } else if let Some(v) = token.strip_prefix("START=") {
-            start = v.trim_matches('"').parse().unwrap_or(0);
-        } else if let Some(v) = token.strip_prefix("SIZE=") {
-            size = v.trim_matches('"').parse().unwrap_or(0);
-        }
+    let dev = std::fs::metadata("/boot")?.dev();
+    if dev == std::fs::metadata("/")?.dev() {
+        anyhow::bail!("/boot is not a separate mount point");
     }
 
-    if partuuid.is_empty() {
-        anyhow::bail!("Could not determine PARTUUID for {device}");
-    }
+    // A partition's sysfs directory sits in its disk's
+    let part = std::fs::canonicalize(format!(
+        "/sys/dev/block/{}:{}",
+        libc::major(dev),
+        libc::minor(dev)
+    ))
+    .context("/boot is not on a block device")?;
+    let number: u32 = std::fs::read_to_string(part.join("partition"))
+        .context("/boot is not on a disk partition")?
+        .trim()
+        .parse()?;
+    let disk = Path::new("/dev").join(
+        part.parent()
+            .and_then(Path::file_name)
+            .context("/boot's partition has no disk")?,
+    );
 
-    Ok((partuuid, start, size))
+    let gpt = crate::gpt::read_gpt(&mut std::fs::File::open(&disk)?)?
+        .with_context(|| format!("{} has no GPT", disk.display()))?;
+    let entry = gpt
+        .entries
+        .iter()
+        .find(|e| e.index == number)
+        .with_context(|| format!("{} has no partition {number}", disk.display()))?;
+    Ok(entry.into())
 }
 
 /// Return true if `path` is a mount point whose filesystem type is `vfat`.
