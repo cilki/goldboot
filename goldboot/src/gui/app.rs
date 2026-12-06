@@ -12,7 +12,8 @@ use super::{
 use crate::registry::{
     Client,
     protocol::{
-        BuildPhase, BuildStatus, PowerAction, RegistryImageEntry, TestVmState, TestVmStatus,
+        BuildPhase, BuildState, BuildStatus, PowerAction, RegistryImageEntry, TestVmState,
+        TestVmStatus,
     },
 };
 use slint::{
@@ -699,16 +700,26 @@ impl Controller {
                         self.state.registry_images = snapshot.images;
                         self.builds = snapshot.builds;
                         self.vms = snapshot.vms;
-                        self.build_screens = snapshot
+                        let mut build_screens: HashMap<_, _> = snapshot
                             .build_screens
                             .into_iter()
                             .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
                             .collect();
+                        // Keep showing the last screen of the build on show
+                        // after its VM shuts down
+                        if let Some(SelectedImage::Build { id, .. }) = &self.state.selected_image
+                            && !build_screens.contains_key(id)
+                            && let Some(screen) = self.build_screens.remove(id)
+                        {
+                            build_screens.insert(id.clone(), screen);
+                        }
+                        self.build_screens = build_screens;
                         self.vm_screens = snapshot
                             .vm_screens
                             .into_iter()
                             .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
                             .collect();
+                        self.follow_build();
                         self.open_pending_console();
                     }
                     Err(e) => self.registry_error = Some(e),
@@ -819,6 +830,10 @@ impl Controller {
 
         // Only fetch the screens that are on show
         let show_builds = self.page == Page::Images;
+        let show_build = match (&self.page, &self.state.selected_image) {
+            (Page::Image, Some(SelectedImage::Build { id, .. })) => Some(id.clone()),
+            _ => None,
+        };
         let show_vms = match (&self.page, &self.state.selected_image) {
             (Page::Image, Some(SelectedImage::Registry { name, tag, .. })) => {
                 Some((name.clone(), tag.clone()))
@@ -827,21 +842,23 @@ impl Controller {
         };
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<Snapshot> {
-                let images = client.list_images()?;
+                // Builds first: a build is stored in the library before it
+                // succeeds, so the images listed after it include its image
                 let builds = client.list_builds()?;
+                let images = client.list_images()?;
                 // Registries from before test VMs have none
                 let vms = client.list_vms().unwrap_or_default();
 
                 let mut build_screens = HashMap::new();
-                if show_builds {
-                    for build in builds.iter().filter(|b| b.state.is_active()) {
-                        if let Some(pixels) = client
-                            .screenshot(&build.id, None)
-                            .ok()
-                            .and_then(|s| display::decode_screenshot(&s.png))
-                        {
-                            build_screens.insert(build.id.clone(), pixels);
-                        }
+                for build in builds.iter().filter(|b| {
+                    b.state.is_active() && (show_builds || show_build.as_ref() == Some(&b.id))
+                }) {
+                    if let Some(pixels) = client
+                        .screenshot(&build.id, None)
+                        .ok()
+                        .and_then(|s| display::decode_screenshot(&s.png))
+                    {
+                        build_screens.insert(build.id.clone(), pixels);
                     }
                 }
                 let mut vm_screens = HashMap::new();
@@ -1346,7 +1363,15 @@ impl Controller {
                 name,
                 tag,
             }),
-            Row::Build(_) => {}
+            Row::Build(id) => {
+                if let Some(build) = self.builds.iter().find(|b| b.id == id) {
+                    self.show_image(SelectedImage::Build {
+                        id,
+                        name: build.name.clone(),
+                        tag: build.tag.clone(),
+                    });
+                }
+            }
             Row::Deploy => {
                 if cfg!(feature = "uki") || self.is_root {
                     self.show_devices();
@@ -1398,6 +1423,49 @@ impl Controller {
         self.refresh();
     }
 
+    /// The build being shown, if an image still being built is selected and
+    /// the registry still reports its build.
+    fn selected_build(&self) -> Option<&BuildStatus> {
+        let Some(SelectedImage::Build { id, .. }) = &self.state.selected_image else {
+            return None;
+        };
+        self.builds.iter().find(|b| &b.id == id)
+    }
+
+    /// Show the image a selected build made once it's in the library.
+    fn follow_build(&mut self) {
+        let Some(SelectedImage::Build { id, name, tag }) = self.state.selected_image.clone() else {
+            return;
+        };
+        let succeeded = self.selected_build().map(|b| b.state) == Some(BuildState::Succeeded);
+        let stored = self
+            .state
+            .registry_images
+            .iter()
+            .any(|e| e.name == name && e.tag == tag);
+        if !succeeded || !stored {
+            return;
+        }
+        info!(build = %id, image = %format!("{name}:{tag}"), "Build finished; showing its image");
+        let row = Row::Registry {
+            name: name.clone(),
+            tag: tag.clone(),
+        };
+        if self.image_row == Some(Row::Build(id)) {
+            self.image_row = Some(row);
+        }
+        let image = SelectedImage::Registry {
+            host: self.address.clone(),
+            name,
+            tag,
+        };
+        if self.page == Page::Image {
+            self.show_image(image);
+        } else {
+            self.state.selected_image = Some(image);
+        }
+    }
+
     /// Load the screen an image was built with, in the background.
     fn load_screenshot(&mut self, image: &SelectedImage) {
         if self
@@ -1434,6 +1502,8 @@ impl Controller {
                 let (name, tag) = (name.clone(), tag.clone());
                 Box::new(move || client.image_screenshot(&name, &tag))
             }
+            // Its VM's screen comes with each refresh
+            SelectedImage::Build { .. } => return,
         };
         let image = image.clone();
         std::thread::spawn(move || {
@@ -1633,7 +1703,6 @@ impl Controller {
                         ListItem {
                             tag: format::build_state(build).into(),
                             subtitle: format::build_detail(build).into(),
-                            enabled: false,
                             has_thumbnail: screen.is_some(),
                             thumbnail: screen.cloned().unwrap_or_default(),
                             spinner: screen.is_none(),
@@ -1683,6 +1752,24 @@ impl Controller {
                 }
             }
             Page::Image => {
+                if matches!(self.state.selected_image, Some(SelectedImage::Build { .. })) {
+                    let why = match self.selected_build().map(|b| b.state) {
+                        Some(BuildState::Failed) => "Unavailable: the build failed",
+                        None => "Unavailable: the registry no longer reports this build",
+                        _ => "Available once the build finishes",
+                    };
+                    for (row, title) in [(Row::Deploy, "Deploy"), (Row::Test, "Test in a VM")] {
+                        rows.push((
+                            row,
+                            ListItem {
+                                subtitle: why.into(),
+                                enabled: false,
+                                ..item(title)
+                            },
+                        ));
+                    }
+                    return rows;
+                }
                 rows.push((
                     Row::Deploy,
                     ListItem {
@@ -1808,6 +1895,12 @@ impl Controller {
                 }
                 hotkeys
             }
+            // Nothing can be done with an image still being built
+            Page::Image
+                if matches!(self.state.selected_image, Some(SelectedImage::Build { .. })) =>
+            {
+                vec![hotkey("Esc", "Back", "back")]
+            }
             Page::Image => {
                 let mut hotkeys = vec![
                     hotkey("Esc", "Back", "back"),
@@ -1885,6 +1978,19 @@ impl Controller {
                 };
                 ("First, choose an image".into(), status, error)
             }
+            Page::Image => {
+                let prompt = match &self.state.selected_image {
+                    Some(SelectedImage::Build { .. }) => match self.selected_build() {
+                        Some(build) if build.state == BuildState::Failed => {
+                            "This image failed to build"
+                        }
+                        Some(_) => "This image is still being built",
+                        None => "The registry no longer reports this build",
+                    },
+                    _ => "What do you want to do with this image?",
+                };
+                (prompt.into(), String::new(), false)
+            }
             Page::Devices => (
                 "Now choose a device below to OVERWRITE".into(),
                 String::new(),
@@ -1949,6 +2055,22 @@ impl Controller {
                     entry.map(|e| e.os.clone()).unwrap_or_default(),
                     rows,
                 )
+            }
+            Some(SelectedImage::Build { id, name, tag }) => {
+                let mut rows = vec![info("Source", format!("build · {}", self.address))];
+                if let Some(build) = self.selected_build() {
+                    rows.push(info("State", format::build_state(build)));
+                    let detail = format::build_detail(build);
+                    if !detail.is_empty() {
+                        rows.push(info("Status", detail));
+                    }
+                    if let Some(progress) = build.progress {
+                        rows.push(info("Progress", format!("{progress}%")));
+                    }
+                    rows.push(info("Started", format::timestamp(build.created)));
+                }
+                rows.push(info("Build ID", id.chars().take(12).collect::<String>()));
+                (format!("{name}:{tag}"), Vec::new(), rows)
             }
             None => ("No image selected".into(), Vec::new(), Vec::new()),
         }
@@ -2105,11 +2227,15 @@ impl Controller {
             app.set_image_heading(heading.into());
             app.set_image_icons(icons(os));
             update(&self.models.image_info, rows);
-            let screenshot = self
-                .screenshot
-                .as_ref()
-                .filter(|(image, _)| self.state.selected_image.as_ref() == Some(image))
-                .and_then(|(_, screenshot)| screenshot.clone());
+            let screenshot = match &self.state.selected_image {
+                // The build's VM screen, as of the last refresh
+                Some(SelectedImage::Build { id, .. }) => self.build_screens.get(id).cloned(),
+                selected => self
+                    .screenshot
+                    .as_ref()
+                    .filter(|(image, _)| selected.as_ref() == Some(image))
+                    .and_then(|(_, screenshot)| screenshot.clone()),
+            };
             app.set_image_has_screenshot(screenshot.is_some());
             app.set_image_screenshot(screenshot.unwrap_or_default());
         }

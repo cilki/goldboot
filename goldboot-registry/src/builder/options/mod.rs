@@ -12,4 +12,6 @@ pub mod product_key;
 pub mod root_password;
 pub mod timezone;
 pub mod unix_users;
+pub mod vm;
+pub mod windows_ssh_server;
 pub mod windows_users;

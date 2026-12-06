@@ -1,3 +1,4 @@
+use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -28,6 +29,15 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 #[serde(default)]
 pub struct AlpineLinux {
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[serde(default)]
+    pub memory: Memory,
+
     pub edition: AlpineEdition,
     #[serde(default)]
     pub hostname: Hostname,

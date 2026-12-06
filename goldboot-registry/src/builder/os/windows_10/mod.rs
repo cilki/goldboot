@@ -10,8 +10,15 @@ use crate::{
     builder::{
         Builder,
         options::{
-            arch::Arch, hostname::Hostname, iso::Iso, locale::Locale, minimum_size::MinimumSize,
-            product_key, timezone::Timezone, windows_users::WindowsUsers,
+            arch::Arch,
+            hostname::Hostname,
+            iso::Iso,
+            locale::Locale,
+            minimum_size::MinimumSize,
+            product_key,
+            timezone::Timezone,
+            vm::{Cpus, Memory},
+            windows_users::WindowsUsers,
         },
         qemu::{OsCategory, QemuBuilder},
         unattend::*,
@@ -30,6 +37,16 @@ use super::{BuildImage, BuildOutput};
 pub struct Windows10 {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[default(Memory::windows())]
+    #[serde(default = "Memory::windows")]
+    pub memory: Memory,
+
     #[serde(default)]
     pub hostname: Hostname,
 

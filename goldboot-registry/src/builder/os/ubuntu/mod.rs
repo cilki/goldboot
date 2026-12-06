@@ -1,3 +1,4 @@
+use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,15 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 pub struct Ubuntu {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[serde(default)]
+    pub memory: Memory,
+
     pub release: UbuntuRelease,
     #[serde(default)]
     pub hostname: Hostname,

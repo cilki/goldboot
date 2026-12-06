@@ -1,4 +1,7 @@
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::{
+    options::windows_ssh_server::authorized_key_error,
+    prompt::{Prompt, Prompter},
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -26,6 +29,10 @@ pub struct WindowsUser {
     #[serde(default)]
     #[default(false)]
     pub administrator: bool,
+    /// Public keys that log in as this user through `ssh_server`, as
+    /// `ssh-keygen` writes them (e.g. "ssh-ed25519 AAAA… me@laptop")
+    #[serde(default)]
+    pub authorized_keys: Vec<String>,
 }
 
 impl WindowsUser {
@@ -77,6 +84,17 @@ impl Validate for WindowsUsers {
             if let Some(message) = user.username_error() {
                 errors.add("users", ValidationError::new("username").with_message(message.into()));
             }
+            for message in user
+                .authorized_keys
+                .iter()
+                .filter_map(|key| authorized_key_error(key))
+            {
+                errors.add(
+                    "users",
+                    ValidationError::new("authorized_keys")
+                        .with_message(format!("{} (user '{}')", message, user.username).into()),
+                );
+            }
             // Windows user names are case-insensitive
             if self.0[..i]
                 .iter()
@@ -114,6 +132,7 @@ impl Prompt for WindowsUsers {
                 username,
                 password,
                 administrator,
+                ..Default::default()
             });
             self.validate()?;
         }
@@ -165,5 +184,17 @@ mod tests {
     #[test]
     fn duplicate_usernames() {
         assert!(users(&["admin", "Admin"]).validate().is_err());
+    }
+
+    #[test]
+    fn authorized_keys_are_checked() {
+        let mut users = users(&["admin"]);
+        users.0[0].authorized_keys = vec![
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3TMDMrcY9ctFDJtl7+a3TzgTxQsvR"
+                .into(),
+        ];
+        assert!(users.validate().is_ok());
+        users.0[0].authorized_keys.push("not a key".into());
+        assert!(users.validate().is_err());
     }
 }

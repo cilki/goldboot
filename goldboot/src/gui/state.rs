@@ -19,6 +19,13 @@ pub enum SelectedImage {
         name: String,
         tag: String,
     },
+    /// An image the registry is still building, by build id. Nothing can be
+    /// done with it until the build finishes.
+    Build {
+        id: String,
+        name: String,
+        tag: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -432,6 +439,7 @@ impl AppState {
                 .iter()
                 .find(|e| &e.name == name && &e.tag == tag)
                 .map(|e| e.size),
+            SelectedImage::Build { .. } => None,
         }
     }
 
@@ -443,7 +451,9 @@ impl AppState {
                 .iter()
                 .find(|i| &i.id == id)
                 .map(|i| i.primary_header.name_str()),
-            SelectedImage::Registry { name, tag, .. } => Some(format!("{name}:{tag}")),
+            SelectedImage::Registry { name, tag, .. } | SelectedImage::Build { name, tag, .. } => {
+                Some(format!("{name}:{tag}"))
+            }
         }
     }
 
@@ -465,6 +475,7 @@ impl AppState {
         match self.selected_image.clone().ok_or("No image selected")? {
             SelectedImage::Local(id) => self.start_local_write(&id),
             SelectedImage::Registry { host: _, name, tag } => self.start_stream_write(&name, &tag),
+            SelectedImage::Build { .. } => Err("The image is still being built".to_string()),
         }
     }
 
@@ -586,6 +597,9 @@ impl AppState {
             SelectedImage::Registry { .. } => {
                 return Err("Verify is not supported for registry-streamed images".to_string());
             }
+            SelectedImage::Build { .. } => {
+                return Err("The image is still being built".to_string());
+            }
         };
         let device_path = self
             .selected_device
@@ -647,6 +661,9 @@ impl AppState {
             SelectedImage::Local(id) => id,
             SelectedImage::Registry { .. } => {
                 return Err("Verify-only is not supported for registry images yet".to_string());
+            }
+            SelectedImage::Build { .. } => {
+                return Err("The image is still being built".to_string());
             }
         };
         let device_path = self

@@ -56,6 +56,7 @@ export component ListPage inherits VerticalLayout {
 // An image, and what can be done with it: deploy it, or try it in a VM.
 export component ImagePage inherits VerticalLayout {
     in property <string> version;
+    in property <string> prompt;
     in property <string> heading;
     in property <[string]> icons;
     in property <[InfoRow]> info;
@@ -70,7 +71,7 @@ export component ImagePage inherits VerticalLayout {
         version: root.version;
     }
     Prompt {
-        text: "What do you want to do with this image?";
+        text: root.prompt;
     }
     HorizontalLayout {
         alignment: center;

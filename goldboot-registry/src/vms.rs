@@ -12,6 +12,7 @@ use crate::{
         find_open_port,
         ovmf::{self, Firmware},
         qemu::{self, Hardware, OsCategory, QemuArgs},
+        resources::VmResources,
         vnc::{self, VncScreenshot},
     },
     builds::{BuildManager, catch_panic, push_forgetting_oldest, unix_now},
@@ -560,6 +561,8 @@ impl VmManager {
             disk: &overlay,
             vnc_port,
             qmp_socket: &qmp_socket,
+            // Images don't record the CPUs and memory they were built with
+            resources: VmResources::default_for(os_category).fit_host(),
         });
         args.name = format!("goldboot-{}", vm.id);
         args.add_tablet();

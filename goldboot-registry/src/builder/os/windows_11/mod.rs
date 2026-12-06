@@ -18,10 +18,13 @@ use crate::{
             packages::Packages,
             product_key,
             timezone::Timezone,
+            vm::{Cpus, Memory},
+            windows_ssh_server::WindowsSshServer,
             windows_users::{WindowsUser, WindowsUsers},
         },
         prompt::{Prompt, Prompter, select_from},
-        qemu::{Accel, OsCategory, QemuBuilder, WINDOWS_SSH_READY, WINDOWS_START_SSH},
+        qemu::{Accel, OsCategory, QemuBuilder, SSHDOG_PORT, WINDOWS_SSH_READY, WINDOWS_START_SSH},
+        ssh::SshConnection,
         unattend::*,
         vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,
     },
@@ -42,6 +45,15 @@ pub struct Windows11 {
 
     #[default(MinimumSize("64G".to_string()))]
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[default(Memory::windows())]
+    #[serde(default = "Memory::windows")]
+    pub memory: Memory,
 
     #[serde(default)]
     pub hostname: Hostname,
@@ -65,8 +77,13 @@ pub struct Windows11 {
         username: "admin".to_string(),
         password: "admin".to_string(),
         administrator: true,
+        authorized_keys: Vec::new(),
     }]))]
     pub users: WindowsUsers,
+
+    /// Install an SSH server that starts with Windows, which users log in to
+    /// with their `authorized_keys`
+    pub ssh_server: Option<WindowsSshServer>,
 
     /// Windows product key. Leave unset to install with the edition's
     /// generic key, which doesn't activate Windows.
@@ -271,6 +288,60 @@ fn chocolatey_commands(packages: &Packages) -> Result<Vec<String>> {
     ])
 }
 
+/// Where Windows installs the OpenSSH Server.
+const SSHD: &str = r"C:\Windows\System32\OpenSSH\sshd.exe";
+
+/// Install Windows' own OpenSSH Server and set it up to start with Windows.
+fn install_ssh_server(
+    ssh: &mut SshConnection,
+    server: &WindowsSshServer,
+    users: &WindowsUsers,
+) -> Result<()> {
+    // A Feature on Demand, which comes from Windows Update
+    ssh.run(
+        "powershell -NoProfile -Command \"$ErrorActionPreference = 'Stop'; \
+         $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1; \
+         if (-not $c) { throw 'Windows does not offer the OpenSSH Server' }; \
+         if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }; \
+         if ((Get-WindowsCapability -Online -Name $c.Name).State -ne 'Installed') { throw 'The OpenSSH Server did not install; is Windows Update reachable?' }\"",
+    )?;
+
+    ssh.upload(
+        server.setup_script(users).as_bytes(),
+        "C:/Windows/Temp/goldboot-sshd.ps1",
+    )?;
+    ssh.run(
+        r"powershell -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Temp\goldboot-sshd.ps1",
+    )?;
+    ssh.run(r"del C:\Windows\Temp\goldboot-sshd.ps1")?;
+
+    // Starting it once checks the configuration
+    if ssh.exec("net start sshd")? != 0 {
+        // Its own check says what's wrong
+        ssh.exec(&format!("{SSHD} -t"))?;
+        bail!("The SSH server didn't start; see its configuration check above");
+    }
+    // The build's own SSH server holds that port until the build is done
+    if server.port != SSHDOG_PORT {
+        ssh.run(&format!(
+            "powershell -NoProfile -Command \"foreach ($i in 1..10) {{ \
+             if (Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue) {{ exit 0 }}; \
+             Start-Sleep 1 }}; exit 1\"",
+            port = server.port
+        ))
+        .with_context(|| format!("The SSH server isn't listening on port {}", server.port))?;
+    }
+    ssh.run("net stop sshd")?;
+
+    // It made host keys when it started. Every machine deployed from the
+    // image makes its own instead when sshd first starts there.
+    ssh.run(
+        r"del /f /q C:\ProgramData\ssh\ssh_host_* & if exist C:\ProgramData\ssh\ssh_host_* (exit /b 1) else (exit /b 0)",
+    )
+    .context("Failed to delete the SSH server's host keys")?;
+    Ok(())
+}
+
 /// Quote a string for PowerShell in a command run from a batch file, where %
 /// starts a variable.
 fn powershell_string(value: &str) -> String {
@@ -309,6 +380,18 @@ impl Windows11 {
                     "User '{}' can't have the same name as the computer",
                     user.username
                 );
+            }
+        }
+
+        match &self.ssh_server {
+            Some(server) => server.check(&self.users)?,
+            None => {
+                if let Some(user) = self.users.0.iter().find(|u| !u.authorized_keys.is_empty()) {
+                    bail!(
+                        "User '{}' has authorized_keys, but there's no ssh_server to use them",
+                        user.username
+                    );
+                }
             }
         }
         Ok(())
@@ -681,6 +764,11 @@ impl BuildImage for Windows11 {
             }
         }
 
+        if let Some(server) = &self.ssh_server {
+            info!("Installing the SSH server");
+            install_ssh_server(&mut ssh, server, &self.users)?;
+        }
+
         info!("Finishing the installation");
         for command in [
             // The build's own access
@@ -858,6 +946,84 @@ mod tests {
     }
 
     #[test]
+    fn vm_resources() -> Result<()> {
+        use crate::builder::os::OsTrait;
+        use crate::builder::resources::VmResources;
+
+        // Windows gets more memory than the generic default, even when the
+        // config leaves it out
+        let windows = parse(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                iso: Iso(url: "file:///Win11.iso"),
+                users: WindowsUsers([WindowsUser(username: "user", password: "pass", administrator: true)]),
+            )"#,
+        )?;
+        assert_eq!(
+            windows.os_resources()?,
+            VmResources {
+                cpus: 4,
+                memory_mib: 8192
+            }
+        );
+        assert_eq!(Windows11::default().os_resources()?.memory_mib, 8192);
+
+        let windows = parse(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                cpus: Cpus(8),
+                memory: Memory("16G"),
+                iso: Iso(url: "file:///Win11.iso"),
+                users: WindowsUsers([WindowsUser(username: "user", password: "pass", administrator: true)]),
+            )"#,
+        )?;
+        assert_eq!(
+            windows.os_resources()?,
+            VmResources {
+                cpus: 8,
+                memory_mib: 16384
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_server() -> Result<()> {
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3TMDMrcY9ctFDJtl7+a3TzgTxQsvR";
+        let users = format!(
+            r#"users: WindowsUsers([
+                WindowsUser(username: "user", password: "pass", administrator: true, authorized_keys: ["{KEY}"]),
+            ]),"#
+        );
+
+        let windows = parse(&format!(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                iso: Iso(url: "file:///Win11.iso"),
+                {users}
+                ssh_server: WindowsSshServer(port: 2200, default_shell: PowerShell),
+            )"#
+        ))?;
+        windows.validate_users()?;
+        let server = windows.ssh_server.as_ref().unwrap();
+        assert_eq!(server.port, 2200);
+        assert!(!server.password_authentication);
+        assert_eq!(windows.users.0[0].authorized_keys, [KEY]);
+
+        // Keys nobody could use
+        let windows = parse(&format!(
+            r#"Windows11(
+                minimum_size: MinimumSize("64G"),
+                iso: Iso(url: "file:///Win11.iso"),
+                {users}
+            )"#
+        ))?;
+        assert!(windows.validate_users().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn users_are_required() {
         let error = parse(
             r#"Windows11(
@@ -876,6 +1042,7 @@ mod tests {
             username: username.to_string(),
             password: "pass".to_string(),
             administrator,
+            ..Default::default()
         };
         let windows = |users| Windows11 {
             users: WindowsUsers(users),

@@ -34,6 +34,9 @@ is given (`builder/prompt.rs`) rather than touching the terminal.
    `Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt`.
 3. Use shared option types from `builder::options` where applicable (hostname,
    locale, timezone, ntp, packages, unix_users, root_password, iso, size, arch).
+   Give it `cpus: Cpus` and `memory: Memory` (`options::vm`) for the size of
+   its build VM; the registry reduces them to what its machine can spare
+   (`builder::resources`).
 4. Implement `BuildImage` with a `build()` method. We need to manipulate the VM
    until we get to a shell so we can finish the install via SSH. To wait for
    given text, prefer `wait_text_serial!` when the guest can direct output to
@@ -118,7 +121,7 @@ a pattern that never matches fails instead of hanging.
 ### Windows guests
 
 Windows has no virtio drivers, so `OsCategory::Windows` VMs get an e1000e NIC
-and an NVMe disk (and 8G of memory instead of 4G), and files reach the guest on USB drives
+and an NVMe disk, and files reach the guest on USB drives
 (`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
 `prepare_ssh()` puts sshdog and `goldboot\start.cmd` on a USB drive; run
 `WINDOWS_START_SSH` at the first logon (see `windows_11`) and wait for
@@ -126,6 +129,12 @@ and an NVMe disk (and 8G of memory instead of 4G), and files reach the guest on 
 over SSH run in `cmd.exe` through a temporary batch file, so they can contain
 double quotes. The unattend types live in
 `goldboot-registry/src/builder/unattend.rs`.
+
+sshdog only serves the build. An image's own SSH server is `ssh_server`
+(`options::windows_ssh_server`): Windows' OpenSSH Server feature, with each
+user's `authorized_keys` in `C:\ProgramData\ssh\authorized_keys\<user>` (a
+user's profile doesn't exist yet at build time). The build deletes the host
+keys sshd made, so each deployed machine makes its own.
 
 ## Firmware
 
@@ -195,3 +204,8 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   `--clean` to get past it. Possible causes to rule out: the TPM state lives in
   a fresh temp directory on each run and isn't part of the checkpoint, and the
   guest's network or clock after `loadvm`.
+- `windows_11` `ssh_server` hasn't been through a real build yet. Check that
+  Windows' sshd expands `%u` in `AuthorizedKeysFile` (log in with a key as an
+  administrator and as a normal user on a deployed image), and that it makes
+  new host keys on first start. If `%u` doesn't work, fall back to
+  `administrators_authorized_keys` for administrators.

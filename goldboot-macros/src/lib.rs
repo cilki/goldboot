@@ -142,6 +142,8 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
     };
     let has_arch_field = has_named_field("arch");
     let has_minimum_size_field = has_named_field("minimum_size");
+    let has_cpus_field = has_named_field("cpus");
+    let has_memory_field = has_named_field("memory");
     let has_pre_steps_field = has_named_field("pre_steps");
     let has_post_steps_field = has_named_field("post_steps");
 
@@ -181,6 +183,22 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             fn os_minimum_size(&self) -> u64 {
                 0
             }
+        }
+    };
+
+    let cpus = if has_cpus_field {
+        quote! { &self.cpus }
+    } else {
+        quote! { &crate::builder::options::vm::Cpus::default() }
+    };
+    let memory = if has_memory_field {
+        quote! { &self.memory }
+    } else {
+        quote! { &crate::builder::options::vm::Memory::default() }
+    };
+    let os_resources_impl = quote! {
+        fn os_resources(&self) -> anyhow::Result<crate::builder::resources::VmResources> {
+            crate::builder::resources::VmResources::requested(#cpus, #memory)
         }
     };
 
@@ -229,6 +247,8 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             #os_arch_impl
 
             #os_minimum_size_impl
+
+            #os_resources_impl
 
             #pre_steps_impl
 

@@ -1,3 +1,4 @@
+use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::{Context, Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,14 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
 pub struct Nix {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[serde(default)]
+    pub memory: Memory,
 
     /// Path to configuration.nix to install. It should import
     /// `./hardware-configuration.nix`, which `nixos-generate-config` writes

@@ -11,6 +11,7 @@ use crate::builder::options::partition_layout::PartitionLayout;
 use crate::builder::options::root_password::RootPassword;
 use crate::builder::options::timezone::Timezone;
 use crate::builder::options::unix_users::UnixUsers;
+use crate::builder::options::vm::{Cpus, Memory};
 use crate::builder::os::arch_linux::archinstall::ArchinstallConfig;
 use crate::builder::os::arch_linux::archinstall::ArchinstallCredentials;
 use crate::builder::prompt::{Prompt, Prompter};
@@ -64,6 +65,15 @@ pub struct ArchLinux {
     #[serde(default)]
     pub arch: Arch,
     pub minimum_size: MinimumSize,
+
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
+
+    /// Memory of the VM that builds the image
+    #[serde(default)]
+    pub memory: Memory,
+
     #[serde(default)]
     pub hostname: Hostname,
     pub mirrorlist: Option<ArchLinuxMirrorlist>,

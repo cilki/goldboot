@@ -39,6 +39,8 @@ pub trait OsTrait: BuildImage + Prompt + Send + Sync {
         false
     }
     fn os_minimum_size(&self) -> u64;
+    /// CPUs and memory the element's VM asks for (its `cpus` and `memory`)
+    fn os_resources(&self) -> Result<crate::builder::resources::VmResources>;
     fn os_arch(&self) -> ImageArch;
     /// Pre-steps declared on this OS element. These run on the host before the
     /// VM boots (e.g. rendering templated config files).

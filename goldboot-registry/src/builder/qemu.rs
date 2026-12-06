@@ -31,7 +31,7 @@ use std::{
 use strum::Display;
 use tracing::{debug, info, trace, warn};
 
-use super::{options::iso::Iso, sources::SourceCache};
+use super::{options::iso::Iso, resources::VmResources, sources::SourceCache};
 
 #[derive(Display, Clone, Copy)]
 pub enum OsCategory {
@@ -121,7 +121,7 @@ pub const WINDOWS_SSH_READY: &str = "goldboot: ssh ready";
 
 /// Port sshdog listens on inside the guest. It's fixed so a VM resumed from
 /// a checkpoint is still reachable; only the host side of the forward varies.
-const SSHDOG_PORT: u16 = 2222;
+pub const SSHDOG_PORT: u16 = 2222;
 
 /// Wraps a qemu process and provides easy access to VNC and SSH.
 pub struct QemuProcess {
@@ -334,6 +334,7 @@ pub struct Hardware<'a> {
     pub disk: &'a Path,
     pub vnc_port: u16,
     pub qmp_socket: &'a Path,
+    pub resources: VmResources,
 }
 
 impl QemuArgs {
@@ -431,15 +432,15 @@ impl QemuArgs {
             global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
             machine: format!("type={machine},accel={}", hardware.accel),
 
-            memory: String::from(match hardware.os_category {
-                OsCategory::Windows => "8G",
-                _ => "4G",
-            }),
+            memory: format!("{}M", hardware.resources.memory_mib),
             name: String::from("goldboot"),
             netdev: vec!["user,id=user.0".into()],
             serial: vec![],
             smbios: None,
-            smp: String::from("4,sockets=1,cores=4,threads=1"),
+            smp: format!(
+                "{cpus},sockets=1,cores={cpus},threads=1",
+                cpus = hardware.resources.cpus
+            ),
             usbdevice: vec![],
             vnc: vec![format!("127.0.0.1:{}", hardware.vnc_port % 5900)],
             vga: String::from(vga),
@@ -535,6 +536,7 @@ impl QemuBuilder {
             disk: &worker.qcow_path,
             vnc_port: worker.vnc_port,
             qmp_socket: &qmp_socket,
+            resources: worker.resources,
         });
         args.loadvm = worker.resume_from.clone();
         args.boot = String::from("once=d");
@@ -911,5 +913,66 @@ impl QemuBuilder {
             qmp_socket: self.qmp_socket,
             cpu_logger_stop,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(os_category: OsCategory, resources: VmResources) -> Vec<String> {
+        let firmware = Firmware {
+            code: PathBuf::from("/fw/OVMF.fd"),
+            vars_template: None,
+        };
+        QemuArgs::new(Hardware {
+            arch: ImageArch::Amd64,
+            accel: Accel::Tcg,
+            os_category,
+            firmware: &firmware,
+            vars_path: None,
+            disk: Path::new("/disk.qcow2"),
+            vnc_port: 5901,
+            qmp_socket: Path::new("/qmp.sock"),
+            resources,
+        })
+        .into()
+    }
+
+    /// The value given to a flag.
+    fn flag<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|pair| pair[0] == name)
+            .map(|pair| pair[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn cpus_and_memory() {
+        let args = args(
+            OsCategory::Linux,
+            VmResources {
+                cpus: 6,
+                memory_mib: 6144,
+            },
+        );
+        assert_eq!(flag(&args, "-m"), ["6144M"]);
+        assert_eq!(flag(&args, "-smp"), ["6,sockets=1,cores=6,threads=1"]);
+    }
+
+    #[test]
+    fn windows_disk_is_nvme() {
+        let resources = VmResources::default_for(OsCategory::Windows);
+        let windows = args(OsCategory::Windows, resources);
+        assert!(flag(&windows, "-drive")[0].contains("if=none,id=disk0"));
+        assert!(flag(&windows, "-device").contains(&"nvme,drive=disk0,serial=goldboot"));
+
+        let linux = args(OsCategory::Linux, resources);
+        assert!(flag(&linux, "-drive")[0].contains("if=virtio"));
+        assert!(
+            !flag(&linux, "-device")
+                .iter()
+                .any(|d| d.starts_with("nvme"))
+        );
     }
 }

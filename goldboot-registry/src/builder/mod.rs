@@ -1,5 +1,6 @@
 use self::ovmf::Firmware;
-use self::qemu::{Accel, detect_accel};
+use self::qemu::{Accel, OsCategory, detect_accel};
+use self::resources::VmResources;
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
 use crate::isos::IsoLibrary;
@@ -27,6 +28,7 @@ pub mod os;
 pub mod ovmf;
 pub mod prompt;
 pub mod qemu;
+pub mod resources;
 pub mod serial;
 pub mod session;
 pub mod sources;
@@ -116,6 +118,10 @@ pub struct Builder {
 
     pub qcow: Option<Qcow3>,
 
+    /// CPUs and memory of the element's VM: what it asks for, reduced to
+    /// what this machine can give
+    pub resources: VmResources,
+
     /// Checkpoint the element's VM resumes from, with its memory and devices
     /// as well as its disk
     pub resume_from: Option<String>,
@@ -148,6 +154,7 @@ impl Builder {
             accel: detect_accel(),
             end_time: None,
             qcow: None,
+            resources: VmResources::default_for(OsCategory::Linux),
             resume_from: None,
             qcow_path: element_qcow_path(&work_dir, &name, 0),
             ssh_dir: element_ssh_dir(&work_dir, &name, 0),
@@ -262,9 +269,15 @@ impl Builder {
             // with. Discard them when it changed, and discard a snapshotless
             // qcow left behind by a failed run.
             let config_path = element_config_path(&self.work_dir, &self.name, i);
-            let config = self.elements[i]
-                .0
-                .serialize_ron(&ron::ser::PrettyConfig::default())?;
+            // A checkpoint only restores into a VM with the CPUs and memory
+            // it was taken with, so what the VM really gets counts too
+            let resources = self.elements[i].0.os_resources()?.fit_host();
+            let config = format!(
+                "{}\n// VM: {resources}\n",
+                self.elements[i]
+                    .0
+                    .serialize_ron(&ron::ser::PrettyConfig::default())?
+            );
             if path.exists() {
                 let stale = match Qcow3::open(path) {
                     Ok(qcow) if qcow.snapshots.is_empty() => true,
@@ -293,6 +306,7 @@ impl Builder {
 
             self.qcow_path = path.clone();
             self.ssh_dir = ssh_dirs[i].clone();
+            self.resources = resources;
             self.qcow = Some(if path.exists() {
                 Qcow3::open(path)?
             } else {
