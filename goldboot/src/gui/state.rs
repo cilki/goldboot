@@ -474,117 +474,42 @@ impl AppState {
     pub fn start_write(&mut self) -> Result<(), String> {
         match self.selected_image.clone().ok_or("No image selected")? {
             SelectedImage::Local(id) => self.start_local_write(&id),
-            SelectedImage::Registry { host: _, name, tag } => self.start_stream_write(&name, &tag),
+            SelectedImage::Registry { host: _, name, tag } => self.start_stream_write(name, tag),
             SelectedImage::Build { .. } => Err("The image is still being built".to_string()),
         }
     }
 
     fn start_local_write(&mut self, image_id: &str) -> Result<(), String> {
-        let device = self.selected_device.clone().ok_or("No device selected")?;
-        let device_path = format!("/dev/{}", device.name);
-        let device_size = device.capacity;
-
-        let image_path = self
-            .images
-            .iter()
-            .find(|i| i.id == image_id)
-            .map(|i| i.path.clone())
-            .ok_or("Selected image not found")?;
-
-        let mut image = ImageHandle::open(&image_path).map_err(|e| e.to_string())?;
-        image.load(None).map_err(|e| e.to_string())?;
-
-        let cluster_count = image
-            .protected_header
-            .as_ref()
-            .map(|h| h.cluster_count as usize)
-            .unwrap_or(0);
-        let block_size = image
-            .protected_header
-            .as_ref()
-            .map(|h| h.block_size as u64)
-            .unwrap_or(0);
-
-        let progress = Arc::new(Mutex::new(WriteProgress::new(cluster_count, block_size)));
-        self.write_progress = Some(progress.clone());
-
-        let progress_for_hooks = progress.clone();
-        std::thread::spawn(move || {
-            let result: anyhow::Result<()> = image
-                .write(&device_path, can_preload(image.file_size), |idx, state| {
-                    if let Ok(mut p) = progress.lock() {
-                        p.record_cluster(idx, state);
-                    }
-                })
-                .and_then(|_| {
-                    post_write_hooks(Path::new(&device_path), device_size, &progress_for_hooks)
-                });
-
-            if let Ok(mut p) = progress.lock() {
-                p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-                p.done = true;
-                if let Err(e) = result {
-                    p.error = Some(e.to_string());
-                } else {
-                    p.finished = true;
-                }
-            }
+        let device = self.selected_device_target()?;
+        let image = self.load_local_image(image_id)?;
+        let progress = self.new_progress(image_geometry(&image));
+        spawn_write(device, progress, move |device_path, record| {
+            image.write(device_path, can_preload(image.file_size), record)
         });
-
         Ok(())
     }
 
     /// Stream an image from the currently-logged-in registry directly to
     /// the selected target device. Used for UKI mode (no local staging).
-    pub fn start_stream_write(&mut self, name: &str, tag: &str) -> Result<(), String> {
-        let device = self.selected_device.clone().ok_or("No device selected")?;
-        let device_path = format!("/dev/{}", device.name);
-        let device_size = device.capacity;
+    fn start_stream_write(&mut self, name: String, tag: String) -> Result<(), String> {
+        let device = self.selected_device_target()?;
         let client = self
             .registry_client
             .clone()
             .ok_or("Not logged in to a registry")?;
-        let name = name.to_string();
-        let tag = tag.to_string();
 
         // Fetch the manifest synchronously so we can build the progress
         // tracker before kicking off the streaming download.
-        let (cluster_count, block_size) = {
-            let (_p, protected, _d, digest, _start) = client
-                .fetch_manifest(&name, &tag)
-                .map_err(|e| e.to_string())?;
-            (digest.digest_count as usize, protected.block_size as u64)
-        };
-        let progress = Arc::new(Mutex::new(WriteProgress::new(cluster_count, block_size)));
-        self.write_progress = Some(progress.clone());
-
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<()> {
-                let progress_inner = progress.clone();
-                client.stream_write_to_dest(
-                    &name,
-                    &tag,
-                    std::path::Path::new(&device_path),
-                    move |idx, state| {
-                        if let Ok(mut p) = progress_inner.lock() {
-                            p.record_cluster(idx, state);
-                        }
-                    },
-                )?;
-                post_write_hooks(Path::new(&device_path), device_size, &progress)
-            })();
-
-            if let Ok(mut p) = progress.lock() {
-                p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-                p.done = true;
-                if let Err(e) = result {
-                    p.error = Some(e.to_string());
-                } else {
-                    p.finished = true;
-                }
-            }
+        let (_p, protected, _d, digest, _start) = client
+            .fetch_manifest(&name, &tag)
+            .map_err(|e| e.to_string())?;
+        let progress =
+            self.new_progress((digest.digest_count as usize, protected.block_size as u64));
+        spawn_write(device, progress, move |device_path, record| {
+            client
+                .stream_write_to_dest(&name, &tag, device_path, record)
+                .map(|_| ())
         });
-
         Ok(())
     }
 
@@ -592,31 +517,9 @@ impl AppState {
     /// Only supported for local image files; registry-streamed images
     /// rely on the per-block hash check already done during write.
     pub fn start_verify(&mut self) -> Result<(), String> {
-        let image_id = match self.selected_image.clone().ok_or("No image selected")? {
-            SelectedImage::Local(id) => id,
-            SelectedImage::Registry { .. } => {
-                return Err("Verify is not supported for registry-streamed images".to_string());
-            }
-            SelectedImage::Build { .. } => {
-                return Err("The image is still being built".to_string());
-            }
-        };
-        let device_path = self
-            .selected_device
-            .as_ref()
-            .map(|d| format!("/dev/{}", d.name))
-            .ok_or("No device selected")?;
-
-        let image_path = self
-            .images
-            .iter()
-            .find(|i| i.id == image_id)
-            .map(|i| i.path.clone())
-            .ok_or("Selected image not found")?;
-
-        let mut image = ImageHandle::open(&image_path).map_err(|e| e.to_string())?;
-        image.load(None).map_err(|e| e.to_string())?;
-
+        let image_id = self.selected_local_id()?;
+        let (device_path, _) = self.selected_device_target()?;
+        let image = self.load_local_image(&image_id)?;
         let progress = self
             .write_progress
             .clone()
@@ -624,100 +527,129 @@ impl AppState {
 
         // Reset block states for verification pass
         if let Ok(mut p) = progress.lock() {
-            for s in p.block_states.iter_mut() {
-                *s = BlockState::Pending;
-            }
+            p.block_states.fill(BlockState::Pending);
             p.done = false;
             p.verifying = true;
             p.finished = false;
             p.elapsed_final = None;
             p.start_time = Instant::now();
         }
-
-        std::thread::spawn(move || {
-            let result = image.verify(&device_path, |idx, state| {
-                if let Ok(mut p) = progress.lock() {
-                    p.record_verify_cluster(idx, state);
-                }
-            });
-
-            if let Ok(mut p) = progress.lock() {
-                p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-                p.done = true;
-                p.verifying = false;
-                if let Err(e) = result {
-                    p.error = Some(e.to_string());
-                }
-                p.finished = true;
-            }
-        });
-
+        spawn_verify(device_path, image, progress);
         Ok(())
     }
 
     /// Spawn a background thread that verifies the device against the image (without writing first).
     pub fn start_verify_only(&mut self) -> Result<(), String> {
-        let image_id = match self.selected_image.clone().ok_or("No image selected")? {
-            SelectedImage::Local(id) => id,
-            SelectedImage::Registry { .. } => {
-                return Err("Verify-only is not supported for registry images yet".to_string());
-            }
-            SelectedImage::Build { .. } => {
-                return Err("The image is still being built".to_string());
-            }
-        };
-        let device_path = self
-            .selected_device
-            .as_ref()
-            .map(|d| format!("/dev/{}", d.name))
-            .ok_or("No device selected")?;
+        let image_id = self.selected_local_id()?;
+        let (device_path, _) = self.selected_device_target()?;
+        let image = self.load_local_image(&image_id)?;
+        let progress = self.new_progress(image_geometry(&image));
+        if let Ok(mut p) = progress.lock() {
+            p.verifying = true;
+            p.verify_only = true;
+        }
+        spawn_verify(device_path, image, progress);
+        Ok(())
+    }
 
+    /// The id of the selected image, which must be a local file to be verified.
+    fn selected_local_id(&self) -> Result<String, String> {
+        match self.selected_image.clone().ok_or("No image selected")? {
+            SelectedImage::Local(id) => Ok(id),
+            SelectedImage::Registry { .. } => {
+                Err("Verify is not supported for registry images".to_string())
+            }
+            SelectedImage::Build { .. } => Err("The image is still being built".to_string()),
+        }
+    }
+
+    /// The selected device's path and size in bytes.
+    fn selected_device_target(&self) -> Result<(PathBuf, u64), String> {
+        let device = self.selected_device.as_ref().ok_or("No device selected")?;
+        Ok((
+            PathBuf::from(format!("/dev/{}", device.name)),
+            device.capacity,
+        ))
+    }
+
+    /// Open and load the local image with the given id.
+    fn load_local_image(&self, image_id: &str) -> Result<ImageHandle, String> {
         let image_path = self
             .images
             .iter()
             .find(|i| i.id == image_id)
             .map(|i| i.path.clone())
             .ok_or("Selected image not found")?;
-
         let mut image = ImageHandle::open(&image_path).map_err(|e| e.to_string())?;
         image.load(None).map_err(|e| e.to_string())?;
+        Ok(image)
+    }
 
-        let cluster_count = image
-            .protected_header
-            .as_ref()
-            .map(|h| h.cluster_count as usize)
-            .unwrap_or(0);
-        let block_size = image
-            .protected_header
-            .as_ref()
-            .map(|h| h.block_size as u64)
-            .unwrap_or(0);
-
-        let progress = Arc::new(Mutex::new(WriteProgress::new(cluster_count, block_size)));
-        if let Ok(mut p) = progress.lock() {
-            p.verifying = true;
-            p.verify_only = true;
-        }
+    /// Start tracking a new operation over `(cluster_count, block_size)`.
+    fn new_progress(&mut self, (clusters, block_size): (usize, u64)) -> Arc<Mutex<WriteProgress>> {
+        let progress = Arc::new(Mutex::new(WriteProgress::new(clusters, block_size)));
         self.write_progress = Some(progress.clone());
+        progress
+    }
+}
 
-        std::thread::spawn(move || {
-            let result = image.verify(&device_path, |idx, state| {
-                if let Ok(mut p) = progress.lock() {
-                    p.record_verify_cluster(idx, state);
-                }
-            });
+/// The `(cluster_count, block_size)` of a loaded image.
+fn image_geometry(image: &ImageHandle) -> (usize, u64) {
+    image
+        .protected_header
+        .as_ref()
+        .map(|h| (h.cluster_count as usize, h.block_size as u64))
+        .unwrap_or((0, 0))
+}
 
+/// On a background thread, run `write` to the device at `device_path`
+/// (of `device_size` bytes) and then [`post_write_hooks`], recording each
+/// cluster event in `progress`.
+fn spawn_write<W>(
+    (device_path, device_size): (PathBuf, u64),
+    progress: Arc<Mutex<WriteProgress>>,
+    write: W,
+) where
+    W: FnOnce(&Path, &dyn Fn(usize, Option<bool>)) -> anyhow::Result<()> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let record = |idx, state| {
             if let Ok(mut p) = progress.lock() {
-                p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-                p.done = true;
-                p.verifying = false;
-                if let Err(e) = result {
-                    p.error = Some(e.to_string());
-                }
-                p.finished = true;
+                p.record_cluster(idx, state);
+            }
+        };
+        let result = write(&device_path, &record)
+            .and_then(|_| post_write_hooks(&device_path, device_size, &progress));
+
+        if let Ok(mut p) = progress.lock() {
+            p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
+            p.done = true;
+            match result {
+                Ok(()) => p.finished = true,
+                Err(e) => p.error = Some(e.to_string()),
+            }
+        }
+    });
+}
+
+/// On a background thread, verify the device at `device_path` against
+/// `image`, recording each cluster event in `progress`.
+fn spawn_verify(device_path: PathBuf, image: ImageHandle, progress: Arc<Mutex<WriteProgress>>) {
+    std::thread::spawn(move || {
+        let result = image.verify(&device_path, |idx, state| {
+            if let Ok(mut p) = progress.lock() {
+                p.record_verify_cluster(idx, state);
             }
         });
 
-        Ok(())
-    }
+        if let Ok(mut p) = progress.lock() {
+            p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
+            p.done = true;
+            p.verifying = false;
+            if let Err(e) = result {
+                p.error = Some(e.to_string());
+            }
+            p.finished = true;
+        }
+    });
 }
