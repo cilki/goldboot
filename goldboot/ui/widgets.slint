@@ -3,9 +3,10 @@ import { Theme, Icons } from "theme.slint";
 
 // A row of a SelectList.
 export struct ListItem {
-    // Names for Icons.get, side by side (one per OS of a multiboot image)
+    // Names for Icons.get, side by side
     icons: [string],
-    // A VM's screen, shown instead of the icons
+    // A VM's screen, or the one an image was built with, shown instead of
+    // the icons
     thumbnail: image,
     has-thumbnail: bool,
     // Something is going on that has nothing to show yet, e.g. a build
@@ -212,8 +213,8 @@ component ListRow inherits Rectangle {
 
                 for icon in root.item.icons: Image {
                     source: Icons.get(icon);
-                    // Several icons share the column. OSes without an icon
-                    // take no room.
+                    // Several icons share the column. Names without an
+                    // icon take no room.
                     property <length> size: min(32px, (64px - (root.item.icons.length - 1) * 2px) / root.item.icons.length);
                     width: self.source.width > 0 ? self.size : 0;
                     height: self.size;

@@ -17,7 +17,7 @@ use crate::{
         },
         qemu::{OsCategory, QemuBuilder},
     },
-    enter, wait, wait_text_serial,
+    enter, screenshot, wait, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -150,6 +150,8 @@ iface eth0 inet dhcp
 
         // Wait for SSH
         let mut ssh = qemu.ssh("root")?;
+        // The installed system's console, before anything blanks it
+        qemu.vnc.run(vec![screenshot!()])?;
 
         // Rebuild the GRUB core image with a filesystem-UUID search prefix.
         // grub-install embeds a partition-index prefix like

@@ -22,7 +22,7 @@ use slint::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -103,9 +103,9 @@ enum Event {
         result: Result<(), String>,
     },
     VmStarted(TestVmStatus),
-    /// The screen an image was built with, if it has one
+    /// The screen an image was built with, if it has one, by image id
     Screenshot {
-        image: SelectedImage,
+        id: String,
         pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     },
     Console {
@@ -265,19 +265,6 @@ fn item(title: impl Into<SharedString>) -> ListItem {
     }
 }
 
-/// Map a loader's vendor directory to the OS name icons are known by.
-#[cfg(feature = "uki")]
-fn loader_icon(loader_dir: &str) -> &'static str {
-    match loader_dir.to_ascii_lowercase().as_str() {
-        "alpine" => "AlpineLinux",
-        "arch" => "ArchLinux",
-        "debian" => "Debian",
-        "ubuntu" => "Ubuntu",
-        "fedora" => "Fedora",
-        _ => "",
-    }
-}
-
 enum AddressValidity {
     Empty,
     Valid { secure: bool },
@@ -354,8 +341,9 @@ struct Controller {
     vms: Vec<TestVmStatus>,
     build_screens: HashMap<String, Image>,
     vm_screens: HashMap<String, Image>,
-    /// The screen the selected image was built with, once loaded
-    screenshot: Option<(SelectedImage, Option<Image>)>,
+    /// The screens images were built with, by image id: `None` while one is
+    /// loading, and for images without one
+    screenshots: HashMap<String, Option<Image>>,
     /// Why the last refresh failed
     registry_error: Option<String>,
     /// Rows of test VMs being stopped and images being deleted, hidden until
@@ -456,7 +444,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         vms: Vec::new(),
         build_screens: HashMap::new(),
         vm_screens: HashMap::new(),
-        screenshot: None,
+        screenshots: HashMap::new(),
         registry_error: None,
         hidden: Vec::new(),
         refreshing: false,
@@ -745,13 +733,8 @@ impl Controller {
                 self.vms.push(vm);
                 self.refresh();
             }
-            Event::Screenshot { image, pixels } => {
-                // Ignore it if another image was selected meanwhile
-                if let Some((selected, screenshot)) = &mut self.screenshot
-                    && *selected == image
-                {
-                    *screenshot = pixels.map(Image::from_rgba8);
-                }
+            Event::Screenshot { id, pixels } => {
+                self.screenshots.insert(id, pixels.map(Image::from_rgba8));
             }
             Event::Console { id, update } => {
                 let Some(console) = self.console.as_mut().filter(|c| c.id == id) else {
@@ -1416,7 +1399,6 @@ impl Controller {
     }
 
     fn show_image(&mut self, image: SelectedImage) {
-        self.load_screenshot(&image);
         self.state.selected_image = Some(image);
         self.action_row = Some(Row::Deploy);
         self.page = Page::Image;
@@ -1466,56 +1448,73 @@ impl Controller {
         }
     }
 
-    /// Load the screen an image was built with, in the background.
-    fn load_screenshot(&mut self, image: &SelectedImage) {
-        if self
-            .screenshot
-            .as_ref()
-            .is_some_and(|(selected, _)| selected == image)
-        {
+    /// Load the screens the listed images were built with, in the background,
+    /// and forget those of images no longer listed.
+    fn load_screenshots(&mut self) {
+        type Load = Box<dyn FnOnce() -> anyhow::Result<Option<Vec<u8>>> + Send>;
+        let mut listed = HashSet::new();
+        let mut loads: Vec<(String, Load)> = Vec::new();
+
+        for image in &self.state.images {
+            listed.insert(image.id.clone());
+            if !self.screenshots.contains_key(&image.id) {
+                let path = image.path.clone();
+                loads.push((
+                    image.id.clone(),
+                    Box::new(move || goldboot_image::ImageHandle::open(path)?.read_screenshot()),
+                ));
+            }
+        }
+        let client = self.client();
+        for entry in &self.state.registry_images {
+            listed.insert(entry.id.clone());
+            // The same image can be both local and on the registry
+            if self.screenshots.contains_key(&entry.id)
+                || loads.iter().any(|(id, _)| id == &entry.id)
+            {
+                continue;
+            }
+            match (&client, entry.has_screenshot) {
+                (Some(client), true) => {
+                    let (client, name, tag) =
+                        (client.clone(), entry.name.clone(), entry.tag.clone());
+                    loads.push((
+                        entry.id.clone(),
+                        Box::new(move || client.image_screenshot(&name, &tag)),
+                    ));
+                }
+                (_, false) => {
+                    self.screenshots.insert(entry.id.clone(), None);
+                }
+                // Loaded once connected
+                (None, true) => {}
+            }
+        }
+        self.screenshots.retain(|id, _| listed.contains(id));
+        if loads.is_empty() {
             return;
         }
-        self.screenshot = Some((image.clone(), None));
 
-        let load: Box<dyn FnOnce() -> anyhow::Result<Option<Vec<u8>>> + Send> = match image {
-            SelectedImage::Local(id) => {
-                let Some(path) = self
-                    .state
-                    .images
-                    .iter()
-                    .find(|i| &i.id == id)
-                    .map(|i| i.path.clone())
-                else {
-                    return;
-                };
-                Box::new(move || goldboot_image::ImageHandle::open(path)?.read_screenshot())
-            }
-            SelectedImage::Registry { name, tag, .. } => {
-                let has_screenshot = self
-                    .state
-                    .registry_images
-                    .iter()
-                    .any(|e| &e.name == name && &e.tag == tag && e.has_screenshot);
-                let Some(client) = self.client().filter(|_| has_screenshot) else {
-                    return;
-                };
-                let (name, tag) = (name.clone(), tag.clone());
-                Box::new(move || client.image_screenshot(&name, &tag))
-            }
-            // Its VM's screen comes with each refresh
-            SelectedImage::Build { .. } => return,
-        };
-        let image = image.clone();
+        for (id, _) in &loads {
+            self.screenshots.insert(id.clone(), None);
+        }
         std::thread::spawn(move || {
-            let pixels = match load() {
-                Ok(png) => png.and_then(|png| display::decode_screenshot(&png)),
-                Err(e) => {
-                    warn!(error = %format!("{e:#}"), "Failed to load the image's screenshot");
-                    None
-                }
-            };
-            post(Event::Screenshot { image, pixels });
+            for (id, load) in loads {
+                let pixels = match load() {
+                    Ok(png) => png.and_then(|png| display::decode_screenshot(&png)),
+                    Err(e) => {
+                        warn!(image = %id, error = %format!("{e:#}"), "Failed to load an image's screenshot");
+                        None
+                    }
+                };
+                post(Event::Screenshot { id, pixels });
+            }
         });
+    }
+
+    /// The screen a library image was built with, once loaded.
+    fn screenshot(&self, id: &str) -> Option<&Image> {
+        self.screenshots.get(id).and_then(Option::as_ref)
     }
 
     fn show_devices(&mut self) {
@@ -1713,10 +1712,12 @@ impl Controller {
                 }
                 for image in &self.state.images {
                     let header = &image.primary_header;
+                    let screen = self.screenshot(&image.id);
                     rows.push((
                         Row::Local(image.id.clone()),
                         ListItem {
-                            icons: icons(header.elements.iter().map(|e| e.os())),
+                            has_thumbnail: screen.is_some(),
+                            thumbnail: screen.cloned().unwrap_or_default(),
                             badge: format::arch(&header.arch).into(),
                             tag: "local".into(),
                             subtitle: format!(
@@ -1732,13 +1733,15 @@ impl Controller {
                 let mut images: Vec<_> = self.state.registry_images.iter().collect();
                 images.sort_by(|a, b| a.name.cmp(&b.name).then(b.timestamp.cmp(&a.timestamp)));
                 for image in images {
+                    let screen = self.screenshot(&image.id);
                     rows.push((
                         Row::Registry {
                             name: image.name.clone(),
                             tag: image.tag.clone(),
                         },
                         ListItem {
-                            icons: icons(image.os.iter().map(String::as_str)),
+                            has_thumbnail: screen.is_some(),
+                            thumbnail: screen.cloned().unwrap_or_default(),
                             badge: format::arch(&image.arch).into(),
                             subtitle: format!(
                                 "{} expanded · built {}",
@@ -1848,7 +1851,6 @@ impl Controller {
                     rows.push((
                         Row::Target(i),
                         ListItem {
-                            icons: icons([loader_icon(&target.loader_dir)]),
                             subtitle: target.efi_path.clone().into(),
                             ..item(target.label.clone())
                         },
@@ -2000,17 +2002,16 @@ impl Controller {
         }
     }
 
-    /// The heading, OS icons, and details of the selected image.
-    fn image_info(&self) -> (String, Vec<String>, Vec<InfoRow>) {
+    /// The heading and details of the selected image.
+    fn image_info(&self) -> (String, Vec<InfoRow>) {
         match &self.state.selected_image {
             Some(SelectedImage::Local(id)) => {
                 let Some(image) = self.state.images.iter().find(|i| &i.id == id) else {
-                    return ("Image not found".into(), Vec::new(), Vec::new());
+                    return ("Image not found".into(), Vec::new());
                 };
                 let header = &image.primary_header;
                 (
                     header.name_str(),
-                    header.elements.iter().map(|e| e.os()).collect(),
                     vec![
                         info("Source", "local file"),
                         info("Path", image.path.display().to_string()),
@@ -2050,11 +2051,7 @@ impl Controller {
                         info("ID", entry.id.chars().take(12).collect::<String>()),
                     ]);
                 }
-                (
-                    format!("{name}:{tag}"),
-                    entry.map(|e| e.os.clone()).unwrap_or_default(),
-                    rows,
-                )
+                (format!("{name}:{tag}"), rows)
             }
             Some(SelectedImage::Build { id, name, tag }) => {
                 let mut rows = vec![info("Source", format!("build · {}", self.address))];
@@ -2070,9 +2067,9 @@ impl Controller {
                     rows.push(info("Started", format::timestamp(build.created)));
                 }
                 rows.push(info("Build ID", id.chars().take(12).collect::<String>()));
-                (format!("{name}:{tag}"), Vec::new(), rows)
+                (format!("{name}:{tag}"), rows)
             }
-            None => ("No image selected".into(), Vec::new(), Vec::new()),
+            None => ("No image selected".into(), Vec::new()),
         }
     }
 
@@ -2197,6 +2194,9 @@ impl Controller {
         if self.page == Page::Images && self.login.deferred && !self.login.open {
             self.open_login();
         }
+        if matches!(self.page, Page::Images | Page::Image | Page::Confirm) {
+            self.load_screenshots();
+        }
 
         app.set_page(self.page);
         let rows = self.rows();
@@ -2223,18 +2223,20 @@ impl Controller {
         );
 
         if matches!(self.page, Page::Image | Page::Confirm) {
-            let (heading, os, rows) = self.image_info();
+            let (heading, rows) = self.image_info();
             app.set_image_heading(heading.into());
-            app.set_image_icons(icons(os));
             update(&self.models.image_info, rows);
             let screenshot = match &self.state.selected_image {
                 // The build's VM screen, as of the last refresh
                 Some(SelectedImage::Build { id, .. }) => self.build_screens.get(id).cloned(),
-                selected => self
-                    .screenshot
-                    .as_ref()
-                    .filter(|(image, _)| selected.as_ref() == Some(image))
-                    .and_then(|(_, screenshot)| screenshot.clone()),
+                Some(SelectedImage::Local(id)) => self.screenshot(id).cloned(),
+                Some(SelectedImage::Registry { name, tag, .. }) => self
+                    .state
+                    .registry_images
+                    .iter()
+                    .find(|e| &e.name == name && &e.tag == tag)
+                    .and_then(|e| self.screenshot(&e.id).cloned()),
+                None => None,
             };
             app.set_image_has_screenshot(screenshot.is_some());
             app.set_image_screenshot(screenshot.unwrap_or_default());

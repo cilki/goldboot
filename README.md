@@ -322,18 +322,16 @@ contains example configurations of all supported OS types and system
 architectures. They are built on a weekly schedule against the latest version of
 `goldboot`.
 
-| Linux                                                                                                                                             | Windows                                                                                                                                           | macos                                                                                                                                      |
-| ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| ![Alpine](goldboot/ui/images/os/alpine_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)     | ![Windows 10](goldboot/ui/images/os/windows_10/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | ![macOS](goldboot/ui/images/os/mac_os/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| ![Arch Linux](goldboot/ui/images/os/arch_linux/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                                                                   |
-| ![Debian](goldboot/ui/images/os/debian/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)            |                                                                                                                                                   |
-| ![Ubuntu](goldboot/ui/images/os/ubuntu/icon.png) ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)            |                                                                                                                                                   |
+| Linux                                                                                     | Windows                                                                                           | macos                                                                                     |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Alpine ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)        | Windows 10 ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | macOS ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
+| Arch Linux ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                   |                                                                                           |
+| Debian ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)        |                                                                                                   |                                                                                           |
+| Ubuntu ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)        |                                                                                                   |                                                                                           |
 
 ## Example walkthrough
 
-Let's build a basic Arch Linux
-![ArchLinux](goldboot/ui/images/os/arch_linux/icon.png) image to prove we're
-_real_ Linux users.
+Let's build a basic Arch Linux image to prove we're _real_ Linux users.
 
 First, create a directory to hold our configuration (which can later be tracked
 in version control):

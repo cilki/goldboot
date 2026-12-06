@@ -45,6 +45,10 @@ is given (`builder/prompt.rs`) rather than touching the terminal.
    is much more compute intensive.
    Over SSH, use `ssh.run(...)`, which fails the build on a nonzero exit;
    `ssh.exec(...)` only returns the exit code.
+   Put a `screenshot!()` right after the install completes, while the screen
+   shows the installed system: it's the picture of the image the UI shows.
+   Without one, `qemu.shutdown(...)` takes it just before shutdown, when the
+   guest may already have blanked the screen.
 5. Register the module in `goldboot-registry/src/builder/os/mod.rs`.
 
 Build VMs boot UEFI firmware from the host (see "Firmware" below) and keep

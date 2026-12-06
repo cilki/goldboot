@@ -18,7 +18,7 @@ use crate::{
         },
         qemu::{OsCategory, QemuBuilder},
     },
-    input, key, wait_text_ocr, wait_text_serial,
+    input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -245,6 +245,8 @@ impl BuildImage for Debian {
         ])?;
 
         let ssh = qemu.ssh("root")?;
+        // The installed system's console, before anything blanks it
+        qemu.vnc.run(vec![screenshot!()])?;
         qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }

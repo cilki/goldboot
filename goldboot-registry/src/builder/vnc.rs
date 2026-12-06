@@ -271,6 +271,9 @@ pub enum VncCmd {
     /// Wait for text matching the given regex to appear on the serial console.
     WaitTextSerial(String),
 
+    /// Keep the screen as it is now as the screenshot stored in the image.
+    Screenshot,
+
     /// Pause the build with the VM alive so it can be driven interactively.
     /// Marks the point up to which a build script has been written.
     Hold,
@@ -636,6 +639,11 @@ impl VncConnection {
                     &self.session,
                 )?;
             }
+            VncCmd::Screenshot => {
+                debug!("Taking the image's screenshot");
+                let screen = self.screenshot()?;
+                self.session.set_final_screen(screen);
+            }
         }
         Ok(())
     }
@@ -706,6 +714,17 @@ pub mod macros {
     macro_rules! hold {
         () => {
             vec![$crate::builder::vnc::VncCmd::Hold]
+        };
+    }
+
+    /// Take the screenshot stored in the image from the screen as it is now.
+    /// Put it right after the install completes, while the screen shows the
+    /// installed system; builds without one take it just before shutdown,
+    /// when the guest may already have blanked the screen.
+    #[macro_export]
+    macro_rules! screenshot {
+        () => {
+            vec![$crate::builder::vnc::VncCmd::Screenshot]
         };
     }
 

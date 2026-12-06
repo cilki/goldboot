@@ -19,7 +19,7 @@ use crate::{
         qemu::{OsCategory, QemuBuilder},
         steps::{PostStep, PreStep},
     },
-    enter, wait, wait_text_ocr, wait_text_serial,
+    enter, screenshot, wait, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -191,10 +191,10 @@ impl BuildImage for Nix {
                 install.join(" && ")
             )),
             wait_text_serial!(INSTALL_DONE),
+            screenshot!(),
         ])?;
 
         if !has_post_steps {
-            qemu.save_final_screenshot();
             qemu.vnc.run(vec![enter!("poweroff")])?;
             qemu.shutdown_wait()?;
             return Ok(BuildOutput::default());

@@ -58,7 +58,6 @@ export component ImagePage inherits VerticalLayout {
     in property <string> version;
     in property <string> prompt;
     in property <string> heading;
-    in property <[string]> icons;
     in property <[InfoRow]> info;
     in property <image> screenshot;
     in property <bool> has-screenshot;
@@ -86,7 +85,6 @@ export component ImagePage inherits VerticalLayout {
             preferred-width: 480px;
             horizontal-stretch: 1;
             title: "Image";
-            icons: root.icons;
             heading: root.heading;
             rows: root.info;
             screenshot: root.screenshot;
@@ -112,7 +110,6 @@ export component ImagePage inherits VerticalLayout {
 export component ConfirmPage inherits VerticalLayout {
     in property <string> version;
     in property <string> image-heading;
-    in property <[string]> image-icons;
     in property <[InfoRow]> image-info;
     in property <string> device-heading;
     in property <string> device-icon;
@@ -140,7 +137,6 @@ export component ConfirmPage inherits VerticalLayout {
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Image";
-            icons: root.image-icons;
             heading: root.image-heading;
             rows: root.image-info;
         }

@@ -267,9 +267,12 @@ impl QemuProcess {
         save_checkpoint(&self.qmp_socket, name)
     }
 
-    /// Keep the screen as it is now as the screenshot stored in the image.
-    /// Call it just before telling the guest to shut down.
-    pub fn save_final_screenshot(&mut self) {
+    /// Take the screenshot stored in the image now, unless the build already
+    /// took it with `screenshot!()`.
+    fn fallback_screenshot(&mut self) {
+        if self.vnc.session.final_screen().is_some() {
+            return;
+        }
         match self.vnc.screenshot() {
             Ok(screen) => self.vnc.session.set_final_screen(screen),
             Err(e) => warn!("Failed to take the final screenshot: {e:#}"),
@@ -277,10 +280,11 @@ impl QemuProcess {
     }
 
     /// Shut the guest down over SSH: wipe its free space, take the final
-    /// screenshot, send the shutdown command, and wait for QEMU to exit.
+    /// screenshot (unless `screenshot!()` already did), send the shutdown
+    /// command, and wait for QEMU to exit.
     pub fn shutdown(mut self, mut ssh: SshConnection, command: &str) -> Result<()> {
         ssh.wipe_free()?;
-        self.save_final_screenshot();
+        self.fallback_screenshot();
         ssh.send_shutdown(command)?;
         self.shutdown_wait()
     }

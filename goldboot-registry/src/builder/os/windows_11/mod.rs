@@ -28,7 +28,7 @@ use crate::{
         unattend::*,
         vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,
     },
-    key, wait_text_serial,
+    key, screenshot, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -709,6 +709,10 @@ impl BuildImage for Windows11 {
             qemu.vnc.serial_idle_timeout = Some(DEFAULT_SERIAL_IDLE_TIMEOUT);
             qemu.checkpoint("install")?;
         }
+
+        // The desktop of the first logon. By the time the build shuts the VM
+        // down, Windows has turned the display off.
+        qemu.vnc.run(vec![screenshot!()])?;
 
         // sshdog runs commands with cmd.exe as the built-in Administrator
         let mut ssh = qemu.ssh("Administrator")?;

@@ -200,7 +200,6 @@ export component App inherits Window {
 
     // The selected image, and the device it's going to
     in property <string> image-heading;
-    in property <[string]> image-icons;
     in property <[InfoRow]> image-info;
     // The screen the selected image was built with
     in property <image> image-screenshot;
@@ -332,7 +331,6 @@ export component App inherits Window {
                 version: root.version;
                 prompt: root.prompt;
                 heading: root.image-heading;
-                icons: root.image-icons;
                 info: root.image-info;
                 screenshot: root.image-screenshot;
                 has-screenshot: root.image-has-screenshot;
@@ -349,7 +347,6 @@ export component App inherits Window {
                 vertical-stretch: 1;
                 version: root.version;
                 image-heading: root.image-heading;
-                image-icons: root.image-icons;
                 image-info: root.image-info;
                 device-heading: root.device-heading;
                 device-icon: root.device-icon;

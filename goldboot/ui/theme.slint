@@ -19,42 +19,11 @@ export global Theme {
     out property <string> mono: "DejaVu Sans Mono";
 }
 
-// Icons by name: an OS type (the struct name in goldboot.ron) or a kind of
-// device.
+// Icons by name: a kind of device.
 export global Icons {
     out property <image> none;
 
     pure public function get(name: string) -> image {
-        if name == "AlpineLinux" {
-            return @image-url("images/os/alpine_linux/icon@2x.png");
-        }
-        if name == "ArchLinux" {
-            return @image-url("images/os/arch_linux/icon@2x.png");
-        }
-        if name == "Debian" {
-            return @image-url("images/os/debian/icon@2x.png");
-        }
-        if name == "Fedora" {
-            return @image-url("images/os/fedora/icon@2x.png");
-        }
-        if name == "LinuxMint" {
-            return @image-url("images/os/linux_mint/icon@2x.png");
-        }
-        if name == "MacOs" {
-            return @image-url("images/os/mac_os/icon@2x.png");
-        }
-        if name == "OpenSuse" {
-            return @image-url("images/os/open_suse/icon@2x.png");
-        }
-        if name == "Slackware" {
-            return @image-url("images/os/slackware/icon@2x.png");
-        }
-        if name == "Ubuntu" {
-            return @image-url("images/os/ubuntu/icon@2x.png");
-        }
-        if name == "Windows10" {
-            return @image-url("images/os/windows_10/icon@2x.png");
-        }
         if name == "hdd" {
             return @image-url("images/icons/hdd.png");
         }
