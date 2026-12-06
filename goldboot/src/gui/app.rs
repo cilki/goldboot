@@ -53,6 +53,8 @@ const KEY_F5: &str = "\u{f708}";
 const KEY_F9: &str = "\u{f70c}";
 #[cfg(feature = "uki")]
 const KEY_F10: &str = "\u{f70d}";
+#[cfg(not(feature = "uki"))]
+const KEY_F12: &str = "\u{f70f}";
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Controller>> = const { RefCell::new(None) };
@@ -104,6 +106,12 @@ enum Event {
         id: String,
         update: console::Update,
     },
+    /// A boot entry chosen in the post-write dialog was installed, as this
+    /// `Boot####`, or why it wasn't
+    BootInstalled {
+        choice: Next,
+        result: Result<u16, String>,
+    },
     #[cfg(feature = "debug-shell")]
     Terminal(super::terminal::Notice),
 }
@@ -144,7 +152,10 @@ enum Row {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Next {
     Verify,
-    Reboot,
+    /// Add a boot entry for the written disk's ESP
+    InstallEntry,
+    /// Put goldboot.efi on the written disk's ESP and boot it next
+    InstallUki,
     Back,
 }
 
@@ -152,7 +163,8 @@ impl Next {
     fn hotkey(self) -> Hotkey {
         let (key, label, action) = match self {
             Next::Verify => ("V", "Verify written data", "post-verify"),
-            Next::Reboot => ("R", "Reboot", "post-reboot"),
+            Next::InstallEntry => ("E", "Install boot entry", "post-entry"),
+            Next::InstallUki => ("U", "Install goldboot UKI", "post-uki"),
             Next::Back => ("B", "Back to the images", "post-back"),
         };
         Hotkey {
@@ -161,6 +173,19 @@ impl Next {
             action: action.into(),
         }
     }
+}
+
+/// The boot entries the post-write dialog offers for the written disk.
+#[derive(Default)]
+struct BootSetup {
+    /// The goldboot.efi to offer, looked up once the dialog opens
+    uki: Option<crate::boot::UkiSource>,
+    /// Those installed already
+    done: Vec<Next>,
+    /// One is being installed
+    busy: bool,
+    /// What happened to the last one
+    status: String,
 }
 
 #[derive(Default)]
@@ -276,16 +301,34 @@ fn validate_address(address: &str) -> AddressValidity {
     }
 }
 
-/// Restart the machine (UKI mode), or ask the system to.
-fn reboot() {
+/// Restart the machine (UKI mode), or ask the system to. Returns only if it
+/// couldn't.
+fn reboot() -> Result<(), String> {
     #[cfg(feature = "uki")]
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_AUTOBOOT);
+    {
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_AUTOBOOT);
+        }
+        Err(format!(
+            "Failed to reboot: {}",
+            std::io::Error::last_os_error()
+        ))
     }
     #[cfg(not(feature = "uki"))]
     {
-        let _ = std::process::Command::new("reboot").status();
+        // systemd lets the logged-in user reboot without being root
+        for command in [&["systemctl", "reboot"][..], &["reboot"][..]] {
+            match std::process::Command::new(command[0])
+                .args(&command[1..])
+                .status()
+            {
+                Ok(status) if status.success() => return Ok(()),
+                Ok(status) => warn!(command = command[0], ?status, "Reboot command failed"),
+                Err(e) => debug!(command = command[0], error = %e, "Reboot command unavailable"),
+            }
+        }
+        Err("Failed to reboot: neither `systemctl reboot` nor `reboot` worked".into())
     }
 }
 
@@ -325,9 +368,12 @@ struct Controller {
     error: Option<String>,
     login: Login,
     sudo_open: bool,
+    /// Asking whether to reboot
+    reboot_open: bool,
 
     /// The answer the post-write dialog has selected, once it's shown
     next: Option<Next>,
+    boot: BootSetup,
     last_progress: Option<Instant>,
 
     console: Option<console::Session>,
@@ -411,7 +457,9 @@ pub fn run(options: Options) -> std::process::ExitCode {
         error: None,
         login: Login::default(),
         sudo_open: false,
+        reboot_open: false,
         next: None,
+        boot: BootSetup::default(),
         last_progress: None,
         console: None,
         console_title: String::new(),
@@ -681,6 +729,27 @@ impl Controller {
                     console::Update::Status(status) => self.console_status = status,
                 }
             }
+            Event::BootInstalled { choice, result } => {
+                self.boot.busy = false;
+                match result {
+                    Ok(id) => {
+                        self.boot.done.push(choice);
+                        self.boot.status = if choice == Next::InstallUki {
+                            format!("Installed goldboot as Boot{id:04X}, which boots next")
+                        } else {
+                            format!("Added boot entry Boot{id:04X}")
+                        };
+                    }
+                    Err(e) => {
+                        self.boot.status.clear();
+                        self.show_error(e);
+                    }
+                }
+                if self.next.is_some() {
+                    self.next = Some(self.default_choice());
+                }
+                self.sync_apply();
+            }
             #[cfg(feature = "debug-shell")]
             Event::Terminal(notice) => match notice {
                 super::terminal::Notice::Wakeup => {
@@ -908,6 +977,14 @@ impl Controller {
             }
             return true;
         }
+        if self.reboot_open {
+            match text.to_ascii_lowercase().as_str() {
+                "y" => self.action("reboot-yes"),
+                "n" | KEY_ESCAPE => self.action("reboot-no"),
+                _ => {}
+            }
+            return true;
+        }
         if self.login.open {
             if text == KEY_ESCAPE {
                 self.action("login-cancel");
@@ -933,6 +1010,8 @@ impl Controller {
 
         let lower = text.to_lowercase();
         let action = match (self.page, text) {
+            (Page::Apply, KEY_UP) => return self.move_choice(-1),
+            (Page::Apply, KEY_DOWN) => return self.move_choice(1),
             (_, KEY_UP) => return self.move_selection(-1),
             (_, KEY_DOWN) => return self.move_selection(1),
             (_, KEY_PAGE_UP) => return self.move_selection(-10),
@@ -941,6 +1020,8 @@ impl Controller {
             (_, KEY_END) => return self.move_selection(10_000),
             (Page::Images, KEY_ESCAPE) => "quit",
             (Page::Images, KEY_F5) => "login",
+            #[cfg(not(feature = "uki"))]
+            (Page::Images, KEY_F12) => "reboot",
             (Page::Image, "s" | "S" | KEY_DELETE) => "stop-vm",
             (Page::Devices, "v" | "V") => "verify-only",
             #[cfg(feature = "uki")]
@@ -951,9 +1032,10 @@ impl Controller {
             (Page::Confirm, _) if lower == self.state.confirm_char.to_string() => "confirm-press",
             (Page::Apply, _) => match lower.as_str() {
                 "v" => "post-verify",
-                "r" => "post-reboot",
+                "e" => "post-entry",
+                "u" => "post-uki",
                 "b" => "post-back",
-                KEY_RETURN => "select",
+                KEY_RETURN => "post-select",
                 _ => return false,
             },
             (_, KEY_ESCAPE) => "back",
@@ -970,9 +1052,22 @@ impl Controller {
         match name {
             "quit" => {
                 #[cfg(feature = "uki")]
-                reboot();
+                if let Err(e) = reboot() {
+                    self.show_error(e);
+                }
                 #[cfg(not(feature = "uki"))]
                 let _ = slint::quit_event_loop();
+            }
+            "reboot" => self.reboot_open = true,
+            "reboot-yes" => {
+                self.reboot_open = false;
+                if let Err(e) = reboot() {
+                    self.show_error(e);
+                }
+            }
+            "reboot-no" => {
+                self.reboot_open = false;
+                self.focus_main();
             }
             "login" => self.open_login(),
             "login-cancel" => {
@@ -1024,16 +1119,19 @@ impl Controller {
                     }
                 }
             }
-            "post-verify" | "post-reboot" | "post-back" => {
-                if self.next.is_none() {
+            "post-verify" | "post-entry" | "post-uki" | "post-back" | "post-select" => {
+                let Some(selected) = self.next else {
                     return;
-                }
+                };
                 let next = match name {
                     "post-verify" => Next::Verify,
-                    "post-reboot" => Next::Reboot,
-                    _ => Next::Back,
+                    "post-entry" => Next::InstallEntry,
+                    "post-uki" => Next::InstallUki,
+                    "post-back" => Next::Back,
+                    _ => selected,
                 };
                 if self.next_choices().contains(&next) {
+                    self.next = Some(next);
                     self.finish(next);
                 }
             }
@@ -1063,11 +1161,14 @@ impl Controller {
                 self.error = None;
                 self.focus_main();
             }
-            "sudo-yes" => {
-                let args: Vec<String> = std::env::args().collect();
-                let _ = std::process::Command::new("sudo").args(&args).status();
-                std::process::exit(0);
-            }
+            "sudo-yes" => match crate::sudo::reinvoke() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(e) => {
+                    error!(error = %e, "Failed to run sudo");
+                    self.sudo_open = false;
+                    self.show_error(format!("Failed to run sudo: {e}"));
+                }
+            },
             "sudo-no" => {
                 self.sudo_open = false;
                 self.focus_main();
@@ -1191,7 +1292,9 @@ impl Controller {
                 match crate::boot_scan::chain_load(target) {
                     Ok(id) => {
                         info!(target = %target.label, boot_id = id, "Chain-loading boot target");
-                        reboot();
+                        if let Err(e) = reboot() {
+                            self.show_error(e);
+                        }
                     }
                     Err(e) => {
                         error!(error = %e, "Failed to chain-load boot target");
@@ -1280,6 +1383,7 @@ impl Controller {
 
     fn show_progress(&mut self) {
         self.next = None;
+        self.boot = BootSetup::default();
         self.last_progress = None;
         self.page = Page::Apply;
         self.sync_apply();
@@ -1299,14 +1403,50 @@ impl Controller {
             .unwrap_or(false);
         // Registry images are checked block by block as they're written
         let local = matches!(self.state.selected_image, Some(SelectedImage::Local(_)));
-        if verified || !local {
-            vec![Next::Reboot, Next::Back]
-        } else {
-            vec![Next::Verify, Next::Reboot, Next::Back]
+
+        let mut choices = Vec::new();
+        if local && !verified {
+            choices.push(Next::Verify);
         }
+        if self.state.written_device().is_some() {
+            if !self.boot.done.contains(&Next::InstallEntry) {
+                choices.push(Next::InstallEntry);
+            }
+            if self.boot.uki.is_some() && !self.boot.done.contains(&Next::InstallUki) {
+                choices.push(Next::InstallUki);
+            }
+        }
+        choices.push(Next::Back);
+        choices
+    }
+
+    /// The answer to select first: the most likely next step.
+    fn default_choice(&self) -> Next {
+        let choices = self.next_choices();
+        [Next::Verify, Next::InstallUki, Next::InstallEntry]
+            .into_iter()
+            .find(|c| choices.contains(c))
+            .unwrap_or(Next::Back)
+    }
+
+    /// Move the post-write dialog's selection by a number of answers.
+    fn move_choice(&mut self, by: i32) -> bool {
+        let Some(next) = self.next else {
+            return false;
+        };
+        let choices = self.next_choices();
+        let position = choices.iter().position(|&c| c == next).unwrap_or(0) as i32;
+        let target = (position + by).clamp(0, choices.len() as i32 - 1) as usize;
+        self.next = Some(choices[target]);
+        self.sync();
+        true
     }
 
     fn finish(&mut self, next: Next) {
+        // Wait for the boot entry being installed
+        if self.boot.busy {
+            return;
+        }
         match next {
             Next::Verify => {
                 self.next = None;
@@ -1316,13 +1456,43 @@ impl Controller {
                 }
                 self.last_progress = None;
             }
-            Next::Reboot => reboot(),
+            Next::InstallEntry | Next::InstallUki => self.install_boot(next),
             Next::Back => {
                 self.next = None;
                 self.state.write_progress = None;
                 self.page = Page::Images;
             }
         }
+    }
+
+    /// Install a boot entry for the written disk in the background.
+    fn install_boot(&mut self, choice: Next) {
+        let Some(device) = self.state.written_device() else {
+            return;
+        };
+        let label = self
+            .state
+            .selected_image_label()
+            .unwrap_or_else(|| "goldboot image".into());
+        let uki = self.boot.uki.clone();
+        self.boot.busy = true;
+        self.boot.status = if choice == Next::InstallUki {
+            "Installing goldboot...".into()
+        } else {
+            "Installing the boot entry...".into()
+        };
+        std::thread::spawn(move || {
+            let result = match (choice, uki) {
+                (Next::InstallUki, Some(uki)) => crate::boot::install_uki(&device, &uki),
+                (Next::InstallUki, None) => Err(anyhow::anyhow!("goldboot.efi wasn't found")),
+                _ => crate::boot::install_boot_entry(&device, &label),
+            }
+            .map_err(|e| {
+                error!(error = %format!("{e:#}"), "Failed to install a boot entry");
+                format!("Failed to install the boot entry: {e:#}")
+            });
+            post(Event::BootInstalled { choice, result });
+        });
     }
 
     fn open_login(&mut self) {
@@ -1543,6 +1713,10 @@ impl Controller {
                     hotkey("F5", "Registry Login", "login"),
                     hotkey("Enter", "Select Image", "select"),
                 ];
+                // UKI mode reboots on Esc
+                if !cfg!(feature = "uki") {
+                    hotkeys.push(hotkey("F12", "Reboot", "reboot"));
+                }
                 if cfg!(feature = "debug-shell") {
                     hotkeys.push(hotkey("F9", "Debug Shell", "shell"));
                 }
@@ -1785,16 +1959,15 @@ impl Controller {
         };
 
         if finished && self.next.is_none() {
-            // Offer the most likely next step first
-            let choices = self.next_choices();
-            self.next = Some(if choices.contains(&Next::Verify) {
-                Next::Verify
-            } else {
-                Next::Reboot
-            });
+            if self.boot.uki.is_none() && self.state.written_device().is_some() {
+                self.boot.uki = crate::boot::find_goldboot_efi();
+            }
+            self.next = Some(self.default_choice());
         }
         let choices = self.next_choices();
         app.set_apply_finished(self.next.is_some());
+        app.set_apply_status(self.boot.status.clone().into());
+        app.set_apply_busy(self.boot.busy);
         update(
             &self.models.apply_choices,
             choices.iter().map(|c| c.hotkey()).collect(),
@@ -1878,6 +2051,7 @@ impl Controller {
 
         app.set_error(self.error.clone().unwrap_or_default().into());
         app.set_sudo_open(self.sudo_open);
+        app.set_reboot_open(self.reboot_open);
         app.set_login_open(self.login.open);
         app.set_login_busy(self.login.busy);
         app.set_login_error(self.login.error.clone().into());

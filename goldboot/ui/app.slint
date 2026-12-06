@@ -224,6 +224,10 @@ export component App inherits Window {
     in property <string> apply-finished-title;
     in property <[Hotkey]> apply-choices;
     in property <int> apply-choice;
+    // What happened to the boot entry installed last, and whether one is
+    // being installed
+    in property <string> apply-status;
+    in property <bool> apply-busy;
 
     in property <string> console-title;
     in property <string> console-status;
@@ -244,6 +248,8 @@ export component App inherits Window {
 
     // Offer to restart under sudo, which writing to devices needs
     in property <bool> sudo-open;
+    // Ask before rebooting the machine
+    in property <bool> reboot-open;
 
     in property <bool> terminal-open;
     in property <image> terminal-screen;
@@ -363,6 +369,8 @@ export component App inherits Window {
                 finished-title: root.apply-finished-title;
                 choices: root.apply-choices;
                 choice: root.apply-choice;
+                status: root.apply-status;
+                busy: root.apply-busy;
                 action(name) => {
                     root.action(name);
                 }
@@ -444,6 +452,35 @@ export component App inherits Window {
                 primary: true;
                 clicked => {
                     root.action("sudo-yes");
+                }
+            }
+        }
+    }
+
+    if root.reboot-open: Dialog {
+        DialogTitle {
+            text: "Reboot";
+        }
+        Text {
+            text: "Reboot this machine now?";
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            Button {
+                text: "[N] No";
+                clicked => {
+                    root.action("reboot-no");
+                }
+            }
+            Button {
+                text: "[Y] Yes";
+                primary: true;
+                clicked => {
+                    root.action("reboot-yes");
                 }
             }
         }

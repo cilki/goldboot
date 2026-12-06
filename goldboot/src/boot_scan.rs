@@ -103,6 +103,7 @@ pub fn chain_load(target: &BootTarget) -> Result<u16> {
         &target.esp,
         &format!("goldboot: {}", target.label),
         &target.efi_path,
+        true,
     )
 }
 

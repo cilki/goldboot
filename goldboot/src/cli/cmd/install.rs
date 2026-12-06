@@ -1,4 +1,6 @@
-use crate::boot::{EspInfo, describe_boot_entry, register_boot_entry};
+use crate::boot::{
+    EspInfo, UKI_EFI_PATH, describe_boot_entry, goldboot_efi_path, register_boot_entry,
+};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use std::{
@@ -46,14 +48,6 @@ impl Included {
     }
 }
 
-/// Where goldboot.efi is installed on this machine.
-fn goldboot_efi_path() -> PathBuf {
-    match std::env::var("GOLDBOOT_EFI") {
-        Ok(path) => PathBuf::from(path),
-        Err(_) => PathBuf::from("/var/lib/goldboot/goldboot.efi"),
-    }
-}
-
 pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
     match cmd {
         super::Commands::Install {
@@ -77,12 +71,12 @@ pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
 
-                let args: Vec<String> = std::env::args().collect();
-                let status = std::process::Command::new("sudo").args(&args).status();
-
-                return match status {
-                    Ok(s) if s.success() => ExitCode::SUCCESS,
-                    _ => ExitCode::FAILURE,
+                return match crate::sudo::reinvoke() {
+                    Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                    Err(err) => {
+                        error!(error = %err, "Failed to run sudo");
+                        ExitCode::FAILURE
+                    }
                 };
             }
 
@@ -162,7 +156,7 @@ pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
                 plan_lines.push(String::new());
                 plan_lines.push("EFI variables that would be changed:".to_owned());
                 let description = match esp_from_boot_mount() {
-                    Ok(esp) => describe_boot_entry(&esp, "goldboot", "\\EFI\\Boot\\goldboot.efi")
+                    Ok(esp) => describe_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true)
                         .unwrap_or_else(|err| {
                             format!("  (could not determine EFI variable changes: {err})")
                         }),
@@ -229,8 +223,7 @@ pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
             if !takeover && dest == "/boot" {
                 match esp_from_boot_mount() {
                     Ok(esp) => {
-                        if let Err(err) =
-                            register_boot_entry(&esp, "goldboot", "\\EFI\\Boot\\goldboot.efi")
+                        if let Err(err) = register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true)
                         {
                             warn!(error = ?err, "Failed to set BootNext EFI variable; boot entry must be created manually");
                         }

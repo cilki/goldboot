@@ -11,6 +11,8 @@ pub mod gpt;
 #[cfg(feature = "ui")]
 pub mod gui;
 pub mod registry;
+#[cfg(any(feature = "cli", feature = "ui"))]
+pub mod sudo;
 
 /// Returns whether a buffer of `size` bytes can fit in available memory (with a 2% safety buffer).
 #[cfg(any(feature = "cli", feature = "ui"))]

@@ -106,6 +106,8 @@ ui = [
   "dep:base64",
   "dep:block-utils",
   "dep:cilki",
+  "dep:fatfs",
+  "dep:fscommon",
   "dep:png",
   "dep:resvg",
   "dep:slint",
@@ -125,8 +127,6 @@ uki = [
   "slint/backend-linuxkms",
   "slint/backend-linuxkms-libinput",
   "slint/backend-linuxkms-noseat",
-  "dep:fatfs",
-  "dep:fscommon",
 ]
 
 # The terminal UKI mode opens on F9. Enable it with "gui" to try it on the

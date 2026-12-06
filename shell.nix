@@ -12,4 +12,10 @@ mkShell rec {
   # partition's filesystem after a deploy.
   buildInputs = [ cmake libclang openssl udev libinput fontconfig wayland libxkbcommon libGL qemu swtpm util-linux e2fsprogs ntfs3g ];
   LD_LIBRARY_PATH = lib.makeLibraryPath buildInputs;
+  # Slint's winit backend dlopens its windowing libraries. sudo drops
+  # LD_LIBRARY_PATH, so the GUI also finds them through the binary's RUNPATH
+  # (like the nixpkgs package does).
+  RUSTFLAGS = "-C link-arg=-Wl,-rpath,${
+      lib.makeLibraryPath [ wayland libxkbcommon libx11 libxcursor libxi libxcb ]
+    }";
 }

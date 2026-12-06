@@ -1,10 +1,9 @@
-use crate::boot::register_deployed_boot_entry;
 use crate::fs::resize_partition_fs;
 use crate::gpt::{extend_last_partition, fixup_backup_gpt};
 use crate::registry::protocol::RegistryImageEntry;
 use crate::{can_preload, registry::Client};
 use goldboot_image::ImageHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, warn};
@@ -253,10 +252,8 @@ impl Default for AppState {
 }
 
 /// Post-write steps shared by the local and stream write paths: extend the
-/// trailing partition to fill the device, fix up the backup GPT, resize the
-/// filesystem inside, and register an EFI boot entry pointing at the new
-/// disk's ESP. GUI/UKI always runs all three — the CLI has flags but the GUI
-/// is purpose-built for "deploy and reboot this machine."
+/// trailing partition to fill the device, fix up the backup GPT, and resize
+/// the filesystem inside. Boot entries are left to the post-write dialog.
 ///
 /// `progress` is used to signal indeterminate-duration steps to the UI
 /// (currently just `expanding_fs` around the filesystem resize).
@@ -290,7 +287,6 @@ fn post_write_hooks(
         }
     }
 
-    register_deployed_boot_entry(device_path);
     Ok(())
 }
 
@@ -437,6 +433,29 @@ impl AppState {
                 .find(|e| &e.name == name && &e.tag == tag)
                 .map(|e| e.size),
         }
+    }
+
+    /// The name the selected image is shown by.
+    pub fn selected_image_label(&self) -> Option<String> {
+        match self.selected_image.as_ref()? {
+            SelectedImage::Local(id) => self
+                .images
+                .iter()
+                .find(|i| &i.id == id)
+                .map(|i| i.primary_header.name_str()),
+            SelectedImage::Registry { name, tag, .. } => Some(format!("{name}:{tag}")),
+        }
+    }
+
+    /// The device an image was successfully written to, once the write is
+    /// done (and not for a verify-only run).
+    pub fn written_device(&self) -> Option<PathBuf> {
+        let progress = self.write_progress.as_ref()?.lock().ok()?;
+        if !progress.finished || progress.verify_only {
+            return None;
+        }
+        let device = self.selected_device.as_ref()?;
+        Some(PathBuf::from(format!("/dev/{}", device.name)))
     }
 
     /// Load the selected image and spawn a background thread that writes it to the selected

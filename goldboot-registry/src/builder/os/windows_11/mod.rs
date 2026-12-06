@@ -385,7 +385,10 @@ impl Windows11 {
                                     ),
                                 ],
                             }),
-                            // GPT for UEFI: ESP, MSR, then Windows
+                            // GPT for UEFI: ESP, MSR, recovery, then Windows. Without
+                            // a recovery partition, Setup carves one out after
+                            // Windows, and deploying would grow that one instead
+                            // of Windows (it grows the last partition).
                             DiskConfiguration: Some(DiskConfiguration {
                                 WillShowUI: Some("OnError".into()),
                                 Disk: Disk {
@@ -407,6 +410,13 @@ impl Windows11 {
                                             },
                                             CreatePartition {
                                                 Order: "3".into(),
+                                                Size: Some("1000".into()),
+                                                Extend: None,
+                                                Type: "Primary".into(),
+                                                action: Some("add".into()),
+                                            },
+                                            CreatePartition {
+                                                Order: "4".into(),
                                                 Size: None,
                                                 Extend: Some("true".into()),
                                                 Type: "Primary".into(),
@@ -429,10 +439,22 @@ impl Windows11 {
                                             ModifyPartition {
                                                 Active: None,
                                                 Format: "NTFS".into(),
-                                                Label: "Windows".into(),
-                                                Letter: Some("C".into()),
+                                                Label: "Recovery".into(),
+                                                Letter: None,
                                                 Order: "2".into(),
                                                 PartitionID: "3".into(),
+                                                TypeID: Some(
+                                                    "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC".into(),
+                                                ),
+                                                action: Some("add".into()),
+                                            },
+                                            ModifyPartition {
+                                                Active: None,
+                                                Format: "NTFS".into(),
+                                                Label: "Windows".into(),
+                                                Letter: Some("C".into()),
+                                                Order: "3".into(),
+                                                PartitionID: "4".into(),
                                                 TypeID: None,
                                                 action: Some("add".into()),
                                             },
@@ -454,7 +476,7 @@ impl Windows11 {
                                     }),
                                     InstallTo: Some(InstallTo {
                                         DiskID: "0".into(),
-                                        PartitionID: "3".into(),
+                                        PartitionID: "4".into(),
                                     }),
                                     WillShowUI: Some("OnError".into()),
                                     InstallToAvailablePartition: None,
@@ -708,7 +730,8 @@ mod tests {
             // GPT for UEFI
             r#"<CreatePartition wcm:action="add"><Order>1</Order><Size>300</Size><Type>EFI</Type></CreatePartition>"#,
             r#"<Type>MSR</Type>"#,
-            r#"<InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>"#,
+            r#"<InstallTo><DiskID>0</DiskID><PartitionID>4</PartitionID></InstallTo>"#,
+            r#"<TypeID>DE94BBA4-06D1-4D40-A16A-BFD50179D6AC</TypeID>"#,
             // The edition and its generic key
             r#"<Key>/IMAGE/NAME</Key><Value>Windows 11 Pro</Value>"#,
             r#"<Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key>"#,

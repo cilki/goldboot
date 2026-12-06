@@ -219,6 +219,10 @@ export component ApplyPage inherits Rectangle {
     in property <string> finished-title;
     in property <[Hotkey]> choices;
     in property <int> choice;
+    // What happened to the boot entry installed last
+    in property <string> status;
+    // A boot entry is being installed
+    in property <bool> busy;
     callback action(string);
 
     Image {
@@ -318,6 +322,16 @@ export component ApplyPage inherits Rectangle {
             color: Theme.danger;
             font-size: 12px;
             wrap: word-wrap;
+        }
+        if root.status != "": Text {
+            text: root.status;
+            color: Theme.text;
+            font-size: 13px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.busy: Bar {
+            busy: true;
         }
         Text {
             text: "What would you like to do next?";
