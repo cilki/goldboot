@@ -15,7 +15,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::Instant,
 };
 use tracing::{info, warn};
 
@@ -131,12 +131,6 @@ pub struct Builder {
 
     /// State shared with whoever is observing or driving this build
     pub session: Arc<BuildSession>,
-
-    /// End time of the run
-    pub end_time: Option<SystemTime>,
-
-    /// Start time of the run
-    pub start_time: Option<SystemTime>,
 }
 
 impl Builder {
@@ -149,16 +143,15 @@ impl Builder {
         session: Arc<BuildSession>,
     ) -> Result<Self> {
         let tmp = tempfile::tempdir().context("failed to create a temporary directory")?;
+        let first = ElementState::new(&work_dir, &name, 0);
 
         Ok(Self {
             accel: detect_accel(),
-            end_time: None,
             qcow: None,
             resources: VmResources::default_for(OsCategory::Linux),
             resume_from: None,
-            qcow_path: element_qcow_path(&work_dir, &name, 0),
-            ssh_dir: element_ssh_dir(&work_dir, &name, 0),
-            start_time: None,
+            qcow_path: first.qcow,
+            ssh_dir: first.ssh_dir,
             vnc_port: find_open_port(5900, 5999),
             name,
             elements,
@@ -194,7 +187,7 @@ impl Builder {
 
     /// Run the image build process and write the image to `options.output`.
     pub fn run(&mut self, options: BuildOptions) -> Result<()> {
-        self.start_time = Some(SystemTime::now());
+        let start_time = Instant::now();
         validate_ref_segment(&options.tag)?;
 
         let arch = self.arch()?;
@@ -209,41 +202,19 @@ impl Builder {
 
         // Each element builds into its own working qcow2, which its VM
         // attaches as the primary drive.
-        let qcow_paths: Vec<PathBuf> = (0..self.elements.len())
-            .map(|i| element_qcow_path(&self.work_dir, &self.name, i))
+        let states: Vec<ElementState> = (0..self.elements.len())
+            .map(|i| ElementState::new(&self.work_dir, &self.name, i))
             .collect();
         let alloy_path = alloy_qcow_path(&self.work_dir, &self.name);
         if let Some(parent) = alloy_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let vars_paths: Vec<PathBuf> = (0..self.elements.len())
-            .map(|i| element_vars_path(&self.work_dir, &self.name, i))
-            .collect();
-        let ssh_dirs: Vec<PathBuf> = (0..self.elements.len())
-            .map(|i| element_ssh_dir(&self.work_dir, &self.name, i))
-            .collect();
-
-        let config_paths: Vec<PathBuf> = (0..self.elements.len())
-            .map(|i| element_config_path(&self.work_dir, &self.name, i))
-            .collect();
-
         if options.clean {
-            for path in qcow_paths
-                .iter()
-                .chain(&vars_paths)
-                .chain(&config_paths)
-                .chain([&alloy_path])
-            {
-                if path.exists() {
-                    std::fs::remove_file(path)?;
-                }
+            for state in &states {
+                state.discard()?;
             }
-            for dir in &ssh_dirs {
-                if dir.exists() {
-                    std::fs::remove_dir_all(dir)?;
-                }
-            }
+            remove_if_exists(&alloy_path)?;
         }
 
         // Multiboot images embed goldboot.efi as the default
@@ -264,11 +235,10 @@ impl Builder {
         }
 
         let mut netboot = None;
-        for (i, path) in qcow_paths.iter().enumerate() {
+        for (i, state) in states.iter().enumerate() {
             // Checkpoints only apply to the configuration they were made
             // with. Discard them when it changed, and discard a snapshotless
             // qcow left behind by a failed run.
-            let config_path = element_config_path(&self.work_dir, &self.name, i);
             // A checkpoint only restores into a VM with the CPUs and memory
             // it was taken with, so what the VM really gets counts too
             let resources = self.elements[i].0.os_resources()?.fit_host();
@@ -278,11 +248,11 @@ impl Builder {
                     .0
                     .serialize_ron(&ron::ser::PrettyConfig::default())?
             );
-            if path.exists() {
-                let stale = match Qcow3::open(path) {
+            if state.qcow.exists() {
+                let stale = match Qcow3::open(&state.qcow) {
                     Ok(qcow) if qcow.snapshots.is_empty() => true,
                     Ok(_) => {
-                        let changed = std::fs::read_to_string(&config_path)
+                        let changed = std::fs::read_to_string(&state.config)
                             .map(|previous| previous != config)
                             .unwrap_or(true);
                         if changed {
@@ -293,39 +263,32 @@ impl Builder {
                     Err(_) => true,
                 };
                 if stale {
-                    std::fs::remove_file(path)?;
-                    if vars_paths[i].exists() {
-                        std::fs::remove_file(&vars_paths[i])?;
-                    }
-                    if ssh_dirs[i].exists() {
-                        std::fs::remove_dir_all(&ssh_dirs[i])?;
-                    }
+                    state.discard()?;
                 }
             }
-            std::fs::write(&config_path, &config)?;
+            std::fs::write(&state.config, &config)?;
 
-            self.qcow_path = path.clone();
-            self.ssh_dir = ssh_dirs[i].clone();
+            self.qcow_path = state.qcow.clone();
+            self.ssh_dir = state.ssh_dir.clone();
             self.resources = resources;
-            self.qcow = Some(if path.exists() {
-                Qcow3::open(path)?
+            self.qcow = Some(if state.qcow.exists() {
+                Qcow3::open(&state.qcow)?
             } else {
                 let minimum_size = self.elements[i].0.os_minimum_size();
                 // qemu-img rounds up to the next 512-byte sector, so align the
                 // requested minimum up to that boundary ourselves. This honors the
                 // requested minimum while guaranteeing the disk is exactly this size.
-                Qcow3::create(path, minimum_size.next_multiple_of(512))?
+                Qcow3::create(&state.qcow, minimum_size.next_multiple_of(512))?
             });
 
             // Split firmware keeps the element's EFI variables in a store of
             // its own, checkpointed along with its disk
             self.vars_path = match &firmware.vars_template {
                 Some(template) => {
-                    let vars_path = &vars_paths[i];
-                    if !vars_path.exists() {
-                        ovmf::create_vars(template, vars_path)?;
+                    if !state.vars.exists() {
+                        ovmf::create_vars(template, &state.vars)?;
                     }
-                    Some(vars_path.clone())
+                    Some(state.vars.clone())
                 }
                 None => None,
             };
@@ -359,9 +322,9 @@ impl Builder {
         // Combine per-element disks into a single multiboot disk
         if let Some(goldboot_efi_path) = goldboot_efi_path {
             self.session.set_phase(BuildPhase::Merging);
-            let sources = qcow_paths
+            let sources = states
                 .iter()
-                .map(Qcow3::open)
+                .map(|state| Qcow3::open(&state.qcow))
                 .collect::<Result<Vec<_>>>()?;
             alloy::merge_qcows(&sources, &alloy_path, &goldboot_efi_path, arch)?;
             self.qcow_path = alloy_path;
@@ -414,44 +377,60 @@ impl Builder {
             |bytes, total| session.add_converted(bytes, total),
         )?;
 
-        self.end_time = Some(SystemTime::now());
-        info!(
-            duration = ?self.start_time.unwrap().elapsed()?,
-            "Build completed",
-        );
+        info!(duration = ?start_time.elapsed(), "Build completed");
 
         Ok(())
     }
 }
 
-/// Return the working qcow2 path for the element at `index` of the image
-/// with the given name. The path is stable across builds so a later build of
-/// the same image resumes from the last checkpoint.
-pub fn element_qcow_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
-    let base = work_dir.join("qcow").join(format!("{name}.qcow2"));
-    if index == 0 {
-        base
-    } else {
-        base.with_extension(format!("{index}.qcow2"))
+/// The state kept between builds for the element at `index` of the image
+/// with the given name. The paths are stable across builds so a later build
+/// of the same image resumes from the last checkpoint.
+struct ElementState {
+    /// Working qcow2
+    qcow: PathBuf,
+
+    /// UEFI variable store, checkpointed along with the qcow2
+    vars: PathBuf,
+
+    /// The configuration the qcow2 was built from
+    config: PathBuf,
+
+    /// SSH keys the guest was set up to trust
+    ssh_dir: PathBuf,
+}
+
+impl ElementState {
+    fn new(work_dir: &Path, name: &str, index: usize) -> Self {
+        let qcow = work_dir.join("qcow").join(match index {
+            0 => format!("{name}.qcow2"),
+            _ => format!("{name}.{index}.qcow2"),
+        });
+        Self {
+            vars: qcow.with_extension("vars.qcow2"),
+            config: qcow.with_extension("ron"),
+            ssh_dir: qcow.with_extension("ssh"),
+            qcow,
+        }
+    }
+
+    /// Delete the element's state so it's built from scratch.
+    fn discard(&self) -> Result<()> {
+        remove_if_exists(&self.qcow)?;
+        remove_if_exists(&self.vars)?;
+        remove_if_exists(&self.config)?;
+        if self.ssh_dir.exists() {
+            std::fs::remove_dir_all(&self.ssh_dir)?;
+        }
+        Ok(())
     }
 }
 
-/// Return the path of the UEFI variable store that belongs with the working
-/// qcow2 of the element at `index`.
-pub fn element_vars_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
-    element_qcow_path(work_dir, name, index).with_extension("vars.qcow2")
-}
-
-/// Return the path of the configuration the working qcow2 of the element at
-/// `index` was built from.
-pub fn element_config_path(work_dir: &Path, name: &str, index: usize) -> PathBuf {
-    element_qcow_path(work_dir, name, index).with_extension("ron")
-}
-
-/// Return the directory of the SSH keys that belong with the working qcow2
-/// of the element at `index`.
-pub fn element_ssh_dir(work_dir: &Path, name: &str, index: usize) -> PathBuf {
-    element_qcow_path(work_dir, name, index).with_extension("ssh")
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Return the path of the merged multiboot ("alloy") qcow2 for the image
@@ -493,26 +472,17 @@ mod tests {
     #[test]
     fn qcow_paths_are_keyed_by_image_name() {
         let work_dir = Path::new("/data/.build");
+        let first = ElementState::new(work_dir, "alpine", 0);
+        assert_eq!(first.qcow, Path::new("/data/.build/qcow/alpine.qcow2"));
+        assert_eq!(first.vars, Path::new("/data/.build/qcow/alpine.vars.qcow2"));
+        assert_eq!(first.config, Path::new("/data/.build/qcow/alpine.ron"));
+        let third = ElementState::new(work_dir, "alpine", 2);
+        assert_eq!(third.qcow, Path::new("/data/.build/qcow/alpine.2.qcow2"));
         assert_eq!(
-            element_qcow_path(work_dir, "alpine", 0),
-            Path::new("/data/.build/qcow/alpine.qcow2")
-        );
-        assert_eq!(
-            element_qcow_path(work_dir, "alpine", 2),
-            Path::new("/data/.build/qcow/alpine.2.qcow2")
-        );
-        assert_eq!(
-            element_vars_path(work_dir, "alpine", 0),
-            Path::new("/data/.build/qcow/alpine.vars.qcow2")
-        );
-        assert_eq!(
-            element_vars_path(work_dir, "alpine", 2),
+            third.vars,
             Path::new("/data/.build/qcow/alpine.2.vars.qcow2")
         );
-        assert_eq!(
-            element_ssh_dir(work_dir, "alpine", 2),
-            Path::new("/data/.build/qcow/alpine.2.ssh")
-        );
+        assert_eq!(third.ssh_dir, Path::new("/data/.build/qcow/alpine.2.ssh"));
         assert_eq!(
             alloy_qcow_path(work_dir, "alpine"),
             Path::new("/data/.build/qcow/alpine.alloy.qcow2")
