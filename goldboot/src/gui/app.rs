@@ -96,6 +96,11 @@ enum Event {
     Refreshed(Result<Snapshot, String>),
     /// Something done in the background, and why it failed if it did
     Done(Result<(), String>),
+    /// The registry was asked to remove what a row stands for
+    Removed {
+        row: Row,
+        result: Result<(), String>,
+    },
     VmStarted(TestVmStatus),
     /// The screen an image was built with, if it has one
     Screenshot {
@@ -352,6 +357,9 @@ struct Controller {
     screenshot: Option<(SelectedImage, Option<Image>)>,
     /// Why the last refresh failed
     registry_error: Option<String>,
+    /// Rows of test VMs being stopped and images being deleted, hidden until
+    /// the registry no longer reports them
+    hidden: Vec<Row>,
     refreshing: bool,
     last_refresh: Option<Instant>,
 
@@ -370,6 +378,8 @@ struct Controller {
     sudo_open: bool,
     /// Asking whether to reboot
     reboot_open: bool,
+    /// Asking whether to delete this image from the registry
+    delete_open: Option<(String, String)>,
 
     /// The answer the post-write dialog has selected, once it's shown
     next: Option<Next>,
@@ -447,6 +457,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         vm_screens: HashMap::new(),
         screenshot: None,
         registry_error: None,
+        hidden: Vec::new(),
         refreshing: false,
         last_refresh: None,
         image_row: None,
@@ -458,6 +469,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         login: Login::default(),
         sudo_open: false,
         reboot_open: false,
+        delete_open: None,
         next: None,
         boot: BootSetup::default(),
         last_progress: None,
@@ -673,6 +685,17 @@ impl Controller {
                 match result {
                     Ok(snapshot) => {
                         self.registry_error = None;
+                        self.hidden.retain(|row| match row {
+                            Row::Registry { name, tag } => snapshot
+                                .images
+                                .iter()
+                                .any(|image| &image.name == name && &image.tag == tag),
+                            Row::Vm(id) => snapshot
+                                .vms
+                                .iter()
+                                .any(|vm| &vm.id == id && vm.state.is_active()),
+                            _ => false,
+                        });
                         self.state.registry_images = snapshot.images;
                         self.builds = snapshot.builds;
                         self.vms = snapshot.vms;
@@ -693,6 +716,13 @@ impl Controller {
             }
             Event::Done(result) => {
                 if let Err(e) = result {
+                    self.show_error(e);
+                }
+                self.refresh();
+            }
+            Event::Removed { row, result } => {
+                if let Err(e) = result {
+                    self.hidden.retain(|r| r != &row);
                     self.show_error(e);
                 }
                 self.refresh();
@@ -861,11 +891,34 @@ impl Controller {
         });
     }
 
+    /// Have the registry remove what a row stands for, in the background,
+    /// hiding the row meanwhile.
+    fn remove(
+        &mut self,
+        row: Row,
+        work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let Some(client) = self.client() else { return };
+        self.hidden.push(row.clone());
+        std::thread::spawn(move || {
+            let result = work(&client).map_err(|e| format!("{e:#}"));
+            post(Event::Removed { row, result });
+        });
+    }
+
     fn stop_vm(&mut self, id: String) {
         if self.pending_console.as_ref() == Some(&id) {
             self.pending_console = None;
         }
-        self.in_background(move |client| client.stop_vm(&id));
+        self.remove(Row::Vm(id.clone()), move |client| client.stop_vm(&id));
+    }
+
+    fn delete_image(&mut self, name: String, tag: String) {
+        let row = Row::Registry {
+            name: name.clone(),
+            tag: tag.clone(),
+        };
+        self.remove(row, move |client| client.delete_image(&name, &tag));
     }
 
     // ── Test VM consoles ────────────────────────────────────────────────
@@ -985,6 +1038,14 @@ impl Controller {
             }
             return true;
         }
+        if self.delete_open.is_some() {
+            match text.to_ascii_lowercase().as_str() {
+                "y" => self.action("delete-yes"),
+                "n" | KEY_ESCAPE => self.action("delete-no"),
+                _ => {}
+            }
+            return true;
+        }
         if self.login.open {
             if text == KEY_ESCAPE {
                 self.action("login-cancel");
@@ -1020,6 +1081,7 @@ impl Controller {
             (_, KEY_END) => return self.move_selection(10_000),
             (Page::Images, KEY_ESCAPE) => "quit",
             (Page::Images, KEY_F5) => "login",
+            (Page::Images, KEY_DELETE) => "delete-image",
             #[cfg(not(feature = "uki"))]
             (Page::Images, KEY_F12) => "reboot",
             (Page::Image, "s" | "S" | KEY_DELETE) => "stop-vm",
@@ -1067,6 +1129,23 @@ impl Controller {
             }
             "reboot-no" => {
                 self.reboot_open = false;
+                self.focus_main();
+            }
+            "delete-image" => {
+                if self.page == Page::Images
+                    && let Some(Row::Registry { name, tag }) = self.selected_row()
+                {
+                    self.delete_open = Some((name, tag));
+                }
+            }
+            "delete-yes" => {
+                if let Some((name, tag)) = self.delete_open.take() {
+                    self.delete_image(name, tag);
+                }
+                self.focus_main();
+            }
+            "delete-no" => {
+                self.delete_open = None;
                 self.focus_main();
             }
             "login" => self.open_login(),
@@ -1249,10 +1328,15 @@ impl Controller {
         true
     }
 
+    /// The selected row of the list on show.
+    fn selected_row(&self) -> Option<Row> {
+        let rows = self.rows();
+        self.selected(&rows).map(|i| rows[i].0.clone())
+    }
+
     /// Act on the selected row.
     fn activate(&mut self) {
-        let rows = self.rows();
-        let Some(row) = self.selected(&rows).map(|i| rows[i].0.clone()) else {
+        let Some(row) = self.selected_row() else {
             return;
         };
         match row {
@@ -1617,12 +1701,10 @@ impl Controller {
                             ..item("Test in a VM")
                         },
                     ));
-                    for vm in self
-                        .vms
-                        .iter()
-                        .rev()
-                        .filter(|vm| &vm.name == name && &vm.tag == tag)
-                    {
+                    // Failed VMs stay to show why
+                    for vm in self.vms.iter().rev().filter(|vm| {
+                        &vm.name == name && &vm.tag == tag && vm.state != TestVmState::Stopped
+                    }) {
                         let screen = self.vm_screens.get(&vm.id);
                         rows.push((
                             Row::Vm(vm.id.clone()),
@@ -1688,6 +1770,7 @@ impl Controller {
             }
             _ => {}
         }
+        rows.retain(|(row, _)| !self.hidden.contains(row));
         rows
     }
 
@@ -1713,6 +1796,9 @@ impl Controller {
                     hotkey("F5", "Registry Login", "login"),
                     hotkey("Enter", "Select Image", "select"),
                 ];
+                if matches!(self.selected_row(), Some(Row::Registry { .. })) {
+                    hotkeys.push(hotkey("Del", "Delete Image", "delete-image"));
+                }
                 // UKI mode reboots on Esc
                 if !cfg!(feature = "uki") {
                     hotkeys.push(hotkey("F12", "Reboot", "reboot"));
@@ -2052,6 +2138,13 @@ impl Controller {
         app.set_error(self.error.clone().unwrap_or_default().into());
         app.set_sudo_open(self.sudo_open);
         app.set_reboot_open(self.reboot_open);
+        app.set_delete_image(
+            self.delete_open
+                .as_ref()
+                .map(|(name, tag)| format!("{name}:{tag}"))
+                .unwrap_or_default()
+                .into(),
+        );
         app.set_login_open(self.login.open);
         app.set_login_busy(self.login.busy);
         app.set_login_error(self.login.error.clone().into());

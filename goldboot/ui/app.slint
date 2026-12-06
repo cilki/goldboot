@@ -250,6 +250,8 @@ export component App inherits Window {
     in property <bool> sudo-open;
     // Ask before rebooting the machine
     in property <bool> reboot-open;
+    // Ask before deleting this image from the registry, if not empty
+    in property <string> delete-image;
 
     in property <bool> terminal-open;
     in property <image> terminal-screen;
@@ -481,6 +483,35 @@ export component App inherits Window {
                 primary: true;
                 clicked => {
                     root.action("reboot-yes");
+                }
+            }
+        }
+    }
+
+    if root.delete-image != "": Dialog {
+        DialogTitle {
+            text: "Delete Image";
+        }
+        Text {
+            text: "Delete " + root.delete-image + " from the registry? This can't be undone.";
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            Button {
+                text: "[N] No";
+                clicked => {
+                    root.action("delete-no");
+                }
+            }
+            Button {
+                text: "[Y] Yes";
+                primary: true;
+                clicked => {
+                    root.action("delete-yes");
                 }
             }
         }

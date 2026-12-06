@@ -338,15 +338,17 @@ pub struct Hardware<'a> {
 
 impl QemuArgs {
     pub fn new(hardware: Hardware) -> Self {
-        // TODO nvme?
+        // Windows has no virtio drivers out of the box, but it has NVMe ones
+        let (disk_interface, disk_device) = match hardware.os_category {
+            OsCategory::Darwin | OsCategory::Linux => ("virtio", None),
+            OsCategory::Windows => (
+                "none,id=disk0",
+                Some(String::from("nvme,drive=disk0,serial=goldboot")),
+            ),
+        };
         let mut drive = vec![format!(
-            "file={},if={},cache=writeback,discard=ignore,format=qcow2",
+            "file={},if={disk_interface},cache=writeback,discard=ignore,format=qcow2",
             hardware.disk.display(),
-            match hardware.os_category {
-                OsCategory::Darwin => "virtio",
-                OsCategory::Linux => "virtio",
-                OsCategory::Windows => "ide",
-            },
         )];
 
         // Split firmware goes in flash next to the VM's own variable store;
@@ -414,7 +416,11 @@ impl QemuArgs {
             tpmdev: vec![],
             boot: String::from("order=c"),
             cpu: cpu.map(String::from),
-            device: [String::from(nic)].into_iter().chain(device).collect(),
+            device: [String::from(nic)]
+                .into_iter()
+                .chain(disk_device)
+                .chain(device)
+                .collect(),
 
             // The VM is only ever seen through VNC
             display: String::from("none"),
@@ -425,8 +431,10 @@ impl QemuArgs {
             global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
             machine: format!("type={machine},accel={}", hardware.accel),
 
-            // Default to 4GB of memory
-            memory: String::from("4G"),
+            memory: String::from(match hardware.os_category {
+                OsCategory::Windows => "8G",
+                _ => "4G",
+            }),
             name: String::from("goldboot"),
             netdev: vec!["user,id=user.0".into()],
             serial: vec![],

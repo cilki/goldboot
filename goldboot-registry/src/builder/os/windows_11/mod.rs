@@ -460,7 +460,7 @@ impl Windows11 {
                                             },
                                         ],
                                     },
-                                    WillWipeDisk: "true".into(),
+                                    WillWipeDisk: "false".into(),
                                     DiskID: "0".into(),
                                     action: Some("add".into()),
                                 },

@@ -118,7 +118,7 @@ a pattern that never matches fails instead of hanging.
 ### Windows guests
 
 Windows has no virtio drivers, so `OsCategory::Windows` VMs get an e1000e NIC
-and an IDE disk, and files reach the guest on USB drives
+and an NVMe disk (and 8G of memory instead of 4G), and files reach the guest on USB drives
 (`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
 `prepare_ssh()` puts sshdog and `goldboot\start.cmd` on a USB drive; run
 `WINDOWS_START_SSH` at the first logon (see `windows_11`) and wait for
