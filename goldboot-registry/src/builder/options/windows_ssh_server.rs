@@ -5,6 +5,7 @@ use crate::builder::{
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
+use ssh_key::Algorithm;
 
 /// An SSH server that starts with Windows: the OpenSSH Server that comes
 /// with Windows, which Windows Update keeps up to date. Users log in with the
@@ -150,44 +151,24 @@ fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Key types sshd takes in `authorized_keys`.
-const KEY_TYPES: [&str; 7] = [
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
-];
-
 /// Why a line can't go in `authorized_keys`, if it can't: it must be a public
-/// key as `ssh-keygen` writes it (`<type> <base64> [comment]`).
+/// key as `ssh-keygen` writes it (`<type> <base64> [comment]`), of a type
+/// sshd takes.
 pub fn authorized_key_error(key: &str) -> Option<String> {
     let short: String = key.chars().take(40).collect();
     if key.contains(['\n', '\r']) {
         return Some(format!("Key '{short}…' must be on one line"));
     }
-    let mut fields = key.split_whitespace();
-    let (Some(kind), Some(data)) = (fields.next(), fields.next()) else {
-        return Some(format!(
-            "Key '{short}' isn't a public key (<type> <base64> [comment])"
-        ));
-    };
-    if !KEY_TYPES.contains(&kind) {
-        return Some(format!(
-            "Key '{short}…' has an unsupported type '{kind}' (expected one of {})",
-            KEY_TYPES.join(", ")
-        ));
+    match ssh_key::PublicKey::from_openssh(key.trim()).map(|k| k.algorithm()) {
+        Err(error) => Some(format!(
+            "Key '{short}…' isn't a public key (<type> <base64> [comment]): {error}"
+        )),
+        // sshd no longer takes DSA keys
+        Ok(algorithm @ (Algorithm::Dsa | Algorithm::Other(_))) => Some(format!(
+            "Key '{short}…' has an unsupported type '{algorithm}'"
+        )),
+        Ok(_) => None,
     }
-    if data.len() < 16
-        || !data
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-    {
-        return Some(format!("Key '{short}…' doesn't have valid key data"));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -291,10 +272,17 @@ mod tests {
             "ssh-ed25519",
             "ssh-dss AAAAB3NzaC1kc3MAAACBAP1/U4EddRIpUt9KnC7s5Of2EbdSPO9EAMMeP4C2USZpRV1AIlH7WT2NWPq",
             "ssh-ed25519 not*base64*at*all*here",
+            // Base64, but not an Ed25519 key
+            "ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            // The type doesn't match the key data
+            "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3TMDMrcY9ctFDJtl7+a3TzgTxQsvR",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5\nruS3TMDMrcY9ctFDJtl7",
             "from=\"10.0.0.1\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3",
         ] {
             assert!(authorized_key_error(bad).is_some(), "{bad} accepted");
         }
+        // A well-formed DSA key, which sshd no longer takes
+        let dsa = authorized_key_error("ssh-dss AAAAB3NzaC1kc3MAAAABBQAAAAEFAAAAAQUAAAABBQ==");
+        assert!(dsa.unwrap().contains("unsupported type 'ssh-dss'"));
     }
 }
