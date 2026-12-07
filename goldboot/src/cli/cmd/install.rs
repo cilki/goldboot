@@ -1,9 +1,8 @@
 use crate::boot::{
     EspInfo, UKI_EFI_PATH, describe_boot_entry, goldboot_efi_path, register_boot_entry,
 };
-use anyhow::{Context, Result, bail};
-use console::Style;
-use dialoguer::{Confirm, theme::ColorfulTheme};
+use anyhow::{Context, Result, anyhow, bail};
+use dialoguer::Confirm;
 use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
@@ -56,10 +55,7 @@ pub fn run(
     takeover: bool,
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
-    let theme = ColorfulTheme {
-        values_style: Style::new().yellow().dim(),
-        ..ColorfulTheme::default()
-    };
+    let theme = super::init::theme();
 
     // If we're not root, ask for confirmation and re-invoke with sudo
     if !dryrun && !whoami::username().map(|u| u == "root").unwrap_or(false) {
@@ -119,60 +115,46 @@ pub fn run(
         gb_dir.join("goldboot.efi")
     };
 
-    // Build a plan description shared by --dryrun and the TTY confirmation prompt.
-    let mut plan_lines: Vec<String> = Vec::new();
-    plan_lines.push("Files that would be written:".to_owned());
-    plan_lines.push(format!(
-        "  {} -> {}  ({})",
-        efi_src.display(),
-        efi_dest.display(),
-        if efi_dest.exists() {
-            "overwrite"
-        } else {
-            "new"
+    // Every file to write, as (source description, destination)
+    let copies: Vec<(String, PathBuf)> =
+        std::iter::once((efi_src.display().to_string(), efi_dest.clone()))
+            .chain(
+                images
+                    .iter()
+                    .map(|image| (image.describe(), gb_dir.join(image.file_name()))),
+            )
+            .collect();
+
+    // When installing to /boot (non-takeover), set BootNext so the firmware boots
+    // goldboot.efi on the next reboot. Takeover mode doesn't need this because
+    // EFI/BOOT/BOOTX64.EFI is already the firmware's default fallback path.
+    let boot_esp = (!takeover && dest == "/boot").then(esp_from_boot_mount);
+
+    if dryrun || std::io::stdout().is_terminal() {
+        if dryrun {
+            println!("Dry run — no changes will be made.\n");
         }
-    ));
-    for image in &images {
-        let dest_path = gb_dir.join(image.file_name());
-        plan_lines.push(format!(
-            "  {} -> {}  ({})",
-            image.describe(),
-            dest_path.display(),
-            if dest_path.exists() {
+        println!("Files that would be written:");
+        for (source, dest_path) in &copies {
+            let state = if dest_path.exists() {
                 "overwrite"
             } else {
                 "new"
-            }
-        ));
-    }
-    if dest == "/boot" {
-        plan_lines.push(String::new());
-        plan_lines.push("EFI variables that would be changed:".to_owned());
-        let description = match esp_from_boot_mount() {
-            Ok(esp) => {
-                describe_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true).unwrap_or_else(|err| {
-                    format!("  (could not determine EFI variable changes: {err})")
-                })
-            }
-            Err(err) => {
-                format!("  (could not determine EFI variable changes: {err})")
-            }
-        };
-        plan_lines.push(description);
-    }
-
-    if dryrun {
-        println!("Dry run — no changes will be made.\n");
-        for line in &plan_lines {
-            println!("{line}");
+            };
+            println!("  {source} -> {}  ({state})", dest_path.display());
         }
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    if std::io::stdout().is_terminal() {
-        for line in &plan_lines {
-            println!("{line}");
+        if let Some(esp) = &boot_esp {
+            let description = match esp {
+                Ok(esp) => describe_boot_entry(esp, "goldboot", UKI_EFI_PATH, true),
+                Err(err) => Err(anyhow!("{err}")),
+            }
+            .unwrap_or_else(|err| format!("  (could not determine EFI variable changes: {err})"));
+            println!("\nEFI variables that would be changed:\n{description}");
         }
+        if dryrun {
+            return Ok(ExitCode::SUCCESS);
+        }
+
         println!();
         if !Confirm::with_theme(&theme)
             .with_prompt("Proceed with installation?")
@@ -182,39 +164,32 @@ pub fn run(
         }
     }
 
-    // Create directories
-    std::fs::create_dir_all(&gb_dir).context("Failed to create goldboot directory")?;
-    if takeover {
-        std::fs::create_dir_all(Path::new(dest).join("EFI/BOOT"))
-            .context("Failed to create EFI/BOOT directory")?;
+    for (_, dest_path) in &copies {
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create {}", parent.display()))?;
+        }
     }
 
-    // Copy goldboot.efi to the EFI boot location
+    // goldboot.efi first, then the images
     std::fs::copy(&efi_src, &efi_dest)
         .with_context(|| format!("Failed to copy EFI binary to {}", efi_dest.display()))?;
-
-    // Copy .gb image files to goldboot directory
-    for image in &images {
-        let dest_path = gb_dir.join(image.file_name());
+    for (image, (_, dest_path)) in images.iter().zip(&copies[1..]) {
         image
-            .install(&dest_path)
+            .install(dest_path)
             .with_context(|| format!("Failed to copy image to {}", dest_path.display()))?;
     }
 
-    // When installing to /boot (non-takeover), set BootNext so the firmware boots
-    // goldboot.efi on the next reboot. Takeover mode doesn't need this because
-    // EFI/BOOT/BOOTX64.EFI is already the firmware's default fallback path.
-    if !takeover && dest == "/boot" {
-        match esp_from_boot_mount() {
-            Ok(esp) => {
-                if let Err(err) = register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true) {
-                    warn!(error = ?err, "Failed to set BootNext EFI variable; boot entry must be created manually");
-                }
-            }
-            Err(err) => {
-                warn!(error = ?err, "Failed to discover ESP from /boot mount; BootNext not set");
+    match boot_esp {
+        Some(Ok(esp)) => {
+            if let Err(err) = register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true) {
+                warn!(error = ?err, "Failed to set BootNext EFI variable; boot entry must be created manually");
             }
         }
+        Some(Err(err)) => {
+            warn!(error = ?err, "Failed to discover ESP from /boot mount; BootNext not set");
+        }
+        None => {}
     }
 
     Ok(ExitCode::SUCCESS)
