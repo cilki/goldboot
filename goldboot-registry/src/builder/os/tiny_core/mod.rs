@@ -2,7 +2,6 @@ use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use std::fmt::Display;
 use strum::{Display, EnumIter, IntoEnumIterator};
 use validator::Validate;
 
@@ -92,7 +91,7 @@ impl BuildImage for TinyCore {
         // Set root password
         ssh.exec(&format!(
             "echo 'root:{}' | sudo chpasswd",
-            self.root_password
+            self.root_password.plaintext()
         ))?;
 
         // Set hostname
@@ -150,18 +149,6 @@ pub enum TinyCoreRelease {
     #[default]
     #[serde(rename = "17.0")]
     V17_0,
-}
-
-impl Display for TinyCoreRelease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                TinyCoreRelease::V17_0 => "17.0",
-            }
-        )
-    }
 }
 
 impl Prompt for TinyCoreRelease {

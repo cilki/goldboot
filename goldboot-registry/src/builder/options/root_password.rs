@@ -1,5 +1,3 @@
-use std::fmt::Display;
-
 use crate::builder::prompt::{Prompt, Prompter};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -34,11 +32,5 @@ impl Prompt for RootPassword {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
         *self = RootPassword::Plaintext(prompter.password("Root password", false)?);
         Ok(())
-    }
-}
-
-impl Display for RootPassword {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "plain:{}", self.plaintext())
     }
 }

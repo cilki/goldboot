@@ -3,7 +3,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::HashMap;
-use std::fmt::Display;
 use strum::{Display, EnumIter, IntoEnumIterator};
 use validator::Validate;
 
@@ -252,22 +251,5 @@ pub enum AlpineRelease {
 impl Prompt for AlpineRelease {
     fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
         Ok(())
-    }
-}
-
-impl Display for AlpineRelease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                AlpineRelease::V3_23 => "v3.23",
-                AlpineRelease::V3_22 => "v3.22",
-                AlpineRelease::V3_21 => "v3.21",
-                AlpineRelease::V3_20 => "v3.20",
-                AlpineRelease::V3_19 => "v3.19",
-                AlpineRelease::Edge => "edge",
-            }
-        )
     }
 }
