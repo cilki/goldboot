@@ -1,7 +1,4 @@
-use crate::builder::{
-    options::windows_users::WindowsUsers,
-    prompt::Prompt,
-};
+use crate::builder::{options::windows_users::WindowsUsers, prompt::Prompt};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
