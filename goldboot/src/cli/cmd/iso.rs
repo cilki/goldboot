@@ -9,23 +9,14 @@ use ubyte::ToByteUnit;
 
 use super::RegistryArgs;
 
-pub fn run(cmd: super::Commands, registry: &RegistryArgs) -> ExitCode {
-    let super::Commands::Iso { command } = cmd else {
-        panic!()
-    };
-    let result = match command {
-        super::IsoCommands::List => list(registry),
-        super::IsoCommands::Info { iso } => info(&iso, registry),
-        super::IsoCommands::Push { file, iso, replace } => push(&file, &iso, replace, registry),
+pub fn run(command: super::IsoCommands, registry: &RegistryArgs) -> Result<ExitCode> {
+    match command {
+        super::IsoCommands::List => list(registry)?,
+        super::IsoCommands::Info { iso } => info(&iso, registry)?,
+        super::IsoCommands::Push { file, iso, replace } => push(&file, &iso, replace, registry)?,
         super::IsoCommands::Delete { isos } => return delete(isos, registry),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{e:#}");
-            ExitCode::FAILURE
-        }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn date(timestamp: u64) -> String {
@@ -102,25 +93,9 @@ fn push(file: &Path, reference: &str, replace: bool, registry: &RegistryArgs) ->
     Ok(())
 }
 
-fn delete(references: Vec<String>, registry: &RegistryArgs) -> ExitCode {
-    let client = match registry.client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut failed = false;
-    for reference in &references {
-        let result = IsoRef::parse(reference).and_then(|iso| client.delete_iso(&iso));
-        if let Err(e) = result {
-            eprintln!("Failed to delete {reference}: {e:#}");
-            failed = true;
-        }
-    }
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+fn delete(references: Vec<String>, registry: &RegistryArgs) -> Result<ExitCode> {
+    let client = registry.client()?;
+    Ok(super::delete_each(&references, |reference| {
+        IsoRef::parse(reference).and_then(|iso| client.delete_iso(&iso))
+    }))
 }

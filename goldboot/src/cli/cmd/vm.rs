@@ -7,21 +7,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use super::VmCommands;
 
-pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
-    let super::Commands::Vm { build, command } = cmd else {
-        panic!()
-    };
-
-    match execute(build, command, registry) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("{e:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn execute(
+pub fn run(
     build: Option<String>,
     command: VmCommands,
     registry: &super::RegistryArgs,
@@ -145,7 +131,7 @@ fn execute(
             let offset = client.build_logs(&id, usize::MAX)?.next;
             client.continue_build(&id, retry)?;
             if !detach {
-                return Ok(super::build::follow(&client, &id, offset));
+                return super::build::follow(&client, &id, offset);
             }
         }
         VmCommands::Abort => {

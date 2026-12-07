@@ -4,7 +4,7 @@ use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use goldboot_image::{DigestTable, ImageHandle, PrimaryHeader, ProtectedHeader};
 use std::{fs::OpenOptions, io::IsTerminal, path::Path, process::ExitCode};
-use tracing::{error, info};
+use tracing::info;
 
 use crate::{
     boot::register_deployed_boot_entry,
@@ -101,41 +101,14 @@ impl Source {
     }
 }
 
-pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
-    let super::Commands::Deploy {
-        image,
-        output,
-        confirm,
-        extend_fs,
-        boot_entry,
-    } = cmd
-    else {
-        panic!()
-    };
-    match deploy(
-        &image,
-        Path::new(&output),
-        confirm,
-        extend_fs,
-        boot_entry,
-        registry,
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            error!("{e:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn deploy(
+pub fn run(
     image: &str,
     output: &Path,
     confirm: bool,
     extend_fs: bool,
     boot_entry: bool,
     registry: &super::RegistryArgs,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let source =
         Source::open(image, registry).with_context(|| format!("Failed to open image '{image}'"))?;
 
@@ -172,7 +145,7 @@ fn deploy(
             .interact()
             .unwrap_or(false)
         {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
 
@@ -214,7 +187,7 @@ fn deploy(
             info!("Skipping boot entry: output is not a block device");
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Print everything we know about the target before asking to overwrite it.

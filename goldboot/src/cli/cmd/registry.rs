@@ -1,8 +1,5 @@
-use anyhow::{Result, bail};
-use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::registry::{Client, DEFAULT_REGISTRY, ImageRef};
@@ -73,22 +70,14 @@ impl RemoteImage {
 }
 
 /// Download `<name>:<tag>` from the registry into a `.gb` file.
-pub fn pull(reference: String, output: Option<PathBuf>, registry: &RegistryArgs) -> ExitCode {
-    let image = match RemoteImage::resolve(&reference, registry) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
+pub fn pull(reference: &str, output: Option<PathBuf>, registry: &RegistryArgs) -> Result<()> {
+    let image = RemoteImage::resolve(reference, registry)?;
     let output =
         output.unwrap_or_else(|| PathBuf::from(format!("{}-{}.gb", image.name, image.tag)));
     info!("Pulling {}:{}", image.name, image.tag);
     if let Err(e) = image.client.pull_to_file(&image.name, &image.tag, &output) {
-        eprintln!("Pull failed: {e}");
         let _ = std::fs::remove_file(&output);
-        return ExitCode::FAILURE;
+        return Err(e.context("Pull failed"));
     }
     println!(
         "Pulled {}:{} to {}",
@@ -96,43 +85,25 @@ pub fn pull(reference: String, output: Option<PathBuf>, registry: &RegistryArgs)
         image.tag,
         output.display()
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// Upload a `.gb` file to the registry under the name and tag recorded in
 /// its header.
-pub fn push(file: &Path, registry: &RegistryArgs) -> ExitCode {
-    let image = match goldboot_image::ImageHandle::open(file) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("Failed to open {}: {e}", file.display());
-            return ExitCode::FAILURE;
-        }
-    };
+pub fn push(file: &Path, registry: &RegistryArgs) -> Result<()> {
+    let image = goldboot_image::ImageHandle::open(file)
+        .with_context(|| format!("Failed to open {}", file.display()))?;
     let name = image.primary_header.name_str();
     let tag = image.primary_header.tag_str();
 
-    let client = match registry.client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Bad registry address: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let handle = match std::fs::File::open(file) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Failed to open image: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let client = registry.client().context("Bad registry address")?;
+    let handle = std::fs::File::open(file).context("Failed to open image")?;
 
     info!("Pushing {} ({} bytes)", file.display(), image.file_size);
-    if let Err(e) = client.push_image(&name, &tag, handle, image.file_size) {
-        eprintln!("Push failed: {e}");
-        return ExitCode::FAILURE;
-    }
+    client
+        .push_image(&name, &tag, handle, image.file_size)
+        .context("Push failed")?;
 
     println!("Pushed {name}:{tag}");
-    ExitCode::SUCCESS
+    Ok(())
 }

@@ -57,15 +57,7 @@ fn cli_main() -> ExitCode {
     // Dispatch command
     let registry = &command_line.registry;
     match command_line.command {
-        Some(cmd @ Commands::Init { .. }) => goldboot::cli::cmd::init::run(cmd, registry),
-        Some(cmd @ Commands::Build { .. }) => goldboot::cli::cmd::build::run(cmd, registry),
-        Some(cmd @ Commands::Vm { .. }) => goldboot::cli::cmd::vm::run(cmd, registry),
-        Some(cmd @ Commands::Image { .. }) => goldboot::cli::cmd::image::run(cmd, registry),
-        Some(cmd @ Commands::Iso { .. }) => goldboot::cli::cmd::iso::run(cmd, registry),
-        Some(cmd @ Commands::Deploy { .. }) => goldboot::cli::cmd::deploy::run(cmd, registry),
-        Some(cmd @ Commands::Drift { .. }) => goldboot::cli::cmd::drift::run(cmd, registry),
-        Some(cmd @ Commands::Install { .. }) => goldboot::cli::cmd::install::run(cmd, registry),
-        Some(Commands::Lsp) => goldboot::cli::cmd::lsp::run(registry),
+        Some(cmd) => goldboot::cli::cmd::run(cmd, registry),
         None => {
             #[cfg(feature = "gui")]
             {

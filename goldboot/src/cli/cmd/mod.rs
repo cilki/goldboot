@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 pub mod build;
 pub mod deploy;
@@ -12,6 +12,67 @@ pub mod registry;
 pub mod vm;
 
 pub use registry::RegistryArgs;
+
+/// Run a command, printing the error that ends it, if any.
+pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
+    let result = match command {
+        Commands::Build {
+            hold,
+            clean,
+            detach,
+            tag,
+            name,
+            path,
+        } => build::run(&path, name, tag.as_deref(), hold, clean, detach, registry),
+        Commands::Vm { build, command } => vm::run(build, command, registry),
+        Commands::Image { command } => image::run(command, registry),
+        Commands::Iso { command } => iso::run(command, registry),
+        Commands::Deploy {
+            image,
+            output,
+            confirm,
+            extend_fs,
+            boot_entry,
+        } => deploy::run(
+            &image,
+            std::path::Path::new(&output),
+            confirm,
+            extend_fs,
+            boot_entry,
+            registry,
+        ),
+        Commands::Drift { image, input } => drift::run(&image, &input, registry),
+        Commands::Init {
+            name,
+            os,
+            mimic_hardware: _,
+        } => init::run(name, os, registry),
+        Commands::Install {
+            dest,
+            include,
+            dryrun,
+            takeover,
+        } => install::run(&dest, &include, dryrun, takeover, registry),
+        Commands::Lsp => lsp::run(registry),
+    };
+    result.unwrap_or_else(|e| {
+        eprintln!("{e:#}");
+        ExitCode::FAILURE
+    })
+}
+
+/// Delete each reference, reporting the ones that fail without stopping at
+/// them.
+fn delete_each(references: &[String], delete: impl Fn(&str) -> anyhow::Result<()>) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for reference in references {
+        if let Err(e) = delete(reference) {
+            eprintln!("Failed to delete {reference}: {e:#}");
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
+}
 
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum Commands {

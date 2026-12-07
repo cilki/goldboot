@@ -1,11 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use console::Style;
 use dialoguer::{Confirm, Input, Password, Select, theme::ColorfulTheme};
 use goldboot_image::{ImageArch, validate_ref_segment};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use strum::IntoEnumIterator;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::{
     config::ConfigPath,
@@ -111,160 +111,128 @@ fn default_config(client: &Client, os: &str) -> Result<String> {
     }
 }
 
-pub fn run(cmd: super::Commands, registry: &super::RegistryArgs) -> ExitCode {
-    match cmd {
-        super::Commands::Init {
-            name,
-            os,
-            mimic_hardware: _,
-        } => {
-            let cwd = std::env::current_dir().unwrap();
+pub fn run(
+    name: Option<String>,
+    os: Option<Vec<String>>,
+    registry: &super::RegistryArgs,
+) -> Result<ExitCode> {
+    let cwd = std::env::current_dir()?;
 
-            // The registry owns the OS definitions, so it supplies the list
-            // of types, their defaults, and their prompts.
-            let supported = match registry.client().and_then(|c| Ok((c.list_os()?, c))) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("Failed to query the registry for supported operating systems: {e:#}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let (os_list, client): (Vec<OsEntry>, Client) = supported;
+    // The registry owns the OS definitions, so it supplies the list of types,
+    // their defaults, and their prompts.
+    let (os_list, client): (Vec<OsEntry>, Client) = registry
+        .client()
+        .and_then(|c| Ok((c.list_os()?, c)))
+        .context("Failed to query the registry for supported operating systems")?;
 
-            let mut image_name = name.clone().unwrap_or_else(|| "image".to_string());
-            let mut name_provided = name.is_some();
-            let mut elements: Vec<String> = Vec::new();
+    let mut image_name = name.clone().unwrap_or_else(|| "image".to_string());
+    let mut name_provided = name.is_some();
+    let mut elements: Vec<String> = Vec::new();
 
-            if let Some(os_names) = os {
-                for os_name in os_names {
-                    if !os_list.iter().any(|d| d.name == os_name) {
-                        error!("The registry does not support an OS named '{os_name}'");
-                        return ExitCode::FAILURE;
-                    }
-                    match default_config(&client, &os_name) {
-                        Ok(ron) => elements.push(ron),
-                        Err(e) => {
-                            error!("Failed to get the default {os_name} configuration: {e:#}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
+    for os_name in os.unwrap_or_default() {
+        if !os_list.iter().any(|d| d.name == os_name) {
+            bail!("The registry does not support an OS named '{os_name}'");
+        }
+        elements.push(
+            default_config(&client, &os_name)
+                .with_context(|| format!("Failed to get the default {os_name} configuration"))?,
+        );
+    }
+
+    if elements.is_empty() {
+        print_banner();
+
+        let theme = theme();
+
+        println!("Get ready to create a new image configuration!");
+        println!("(it can be further edited later)");
+        println!();
+
+        image_name = loop {
+            let candidate: String = Input::with_theme(&theme)
+                .with_prompt("Image name?")
+                .with_initial_text(&image_name)
+                .interact_text()?;
+            if let Err(e) = validate_ref_segment(&candidate) {
+                eprintln!("invalid name: {e}");
+                continue;
+            }
+            break candidate;
+        };
+        name_provided = true;
+
+        let arch = {
+            let architectures: Vec<ImageArch> = ImageArch::iter().collect();
+            let choice_index = Select::with_theme(&theme)
+                .with_prompt("Image architecture?")
+                .default(0)
+                .items(&architectures)
+                .interact()?;
+
+            architectures[choice_index]
+        };
+
+        loop {
+            // Once the image has an element, anything joining it must support
+            // multiboot
+            let candidates: Vec<&OsEntry> = os_list
+                .iter()
+                .filter(|d| d.architectures.contains(&arch))
+                .filter(|d| elements.is_empty() || d.alloy)
+                .collect();
+            if candidates.is_empty() {
+                bail!("The registry supports no operating systems for {arch}");
             }
 
-            if elements.is_empty() {
-                print_banner();
+            let os_names: Vec<&str> = candidates.iter().map(|d| d.name.as_str()).collect();
 
-                let theme = theme();
+            let choice_index = Select::with_theme(&theme)
+                .with_prompt("Operating system?")
+                .items(&os_names)
+                .interact()?;
 
-                println!("Get ready to create a new image configuration!");
-                println!("(it can be further edited later)");
-                println!();
+            let descriptor = candidates[choice_index];
 
-                image_name = loop {
-                    let candidate: String = Input::with_theme(&theme)
-                        .with_prompt("Image name?")
-                        .with_initial_text(&image_name)
-                        .interact_text()
-                        .unwrap();
-                    if let Err(e) = validate_ref_segment(&candidate) {
-                        eprintln!("invalid name: {e}");
-                        continue;
-                    }
-                    break candidate;
-                };
-                name_provided = true;
-
-                let arch = {
-                    let architectures: Vec<ImageArch> = ImageArch::iter().collect();
-                    let choice_index = Select::with_theme(&theme)
-                        .with_prompt("Image architecture?")
-                        .default(0)
-                        .items(&architectures)
-                        .interact()
-                        .unwrap();
-
-                    architectures[choice_index]
-                };
-
-                loop {
-                    // Once the image has an element, anything joining it must
-                    // support multiboot
-                    let candidates: Vec<&OsEntry> = os_list
-                        .iter()
-                        .filter(|d| d.architectures.contains(&arch))
-                        .filter(|d| elements.is_empty() || d.alloy)
-                        .collect();
-                    if candidates.is_empty() {
-                        error!("The registry supports no operating systems for {arch}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    let os_names: Vec<&str> = candidates.iter().map(|d| d.name.as_str()).collect();
-
-                    let choice_index = Select::with_theme(&theme)
-                        .with_prompt("Operating system?")
-                        .items(&os_names)
-                        .interact()
-                        .unwrap();
-
-                    let descriptor = candidates[choice_index];
-
-                    let config = if Confirm::with_theme(&theme)
-                        .with_prompt("Edit OS configuration?")
-                        .interact()
-                        .unwrap()
-                    {
-                        configure(&client, &descriptor.name, &theme)
-                    } else {
-                        default_config(&client, &descriptor.name)
-                    };
-                    match config {
-                        Ok(ron) => elements.push(ron),
-                        Err(e) => {
-                            error!("Failed to configure {}: {e:#}", descriptor.name);
-                            return ExitCode::FAILURE;
-                        }
-                    }
-
-                    if !descriptor.alloy
-                        || !Confirm::with_theme(&theme)
-                            .with_prompt("Create an alloy image (multiboot)?")
-                            .interact()
-                            .unwrap()
-                    {
-                        break;
-                    }
-                }
-            }
-
-            // Pick filename based on whether a name was provided/chosen.
-            let target_path: PathBuf = if name_provided {
-                cwd.join(format!("{image_name}.goldboot.ron"))
+            let config = if Confirm::with_theme(&theme)
+                .with_prompt("Edit OS configuration?")
+                .interact()?
+            {
+                configure(&client, &descriptor.name, &theme)
             } else {
-                cwd.join("goldboot.ron")
+                default_config(&client, &descriptor.name)
             };
+            elements
+                .push(config.with_context(|| format!("Failed to configure {}", descriptor.name))?);
 
-            // Refuse to overwrite an existing config.
-            if target_path.exists() {
-                error!(
-                    "Refusing to overwrite existing config at {}",
-                    target_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-
-            let config_path = ConfigPath::with_path(target_path);
-            match config_path.write(&elements) {
-                Err(err) => {
-                    error!(error = ?err, "Failed to write config file");
-                    ExitCode::FAILURE
-                }
-                _ => {
-                    info!(path = %config_path, "Wrote goldboot config successfully");
-                    ExitCode::SUCCESS
-                }
+            if !descriptor.alloy
+                || !Confirm::with_theme(&theme)
+                    .with_prompt("Create an alloy image (multiboot)?")
+                    .interact()?
+            {
+                break;
             }
         }
-        _ => panic!(),
     }
+
+    // Pick filename based on whether a name was provided/chosen.
+    let target_path: PathBuf = if name_provided {
+        cwd.join(format!("{image_name}.goldboot.ron"))
+    } else {
+        cwd.join("goldboot.ron")
+    };
+
+    // Refuse to overwrite an existing config.
+    if target_path.exists() {
+        bail!(
+            "Refusing to overwrite existing config at {}",
+            target_path.display()
+        );
+    }
+
+    let config_path = ConfigPath::with_path(target_path);
+    config_path
+        .write(&elements)
+        .context("Failed to write config file")?;
+    info!(path = %config_path, "Wrote goldboot config successfully");
+    Ok(ExitCode::SUCCESS)
 }
