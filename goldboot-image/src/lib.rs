@@ -1514,7 +1514,82 @@ impl ImageHandle {
         source: &Qcow3,
         dest: impl AsRef<Path>,
         progress: F,
-    ) -> Result<ImageHandle> {
+    ) -> Result<()> {
+        info!(qcow = ?source, "Converting qcow image to goldboot image");
+
+        let cluster_size = source.header.cluster_size();
+        let mut writer = ImageWriter::create(
+            dest.as_ref(),
+            config,
+            source.header.size,
+            cluster_size as u32,
+            source.count_clusters()? as u32,
+        )?;
+        let mut source_file = File::open(&source.path)?;
+
+        // Write each allocated qcow cluster as a block of the image
+        let mut block_offset: u64 = 0;
+        for l1_entry in &source.l1_table {
+            let Some(l2_table) = l1_entry.read_l2(&mut source_file, source.header.cluster_bits)
+            else {
+                let skipped = cluster_size * source.header.l2_entries_per_cluster();
+                block_offset += skipped;
+                progress(skipped, source.header.size);
+                continue;
+            };
+            for l2_entry in l2_table {
+                if let Some(contents) = l2_entry.read_contents(
+                    &mut source_file,
+                    cluster_size,
+                    source.header.compression_type,
+                )? {
+                    writer.push(block_offset, contents)?;
+                }
+                block_offset += cluster_size;
+                progress(cluster_size, source.header.size);
+            }
+        }
+
+        writer.finish()
+    }
+}
+
+/// Writes a new image file from the blocks of a disk: one cluster for each
+/// distinct block, followed by the digest table, the directory, and the
+/// optional trailing sections. Clusters are always zstd-compressed, and the
+/// headers and clusters are encrypted when the config has a password.
+struct ImageWriter {
+    file: File,
+    header_cipher: Aes256Gcm,
+    cluster_cipher: Aes256Gcm,
+    primary_header: PrimaryHeader,
+    protected_header: ProtectedHeader,
+    directory: Directory,
+    digest_table: DigestTable,
+
+    /// Where the cluster of each distinct block digest was written, so an
+    /// identical block reuses it (and its nonce) instead of being written again
+    cluster_offsets: HashMap<[u8; 32], u64>,
+
+    /// Streaming hash over the cluster region, which becomes the content_id.
+    /// The on-disk layout of each cluster is `size: u32 BE` followed by
+    /// `data: [u8; size]`, so it is fed exactly those bytes.
+    content_hasher: Sha256,
+
+    netboot: Option<NetbootAssets>,
+    screenshot: Option<Vec<u8>>,
+}
+
+impl ImageWriter {
+    /// Start writing an image of a disk of `size` bytes to `dest`. At most
+    /// `block_count` blocks of `block_size` bytes may be pushed.
+    fn create(
+        dest: &Path,
+        config: ImageConfig,
+        size: u64,
+        block_size: u32,
+        block_count: u32,
+    ) -> Result<Self> {
         let ImageConfig {
             name,
             tag,
@@ -1525,19 +1600,62 @@ impl ImageHandle {
             screenshot,
         } = config;
 
-        info!(qcow = ?source, "Converting qcow image to goldboot image");
-
         validate_ref_segment(&name).context("invalid image name")?;
         validate_ref_segment(&tag).context("invalid image tag")?;
 
-        let mut dest_file = File::create(&dest)?;
-        let mut source_file = File::open(&source.path)?;
-
-        // Prepare cipher and RNG if the image header should be encrypted
-        let header_cipher = new_key(password.clone().unwrap_or("".to_string()));
+        let encrypted = password.is_some();
+        let header_cipher = new_key(password.unwrap_or_default());
         let mut rng = rand::rng();
 
-        // Prepare directory
+        // The directory, content_id and trailing section fields are filled in
+        // by finish(), once everything else has been written
+        let primary_header = PrimaryHeader {
+            version: 4,
+            arch,
+            size,
+            directory_nonce: rng.random(),
+            directory_offset: 0,
+            directory_size: 0,
+            timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            encryption_type: if encrypted {
+                HeaderEncryptionType::Aes256
+            } else {
+                HeaderEncryptionType::None
+            },
+            element_count: u8::try_from(metadata.len()).context("Too many elements")?,
+            elements: metadata,
+            name_length: u8::try_from(name.len()).context("name too long")?,
+            name: name.into_bytes(),
+            tag_length: u8::try_from(tag.len()).context("tag too long")?,
+            tag: tag.into_bytes(),
+            content_id: [0u8; 32],
+            netboot_offset: Some(0),
+            netboot_size: Some(0),
+            screenshot_offset: Some(0),
+            screenshot_size: Some(0),
+        };
+
+        // The protected header precedes the clusters, so it's written before
+        // deduplication is known: it counts every block and holds a nonce for
+        // each, and the nonces of deduplicated blocks go unused.
+        let protected_header = ProtectedHeader {
+            block_size,
+            cluster_count: block_count,
+            cluster_compression: ClusterCompressionType::Zstd,
+            cluster_encryption: if encrypted {
+                ClusterEncryptionType::Aes256
+            } else {
+                ClusterEncryptionType::None
+            },
+            cluster_key: rng.random(),
+            nonce_table: if encrypted {
+                (0..block_count).map(|_| rng.random()).collect()
+            } else {
+                vec![]
+            },
+        };
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
+
         let mut directory = Directory {
             protected_nonce: rng.random(),
             protected_size: 0,
@@ -1546,272 +1664,152 @@ impl ImageHandle {
             digest_table_size: 0,
         };
 
-        let name_bytes = name.as_bytes().to_vec();
-        let tag_bytes = tag.as_bytes().to_vec();
+        let mut file = File::create(dest)?;
+        primary_header.write(&mut file)?;
 
-        // Prepare primary header (content_id starts as zeros and is patched
-        // in after the cluster region is written).
-        let mut primary_header = PrimaryHeader {
-            version: 4,
-            arch,
-            size: source.header.size, // TODO this is aligned to the cluster size?
-            directory_nonce: rng.random(),
-            directory_offset: 0,
-            directory_size: 0,
-            timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-            encryption_type: if password.is_some() {
-                HeaderEncryptionType::Aes256
-            } else {
-                HeaderEncryptionType::None
+        debug!(protected_header = ?protected_header, "Writing protected header");
+        let protected_header_bytes = encode_section(
+            &header_cipher,
+            &primary_header.encryption_type,
+            &protected_header,
+            &directory.protected_nonce,
+            "protected",
+        )?;
+        directory.protected_size = protected_header_bytes.len() as u32;
+        file.write_all(&protected_header_bytes)?;
+
+        Ok(Self {
+            file,
+            header_cipher,
+            cluster_cipher,
+            primary_header,
+            protected_header,
+            directory,
+            digest_table: DigestTable {
+                digest_count: 0,
+                digest_table: vec![],
             },
-            element_count: u8::try_from(metadata.len()).context("Too many elements")?,
-            elements: metadata,
-            name_length: u8::try_from(name_bytes.len()).context("name too long")?,
-            name: name_bytes,
-            tag_length: u8::try_from(tag_bytes.len()).context("tag too long")?,
-            tag: tag_bytes,
-            content_id: [0u8; 32],
-            netboot_offset: Some(0),
-            netboot_size: Some(0),
-            screenshot_offset: Some(0),
-            screenshot_size: Some(0),
-        };
+            cluster_offsets: HashMap::new(),
+            content_hasher: Sha256::new(),
+            netboot,
+            screenshot,
+        })
+    }
 
-        // Prepare protected header
-        let cluster_count = source.count_clusters()? as u32;
-        let mut protected_header = ProtectedHeader {
-            block_size: source.header.cluster_size() as u32,
-            cluster_count,
-            cluster_compression: ClusterCompressionType::Zstd,
-            cluster_encryption: if password.is_some() {
-                ClusterEncryptionType::Aes256
-            } else {
-                ClusterEncryptionType::None
-            },
-            cluster_key: rng.random(),
-            nonce_table: if password.is_some() {
-                (0..cluster_count).map(|_| rng.random()).collect()
-            } else {
-                vec![]
-            },
-        };
-
-        // Load the cluster cipher we just generated
-        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
-
-        // Write primary header (we'll overwrite it at the end)
-        dest_file.seek(SeekFrom::Start(0))?;
-        primary_header.write(&mut dest_file)?;
-
-        // Write protected header
-        {
-            debug!(protected_header = ?protected_header, "Writing protected header");
-            let protected_header_bytes = encode_section(
-                &header_cipher,
-                &primary_header.encryption_type,
-                &protected_header,
-                &directory.protected_nonce,
-                "protected",
-            )?;
-
-            directory.protected_size = protected_header_bytes.len() as u32;
-            dest_file.write_all(&protected_header_bytes)?;
+    /// Add the block of the disk at `block_offset`. Blocks must be pushed in
+    /// increasing order of offset.
+    fn push(&mut self, block_offset: u64, mut data: Vec<u8>) -> Result<()> {
+        // Truncate the final block if the disk size is not block-aligned
+        let remaining = self.primary_header.size.saturating_sub(block_offset);
+        if data.len() as u64 > remaining {
+            data.truncate(remaining as usize);
         }
 
-        // Prepare the digest table
-        let mut digest_table = DigestTable {
-            digest_count: protected_header.cluster_count,
-            digest_table: vec![],
-        };
+        let digest: [u8; 32] = Sha256::new().chain_update(&data).finalize().into();
 
-        // Index of already-written cluster digests -> their offset in the image
-        // file, so identical clusters can be deduplicated in O(1) instead of
-        // scanning the whole digest table for every cluster.
-        let mut digest_to_offset: HashMap<[u8; 32], u64> = HashMap::new();
+        let cluster_offset = match self.cluster_offsets.get(&digest) {
+            Some(&offset) => offset,
+            None => {
+                let offset = self.file.stream_position()?;
 
-        // Track the offset into the data
-        let mut block_offset: u64 = 0;
+                // Readers find a cluster's nonce by its ordinal among the
+                // distinct clusters, in the order they were written
+                let ordinal = self.cluster_offsets.len();
+                let data = zstd::encode_all(Cursor::new(data), 0)?;
+                let data = match self.protected_header.cluster_encryption {
+                    ClusterEncryptionType::None => data,
+                    ClusterEncryptionType::Aes256 => self
+                        .cluster_cipher
+                        .encrypt(
+                            &Nonce::from(self.protected_header.nonce_table[ordinal]),
+                            data.as_ref(),
+                        )
+                        .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
+                };
 
-        // Track cluster ordinal so we can lookup cluster nonces later
-        let mut i = 0;
-
-        // Track the cluster offset in the image file
-        let mut cluster_offset = dest_file.stream_position()?;
-
-        // Streaming hasher over the cluster region. The on-disk layout of
-        // each cluster is `size: u32 BE` followed by `data: [u8; size]`, so
-        // we feed exactly those bytes — which is what `Cluster::write` emits.
-        let mut content_hasher = Sha256::new();
-
-        // Read from the qcow2 and write the clusters
-        for l1_entry in &source.l1_table {
-            if let Some(l2_table) = l1_entry.read_l2(&mut source_file, source.header.cluster_bits) {
-                for l2_entry in l2_table {
-                    if let Some(contents) = l2_entry.read_contents(
-                        &mut source_file,
-                        source.header.cluster_size(),
-                        source.header.compression_type,
-                    )? {
-                        // Start building the cluster
-                        let mut cluster = Cluster {
-                            // We don't know the final size until we compress/encrypt
-                            size: 0,
-                            data: contents,
-                        };
-
-                        // Truncate the final cluster if the disk size is not cluster-aligned
-                        if block_offset + source.header.cluster_size() > primary_header.size {
-                            cluster
-                                .data
-                                .truncate((primary_header.size - block_offset) as usize);
-                        }
-
-                        // Compute hash of the block which will be used when writing the block later
-                        let digest: [u8; 32] =
-                            Sha256::new().chain_update(&cluster.data).finalize().into();
-
-                        // If an identical cluster was already written, reuse its
-                        // offset instead of writing the data again.
-                        let existing_cluster_offset = digest_to_offset.get(&digest).copied();
-
-                        digest_table.digest_table.push(DigestTableEntry {
-                            digest,
-                            block_offset,
-                            cluster_offset: existing_cluster_offset.unwrap_or(cluster_offset),
-                        });
-
-                        if existing_cluster_offset.is_none() {
-                            // Remember where this unique cluster is written so a
-                            // later identical cluster can point back to it.
-                            digest_to_offset.insert(digest, cluster_offset);
-
-                            // Perform compression
-                            cluster.data = match protected_header.cluster_compression {
-                                ClusterCompressionType::None => cluster.data,
-                                ClusterCompressionType::Zstd => {
-                                    zstd::encode_all(std::io::Cursor::new(cluster.data), 0)?
-                                }
-                            };
-
-                            // Perform encryption
-                            cluster.data = match protected_header.cluster_encryption {
-                                ClusterEncryptionType::None => cluster.data,
-                                ClusterEncryptionType::Aes256 => cluster_cipher
-                                    .encrypt(
-                                        &Nonce::from(protected_header.nonce_table[i]),
-                                        cluster.data.as_ref(),
-                                    )
-                                    .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
-                            };
-
-                            cluster.size = cluster.data.len() as u32;
-
-                            // Write the cluster
-                            trace!(
-                                cluster_size = cluster.size,
-                                cluster_offset = cluster_offset,
-                                "Recording cluster",
-                            );
-                            cluster.write(&mut dest_file)?;
-                            content_hasher.update(cluster.size.to_be_bytes());
-                            content_hasher.update(&cluster.data);
-
-                            // Advance offset
-                            cluster_offset += 4; // size field (u32)
-                            cluster_offset += cluster.size as u64;
-                            i += 1;
-                        } else {
-                            // Discount a cluster and a nonce because we didn't write the cluster
-                            protected_header.cluster_count -= 1;
-                            protected_header.nonce_table.pop();
-                        }
-                    }
-                    block_offset += source.header.cluster_size();
-                    progress(source.header.cluster_size(), source.header.size);
-                }
-            } else {
-                block_offset +=
-                    source.header.cluster_size() * source.header.l2_entries_per_cluster();
-                progress(
-                    source.header.cluster_size() * source.header.l2_entries_per_cluster(),
-                    source.header.size,
+                let cluster = Cluster {
+                    size: data.len() as u32,
+                    data,
+                };
+                trace!(
+                    cluster_size = cluster.size,
+                    cluster_offset = offset,
+                    "Recording cluster",
                 );
+                cluster.write(&mut self.file)?;
+                self.content_hasher.update(cluster.size.to_be_bytes());
+                self.content_hasher.update(&cluster.data);
+
+                self.cluster_offsets.insert(digest, offset);
+                offset
             }
-        }
+        };
 
-        // Finalize the content_id now that the entire cluster region has
-        // been written.
-        primary_header.content_id = content_hasher.finalize().into();
+        self.digest_table.digest_table.push(DigestTableEntry {
+            digest,
+            block_offset,
+            cluster_offset,
+        });
+        Ok(())
+    }
 
-        // Write the completed digest table
-        {
-            let digest_table_bytes = encode_section(
-                &header_cipher,
-                &primary_header.encryption_type,
-                &digest_table,
-                &directory.digest_table_nonce,
-                "digest_table",
-            )?;
+    /// Write the digest table, the directory and the trailing sections, then
+    /// rewrite the primary header to point at them.
+    fn finish(mut self) -> Result<()> {
+        let encryption = self.primary_header.encryption_type.clone();
+        self.primary_header.content_id = self.content_hasher.finalize().into();
 
-            directory.digest_table_offset = dest_file.stream_position()?;
-            directory.digest_table_size = digest_table_bytes.len() as u32;
-            dest_file.write_all(&digest_table_bytes)?;
-        }
+        self.digest_table.digest_count = self.digest_table.digest_table.len() as u32;
+        let digest_table_bytes = encode_section(
+            &self.header_cipher,
+            &encryption,
+            &self.digest_table,
+            &self.directory.digest_table_nonce,
+            "digest_table",
+        )?;
+        self.directory.digest_table_offset = self.file.stream_position()?;
+        self.directory.digest_table_size = digest_table_bytes.len() as u32;
+        self.file.write_all(&digest_table_bytes)?;
 
-        // Write the completed directory
-        {
-            let directory_bytes = encode_section(
-                &header_cipher,
-                &primary_header.encryption_type,
-                &directory,
-                &primary_header.directory_nonce,
-                "directory",
-            )?;
+        let directory_bytes = encode_section(
+            &self.header_cipher,
+            &encryption,
+            &self.directory,
+            &self.primary_header.directory_nonce,
+            "directory",
+        )?;
+        self.primary_header.directory_offset = self.file.stream_position()?;
+        self.primary_header.directory_size = directory_bytes.len() as u32;
+        self.file.write_all(&directory_bytes)?;
 
-            primary_header.directory_offset = dest_file.stream_position()?;
-            primary_header.directory_size = directory_bytes.len() as u32;
-            dest_file.write_all(&directory_bytes)?;
-        }
-
-        // Append the netboot section, if any. Always plaintext, so it is
-        // skipped (with a warning) for encrypted images.
-        if let Some(assets) = &netboot {
-            if password.is_some() {
+        // The netboot and screenshot sections are always plaintext, so they
+        // are skipped (with a warning) for encrypted images
+        let encrypted = encryption != HeaderEncryptionType::None;
+        if let Some(assets) = &self.netboot {
+            if encrypted {
                 warn!("netboot data cannot be stored in an encrypted image; skipping");
             } else {
-                let section = NetbootSection::from_assets(assets)?;
-                let offset = dest_file.stream_position()?;
-                section.write(&mut dest_file)?;
-                primary_header.netboot_offset = Some(offset);
-                primary_header.netboot_size = Some(dest_file.stream_position()? - offset);
+                let offset = self.file.stream_position()?;
+                NetbootSection::from_assets(assets)?.write(&mut self.file)?;
+                self.primary_header.netboot_offset = Some(offset);
+                self.primary_header.netboot_size = Some(self.file.stream_position()? - offset);
             }
         }
-
-        // Append the screenshot section, if any. Also plaintext.
-        if let Some(png) = screenshot {
-            if password.is_some() {
+        if let Some(png) = self.screenshot.take() {
+            if encrypted {
                 warn!("a screenshot cannot be stored in an encrypted image; skipping");
             } else {
-                let offset = dest_file.stream_position()?;
-                ScreenshotSection::new(png)?.write(&mut dest_file)?;
-                primary_header.screenshot_offset = Some(offset);
-                primary_header.screenshot_size = Some(dest_file.stream_position()? - offset);
+                let offset = self.file.stream_position()?;
+                ScreenshotSection::new(png)?.write(&mut self.file)?;
+                self.primary_header.screenshot_offset = Some(offset);
+                self.primary_header.screenshot_size = Some(self.file.stream_position()? - offset);
             }
         }
 
-        // Write the completed primary header
-        dest_file.seek(SeekFrom::Start(0))?;
-        primary_header.write(&mut dest_file)?;
-
-        Ok(ImageHandle {
-            id: primary_header.content_id_hex(),
-            primary_header,
-            protected_header: Some(protected_header),
-            digest_table: Some(digest_table),
-            directory: Some(directory),
-            file_size: std::fs::metadata(&dest)?.len(),
-            path: dest.as_ref().to_path_buf(),
-        })
+        self.file.seek(SeekFrom::Start(0))?;
+        self.primary_header.write(&mut self.file)?;
+        self.file.flush()?;
+        Ok(())
     }
 }
 
@@ -1822,11 +1820,12 @@ impl ImageHandle {
 pub mod test_support {
     use super::*;
 
-    /// Build a synthetic .gb image from a list of raw blocks, deduplicating by
-    /// content hash so duplicate blocks share a cluster (and thus a nonce).
-    /// Clusters are always zstd-compressed; headers and clusters are encrypted
-    /// when a password is given. Used to deterministically exercise the
-    /// dedup/nonce code paths without depending on qemu-img.
+    /// Build a synthetic .gb image from a list of raw blocks, written the
+    /// same way [`ImageHandle::from_qcow`] writes a real one: duplicate blocks
+    /// share a cluster (and thus a nonce), clusters are zstd-compressed, and
+    /// headers and clusters are encrypted when a password is given. Used to
+    /// deterministically exercise the dedup/nonce code paths without
+    /// depending on qemu-img.
     pub fn build_synthetic_image(
         path: &Path,
         blocks: &[Vec<u8>],
@@ -1846,198 +1845,25 @@ pub mod test_support {
         netboot: Option<&NetbootAssets>,
         screenshot: Option<&[u8]>,
     ) -> Result<()> {
-        let encrypted = password.is_some();
-        let header_cipher = new_key(password.unwrap_or("").to_string());
-        let mut rng = rand::rng();
-
-        let encryption = if encrypted {
-            HeaderEncryptionType::Aes256
-        } else {
-            HeaderEncryptionType::None
-        };
-
-        // Compute digests and figure out unique clusters (first-seen order)
-        let mut unique_block_data: Vec<Vec<u8>> = Vec::new();
-        let mut digest_to_unique_idx: HashMap<[u8; 32], usize> = HashMap::new();
-        let mut per_entry: Vec<(u64, [u8; 32], usize)> = Vec::new(); // (block_offset, digest, unique_idx)
-        let mut block_offset: u64 = 0;
-        for block in blocks {
-            let digest: [u8; 32] = Sha256::new().chain_update(block).finalize().into();
-            let unique_idx = match digest_to_unique_idx.get(&digest) {
-                Some(idx) => *idx,
-                None => {
-                    let idx = unique_block_data.len();
-                    digest_to_unique_idx.insert(digest, idx);
-                    unique_block_data.push(block.clone());
-                    idx
-                }
-            };
-            per_entry.push((block_offset, digest, unique_idx));
-            block_offset += block_size as u64;
-        }
-        let unique_cluster_count = unique_block_data.len();
-        let total_size: u64 = blocks.iter().map(|b| b.len() as u64).sum();
-
-        // Build per-cluster nonces and the cluster encryption key
-        let nonce_table: Vec<[u8; 12]> = if encrypted {
-            (0..unique_cluster_count).map(|_| rng.random()).collect()
-        } else {
-            vec![]
-        };
-        let cluster_key: [u8; 32] = rng.random();
-        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cluster_key));
-
-        let protected_header = ProtectedHeader {
-            block_size,
-            cluster_count: unique_cluster_count as u32,
-            cluster_compression: ClusterCompressionType::Zstd,
-            cluster_encryption: if encrypted {
-                ClusterEncryptionType::Aes256
-            } else {
-                ClusterEncryptionType::None
+        let mut writer = ImageWriter::create(
+            path,
+            ImageConfig {
+                name: "synthetic".to_string(),
+                tag: "test".to_string(),
+                arch: ImageArch::Amd64,
+                metadata: vec![ElementHeader::new("test", "synthetic")?],
+                password: password.map(str::to_string),
+                netboot: netboot.cloned(),
+                screenshot: screenshot.map(<[u8]>::to_vec),
             },
-            nonce_table: nonce_table.clone(),
-            cluster_key,
-        };
-
-        let protected_nonce: [u8; 12] = rng.random();
-        let protected_enc = encode_section(
-            &header_cipher,
-            &encryption,
-            &protected_header,
-            &protected_nonce,
-            "protected",
+            blocks.iter().map(|b| b.len() as u64).sum(),
+            block_size,
+            u32::try_from(blocks.len())?,
         )?;
-
-        let directory_nonce: [u8; 12] = rng.random();
-        let digest_table_nonce: [u8; 12] = rng.random();
-
-        // Build a placeholder primary header so we can compute its serialised
-        // length (the cluster region starts immediately after).
-        let mut primary_header = PrimaryHeader {
-            version: 4,
-            size: total_size,
-            timestamp: 0,
-            encryption_type: encryption.clone(),
-            element_count: 1,
-            elements: vec![ElementHeader::new("test", "synthetic")?],
-            arch: ImageArch::Amd64,
-            name_length: 9,
-            name: b"synthetic".to_vec(),
-            tag_length: 4,
-            tag: b"test".to_vec(),
-            content_id: [0u8; 32],
-            directory_nonce,
-            directory_offset: 0,
-            directory_size: 0,
-            netboot_offset: Some(0),
-            netboot_size: Some(0),
-            screenshot_offset: Some(0),
-            screenshot_size: Some(0),
-        };
-
-        // Write the file
-        let mut dest = File::create(path)?;
-        primary_header.write(&mut dest)?;
-        dest.write_all(&protected_enc)?;
-
-        // Write clusters, recording cluster_offsets per unique cluster, and
-        // stream-hash them to populate content_id.
-        let mut cluster_offsets: Vec<u64> = Vec::with_capacity(unique_cluster_count);
-        let mut content_hasher = Sha256::new();
-        for (i, block_data) in unique_block_data.iter().enumerate() {
-            let off = dest.stream_position()?;
-            cluster_offsets.push(off);
-
-            let compressed = zstd::encode_all(Cursor::new(block_data.as_slice()), 0)?;
-            let data = if encrypted {
-                cluster_cipher
-                    .encrypt(&Nonce::from(nonce_table[i]), compressed.as_slice())
-                    .map_err(|e| anyhow::anyhow!("encrypt cluster: {e}"))?
-            } else {
-                compressed
-            };
-            let cluster = Cluster {
-                size: data.len() as u32,
-                data,
-            };
-            cluster.write(&mut dest)?;
-            content_hasher.update(cluster.size.to_be_bytes());
-            content_hasher.update(&cluster.data);
+        for (i, block) in blocks.iter().enumerate() {
+            writer.push(i as u64 * block_size as u64, block.clone())?;
         }
-        primary_header.content_id = content_hasher.finalize().into();
-
-        // Build digest_table
-        let digest_table = DigestTable {
-            digest_count: per_entry.len() as u32,
-            digest_table: per_entry
-                .iter()
-                .map(|(block_offset, digest, unique_idx)| DigestTableEntry {
-                    cluster_offset: cluster_offsets[*unique_idx],
-                    block_offset: *block_offset,
-                    digest: *digest,
-                })
-                .collect(),
-        };
-        let digest_enc = encode_section(
-            &header_cipher,
-            &encryption,
-            &digest_table,
-            &digest_table_nonce,
-            "digest_table",
-        )?;
-
-        let digest_table_offset = dest.stream_position()?;
-        dest.write_all(&digest_enc)?;
-
-        // Build and write directory
-        let directory = Directory {
-            protected_nonce,
-            protected_size: protected_enc.len() as u32,
-            digest_table_nonce,
-            digest_table_offset,
-            digest_table_size: digest_enc.len() as u32,
-        };
-        let dir_enc = encode_section(
-            &header_cipher,
-            &encryption,
-            &directory,
-            &directory_nonce,
-            "directory",
-        )?;
-
-        let directory_offset = dest.stream_position()?;
-        dest.write_all(&dir_enc)?;
-
-        // Append the netboot section (plaintext only, like from_qcow)
-        if let Some(assets) = netboot {
-            if !encrypted {
-                let section = NetbootSection::from_assets(assets)?;
-                let offset = dest.stream_position()?;
-                section.write(&mut dest)?;
-                primary_header.netboot_offset = Some(offset);
-                primary_header.netboot_size = Some(dest.stream_position()? - offset);
-            }
-        }
-
-        // Append the screenshot section (plaintext only, like from_qcow)
-        if let Some(png) = screenshot {
-            if !encrypted {
-                let offset = dest.stream_position()?;
-                ScreenshotSection::new(png.to_vec())?.write(&mut dest)?;
-                primary_header.screenshot_offset = Some(offset);
-                primary_header.screenshot_size = Some(dest.stream_position()? - offset);
-            }
-        }
-
-        // Patch the primary header's directory_offset/size
-        primary_header.directory_offset = directory_offset;
-        primary_header.directory_size = dir_enc.len() as u32;
-        dest.seek(SeekFrom::Start(0))?;
-        primary_header.write(&mut dest)?;
-        dest.flush()?;
-
-        Ok(())
+        writer.finish()
     }
 }
 
@@ -2384,6 +2210,43 @@ mod tests {
             expected.extend_from_slice(b);
         }
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// A converted qcow writes back out as the qcow's disk contents, with
+    /// its unallocated clusters as zeros.
+    #[test]
+    fn from_qcow_round_trip() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+
+        // Clusters 0 and 2 allocated, cluster 1 unallocated
+        let qcow = Qcow3::open("test/sparse.qcow2")?;
+        let mut expected = Vec::new();
+        qcow.reader()?.read_to_end(&mut expected)?;
+
+        ImageHandle::from_qcow(
+            ImageConfig {
+                name: "sparse".to_string(),
+                tag: "test".to_string(),
+                arch: ImageArch::Amd64,
+                metadata: vec![ElementHeader::new("test", "sparse")?],
+                password: Some("pw".to_string()),
+                netboot: None,
+                screenshot: None,
+            },
+            &qcow,
+            &img_path,
+            |_, _| {},
+        )?;
+
+        let mut handle = ImageHandle::open(&img_path)?;
+        handle.load(Some("pw".to_string()))?;
+        assert_eq!(handle.digest_table.as_ref().unwrap().digest_count, 2);
+        handle.write(&dest_path, |_, _| {})?;
+
+        assert_eq!(std::fs::read(&dest_path)?, expected);
         Ok(())
     }
 
