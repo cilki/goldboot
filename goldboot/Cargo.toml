@@ -74,7 +74,7 @@ efivar = "2.0.0"
 cilki = { version = "0.2.2", optional = true, default-features = false, features = [
   "project-goldboot",
 ] }
-resvg = { version = "0.49", optional = true, default-features = false }
+resvg = { version = "0.51", optional = true, default-features = false }
 slint-build = { version = "1.19", optional = true }
 
 [dev-dependencies]

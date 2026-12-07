@@ -27,8 +27,13 @@ fn render_emblem(path: &std::path::Path) {
     const WIDTH: f32 = 1024.0;
 
     let svg = cilki::emblem::GOLDBOOT.to_svg_string(None);
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
-        .expect("the emblem is not valid SVG");
+    // The emblem has no text, so it needs no fonts
+    let tree = resvg::usvg::Tree::from_str(
+        &svg,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .expect("the emblem is not valid SVG");
     let size = tree.size();
     let scale = WIDTH / size.width();
     let mut pixmap = Pixmap::new(WIDTH as u32, (size.height() * scale).ceil() as u32)
