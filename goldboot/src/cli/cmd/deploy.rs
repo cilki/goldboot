@@ -8,7 +8,6 @@ use tracing::info;
 
 use crate::{
     boot::register_deployed_boot_entry,
-    can_preload,
     cli::progress::{ClusterPass, cluster_progress},
     fs::{blkgetsize64, is_block_device, resize_partition_fs},
     gpt::{extend_last_partition, fixup_backup_gpt},
@@ -69,7 +68,6 @@ impl Source {
                     .unwrap_or((0, 0));
                 handle.write(
                     dest,
-                    can_preload(handle.file_size),
                     cluster_progress(ClusterPass::Write, total, block_size),
                 )
             }

@@ -1,7 +1,7 @@
 use crate::fs::resize_partition_fs;
 use crate::gpt::{extend_last_partition, fixup_backup_gpt};
+use crate::registry::Client;
 use crate::registry::protocol::RegistryImageEntry;
-use crate::{can_preload, registry::Client};
 use goldboot_image::ImageHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -484,7 +484,7 @@ impl AppState {
         let image = self.load_local_image(image_id)?;
         let progress = self.new_progress(image_geometry(&image));
         spawn_write(device, progress, move |device_path, record| {
-            image.write(device_path, can_preload(image.file_size), record)
+            image.write(device_path, record)
         });
         Ok(())
     }

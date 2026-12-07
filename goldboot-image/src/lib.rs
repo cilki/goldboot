@@ -17,10 +17,6 @@ use tracing::{debug, info, trace, warn};
 
 pub mod qcow;
 
-trait ReadSeek: Read + Seek {}
-impl ReadSeek for BufReader<File> {}
-impl ReadSeek for Cursor<Vec<u8>> {}
-
 /// Supported system architectures for goldboot images.
 #[derive(
     BinRead, BinWrite, Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Hash, EnumIter,
@@ -1266,128 +1262,29 @@ impl ImageHandle {
     pub fn write<F: Fn(usize, Option<bool>)>(
         &self,
         dest: impl AsRef<Path>,
-        preload: bool,
         progress: F,
     ) -> Result<()> {
-        if self.protected_header.is_none() || self.digest_table.is_none() {
+        let (Some(protected_header), Some(digest_table)) =
+            (&self.protected_header, &self.digest_table)
+        else {
             bail!("Image not loaded");
-        }
-
-        let protected_header = self.protected_header.clone().unwrap();
-        let digest_table = self.digest_table.clone().unwrap().digest_table;
-
-        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
-
-        let dest = dest.as_ref();
-        info!(image = ?self, dest = ?dest, "Preparing to write image");
-
-        let mut dest = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .read(true)
-            .open(dest)?;
-
-        // Open the cluster table for reading, optionally loading the entire image
-        // into memory for faster access.
-        let mut cluster_table: Box<dyn ReadSeek> = if preload {
-            debug!(
-                file_size = self.file_size,
-                "Loading entire image into memory"
-            );
-            Box::new(Cursor::new(std::fs::read(&self.path)?))
-        } else {
-            Box::new(BufReader::new(File::open(&self.path)?))
         };
 
-        // Regular files can be grown to fit the image. Block devices and other
-        // non-regular destinations can't be resized, so verify up front that
-        // they're large enough rather than failing partway through the write.
-        let dest_metadata = dest.metadata()?;
-        if dest_metadata.is_file() {
-            if dest_metadata.len() < self.primary_header.size {
-                dest.set_len(self.primary_header.size)?;
-            }
-        } else {
-            // metadata().len() reports 0 for block devices on Linux, so seek to
-            // the end to discover the real capacity.
-            let capacity = dest.seek(SeekFrom::End(0))?;
-            if capacity < self.primary_header.size {
-                bail!(
-                    "destination is too small: {} bytes available but the image requires {} bytes",
-                    capacity,
-                    self.primary_header.size
-                );
-            }
-        }
+        // Feed the image's own cluster region through the streaming writer,
+        // which reads each unique cluster once in file order.
+        let (start, end) = self.cluster_region_bounds()?;
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(start))?;
 
-        let mut block = vec![0u8; protected_header.block_size as usize];
-
-        // Map cluster_offset → unique-cluster ordinal (nonce_table index)
-        let cluster_ordinal = build_cluster_ordinal_map(&digest_table);
-
-        // Write all of the clusters that have changed
-        for (i, entry) in digest_table.iter().enumerate() {
-            // Jump to the block corresponding to the cluster
-            dest.seek(SeekFrom::Start(entry.block_offset))?;
-
-            // Hash the block to avoid unnecessary writes
-            let hash: [u8; 32] = match dest.read_exact(&mut block) {
-                Ok(_) => Sha256::new().chain_update(&block).finalize().into(),
-                // The block extends past the current end of the destination
-                // (e.g. a block device sized short, or a region not yet
-                // extended). There's nothing there to compare against, so treat
-                // it as needing a write. Any other I/O error is a real failure
-                // and must be propagated rather than silently overwritten.
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => [0u8; 32],
-                Err(e) => return Err(e.into()),
-            };
-
-            let is_dirty = hash != entry.digest;
-
-            if is_dirty {
-                // Signal that this cluster is now being written
-                progress(i, None);
-
-                // Read cluster
-                cluster_table.seek(SeekFrom::Start(entry.cluster_offset))?;
-                let mut cluster: Cluster = cluster_table.read_be()?;
-
-                trace!(
-                    cluster_size = cluster.size,
-                    cluster_offset = entry.cluster_offset,
-                    "Read dirty cluster",
-                );
-
-                // Reverse encryption and compression. Nonces are keyed by
-                // unique-cluster ordinal, not by digest-table index (multiple
-                // digest entries can alias the same cluster_offset via dedup).
-                let nonce_idx = *cluster_ordinal
-                    .get(&entry.cluster_offset)
-                    .ok_or_else(|| anyhow::anyhow!("missing cluster ordinal"))?;
-                cluster.data = decode_cluster(
-                    &protected_header,
-                    &cluster_cipher,
-                    nonce_idx,
-                    cluster.data,
-                    entry.cluster_offset,
-                )?;
-
-                trace!(
-                    block_offset = entry.block_offset,
-                    block_size = cluster.data.len(),
-                    "Writing block",
-                );
-
-                // Write the cluster to the block
-                dest.seek(SeekFrom::Start(entry.block_offset))?;
-                dest.write_all(&cluster.data)?;
-            }
-
-            progress(i, Some(is_dirty));
-        }
-
-        Ok(())
+        Self::stream_write(
+            &self.primary_header,
+            protected_header,
+            digest_table,
+            file.take(end - start),
+            start,
+            dest,
+            progress,
+        )
     }
 
     /// Write image contents to `dest` by consuming a *stream* of cluster
@@ -1416,29 +1313,19 @@ impl ImageHandle {
     ) -> Result<()> {
         let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
 
-        // Build (unique_idx, cluster_offset) in first-seen order across the
-        // digest table, plus the reverse index for placement at write time.
-        let mut unique_offsets: Vec<u64> = Vec::new();
-        let mut nonce_idx_by_offset: HashMap<u64, usize> = HashMap::new();
+        // Index the digest entries by the cluster they place, so each cluster
+        // is decoded once and written to every block that references it.
+        let nonce_idx_by_offset = build_cluster_ordinal_map(&digest_table.digest_table);
         let mut entries_by_offset: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, entry) in digest_table.digest_table.iter().enumerate() {
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                nonce_idx_by_offset.entry(entry.cluster_offset)
-            {
-                e.insert(unique_offsets.len());
-                unique_offsets.push(entry.cluster_offset);
-            }
             entries_by_offset
                 .entry(entry.cluster_offset)
                 .or_default()
                 .push(i);
         }
+        let mut unique_offsets: Vec<u64> = entries_by_offset.keys().copied().collect();
 
-        // Sort streaming order ascending — this matches `from_qcow`'s output
-        // (clusters are appended monotonically), but we sort defensively to
-        // catch any future format where first-seen order would diverge from
-        // file order. If they ever differ, the stream-skip step below will
-        // hit a negative delta and we'll bail loudly.
+        // The stream delivers clusters in file order.
         unique_offsets.sort_unstable();
 
         let dest = dest.as_ref();
@@ -1446,20 +1333,30 @@ impl ImageHandle {
 
         let mut dest_file = std::fs::OpenOptions::new()
             .create(true)
-            // Never truncate: when `dest` is a block device the file represents
-            // the whole device, and truncation would be either a no-op or
-            // actively harmful (see the `set_len` guard below).
+            // Truncation only makes sense for regular files; they are emptied
+            // with set_len below instead.
             .truncate(false)
             .write(true)
             .read(true)
             .open(dest)?;
 
-        // Extend regular files to the full virtual disk size. Do not
-        // truncate — when writing to a block device, the file represents the
-        // whole device and truncate() would be either no-op or harmful.
-        let meta = dest_file.metadata()?;
-        if meta.is_file() && meta.len() < primary_header.size {
+        if dest_file.metadata()?.is_file() {
+            // Blocks of zeros have no cluster and are never written, so empty
+            // the file first: whatever it held before must not show through.
+            dest_file.set_len(0)?;
             dest_file.set_len(primary_header.size)?;
+        } else {
+            // Block devices can't be resized, so verify up front that they're
+            // large enough rather than failing partway through the write.
+            // metadata().len() reports 0 for them, so seek to the end instead.
+            let capacity = dest_file.seek(SeekFrom::End(0))?;
+            if capacity < primary_header.size {
+                bail!(
+                    "destination is too small: {} bytes available but the image requires {} bytes",
+                    capacity,
+                    primary_header.size
+                );
+            }
         }
 
         let mut block = vec![0u8; protected_header.block_size as usize];
@@ -1529,7 +1426,11 @@ impl ImageHandle {
                 dest_file.seek(SeekFrom::Start(entry.block_offset))?;
                 let hash: [u8; 32] = match dest_file.read_exact(&mut block) {
                     Ok(_) => Sha256::new().chain_update(&block).finalize().into(),
-                    Err(_) => [0u8; 32],
+                    // A trailing partial block has nothing complete to compare
+                    // against, so it is always written. Any other I/O error is
+                    // a real failure rather than a reason to overwrite.
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => [0u8; 32],
+                    Err(e) => return Err(e.into()),
                 };
                 let is_dirty = hash != entry.digest;
 
@@ -2149,6 +2050,27 @@ mod tests {
     /// Regression test for the nonce_table indexing bug: an encrypted image
     /// containing duplicate blocks must round-trip through write() without
     /// panicking or producing incorrect bytes.
+    /// A regular file that already exists is replaced, not patched: blocks
+    /// the image has no cluster for must not keep what the file held before.
+    #[test]
+    fn write_replaces_existing_file() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+
+        let block_size: u32 = 4096;
+        let blocks = vec![vec![0xAAu8; block_size as usize]];
+        build_synthetic_image(&img_path, &blocks, block_size, None, None)?;
+        std::fs::write(&dest_path, vec![0xFFu8; 3 * block_size as usize])?;
+
+        let mut handle = ImageHandle::open(&img_path)?;
+        handle.load(None)?;
+        handle.write(&dest_path, |_, _| {})?;
+
+        assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
+        Ok(())
+    }
+
     #[test]
     fn write_encrypted_with_duplicate_clusters() -> Result<()> {
         let dir = tempdir()?;
@@ -2164,7 +2086,7 @@ mod tests {
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("test".to_string()))?;
-        handle.write(&dest_path, false, |_, _| {})?;
+        handle.write(&dest_path, |_, _| {})?;
 
         let mut actual = Vec::new();
         File::open(&dest_path)?.read_to_end(&mut actual)?;
@@ -2418,7 +2340,7 @@ mod tests {
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("secret".to_string()))?;
-        handle.write(&dest_path, false, |_, _| {})?;
+        handle.write(&dest_path, |_, _| {})?;
 
         let all_verified = std::cell::Cell::new(true);
         handle.verify(&dest_path, |_, ok| {
@@ -2453,7 +2375,7 @@ mod tests {
             "unencrypted open loads directory"
         );
         handle.load(None)?;
-        handle.write(&dest_path, false, |_, _| {})?;
+        handle.write(&dest_path, |_, _| {})?;
 
         let mut actual = Vec::new();
         File::open(&dest_path)?.read_to_end(&mut actual)?;
@@ -2529,7 +2451,7 @@ mod tests {
         assert_eq!(handle.read_netboot()?, Some(assets));
 
         handle.load(None)?;
-        handle.write(&dest_path, false, |_, _| {})?;
+        handle.write(&dest_path, |_, _| {})?;
         assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
 
         // Absent for images built without one, and for encrypted images

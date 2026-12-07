@@ -285,7 +285,7 @@ impl BaseCache {
                 .unwrap_or(0)
                 .max(1);
             let last = Cell::new(None);
-            image.write(&partial, false, |cluster, written| {
+            image.write(&partial, |cluster, written| {
                 if written.is_some() {
                     let percent = ((cluster + 1) * 100 / total).min(100) as u8;
                     if last.replace(Some(percent)) != Some(percent) {
