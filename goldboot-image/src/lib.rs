@@ -2,7 +2,7 @@ use crate::qcow::Qcow3;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
 use anyhow::{Context, Result, bail};
 use binrw::{BinRead, BinReaderExt, BinWrite};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -857,11 +857,10 @@ fn write_length_prefixed(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// Parse a big-endian metadata section from a manifest blob, transparently
-/// decrypting it first when the image is encrypted. `nonce` and `label` are
-/// only used in the encrypted case; `label` names the section in error
-/// messages.
-fn read_manifest_section<T>(
+/// Parse a big-endian metadata section (directory, protected header, digest
+/// table) from its bytes as stored, decrypting them first when the image is
+/// encrypted. `label` names the section in error messages.
+fn decode_section<T>(
     cipher: &Aes256Gcm,
     encryption: &HeaderEncryptionType,
     bytes: &[u8],
@@ -883,6 +882,37 @@ where
     Ok(section)
 }
 
+/// Serialise a metadata section into the bytes to store, encrypting them
+/// when the image is encrypted. The reverse of [`decode_section`].
+fn encode_section<T>(
+    cipher: &Aes256Gcm,
+    encryption: &HeaderEncryptionType,
+    section: &T,
+    nonce: &[u8; 12],
+    label: &str,
+) -> Result<Vec<u8>>
+where
+    T: for<'a> BinWrite<Args<'a> = ()>,
+{
+    let mut bytes = Cursor::new(Vec::new());
+    section.write_be(&mut bytes)?;
+    let bytes = bytes.into_inner();
+    Ok(match encryption {
+        HeaderEncryptionType::None => bytes,
+        HeaderEncryptionType::Aes256 => cipher
+            .encrypt(&Nonce::from(*nonce), bytes.as_slice())
+            .map_err(|e| anyhow::anyhow!("encrypt {label}: {e}"))?,
+    })
+}
+
+/// Read `size` bytes at `offset` of a file.
+fn read_region(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; size as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// Parse a manifest blob into the four typed metadata structures, decrypting
 /// each section if the source image is encrypted. Returns the cluster region
 /// start offset (= end of protected header bytes in the original `.gb` file).
@@ -897,21 +927,21 @@ pub fn parse_manifest(
 
     // The directory holds the nonces for the remaining sections, so it must be
     // decoded first.
-    let directory: Directory = read_manifest_section(
+    let directory: Directory = decode_section(
         &cipher,
         enc,
         &blob.directory_bytes,
         &primary.directory_nonce,
         "directory",
     )?;
-    let protected: ProtectedHeader = read_manifest_section(
+    let protected: ProtectedHeader = decode_section(
         &cipher,
         enc,
         &blob.protected_bytes,
         &directory.protected_nonce,
         "protected",
     )?;
-    let digest: DigestTable = read_manifest_section(
+    let digest: DigestTable = decode_section(
         &cipher,
         enc,
         &blob.digest_table_bytes,
@@ -981,67 +1011,47 @@ impl ImageHandle {
     /// encrypted, the sections will be decrypted.
     pub fn load(&mut self, password: Option<String>) -> Result<()> {
         let mut file = File::open(&self.path)?;
+        let cipher = new_key(password.unwrap_or_default());
+        let header = &self.primary_header;
+        let enc = &header.encryption_type;
 
-        let cipher = new_key(password.unwrap_or("".to_string()));
+        // The directory holds the nonces and sizes of the other sections, so
+        // it must be decoded first
+        let bytes = read_region(
+            &mut file,
+            header.directory_offset,
+            header.directory_size.into(),
+        )?;
+        let directory: Directory =
+            decode_section(&cipher, enc, &bytes, &header.directory_nonce, "directory")?;
 
-        // Load the directory first because other sections rely on it
-        file.seek(SeekFrom::Start(self.primary_header.directory_offset))?;
-        let directory: Directory = match self.primary_header.encryption_type {
-            HeaderEncryptionType::None => file.read_be()?,
-            HeaderEncryptionType::Aes256 => {
-                let mut directory_bytes = vec![0u8; self.primary_header.directory_size as usize];
-                file.read_exact(&mut directory_bytes)?;
+        // The protected header sits immediately after the primary header
+        let bytes = read_region(
+            &mut file,
+            self.primary_header_len()?,
+            directory.protected_size.into(),
+        )?;
+        let protected_header: ProtectedHeader = decode_section(
+            &cipher,
+            enc,
+            &bytes,
+            &directory.protected_nonce,
+            "protected",
+        )?;
 
-                let directory_bytes = cipher
-                    .decrypt(
-                        &Nonce::from(self.primary_header.directory_nonce),
-                        directory_bytes.as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
-                Cursor::new(directory_bytes).read_be()?
-            }
-        };
+        let bytes = read_region(
+            &mut file,
+            directory.digest_table_offset,
+            directory.digest_table_size.into(),
+        )?;
+        let digest_table: DigestTable = decode_section(
+            &cipher,
+            enc,
+            &bytes,
+            &directory.digest_table_nonce,
+            "digest_table",
+        )?;
 
-        // Load the protected header
-        file.seek(SeekFrom::Start(0))?;
-
-        // Throw this away so we're at the correct offset
-        let _primary: PrimaryHeader = file.read_be()?;
-        let protected_header: ProtectedHeader = match self.primary_header.encryption_type {
-            HeaderEncryptionType::None => file.read_be()?,
-            HeaderEncryptionType::Aes256 => {
-                let mut protected_header_bytes = vec![0u8; directory.protected_size as usize];
-                file.read_exact(&mut protected_header_bytes)?;
-
-                let protected_header_bytes = cipher
-                    .decrypt(
-                        &Nonce::from(directory.protected_nonce),
-                        protected_header_bytes.as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
-                Cursor::new(protected_header_bytes).read_be()?
-            }
-        };
-
-        // Load the digest table
-        file.seek(SeekFrom::Start(directory.digest_table_offset))?;
-        let digest_table: DigestTable = match self.primary_header.encryption_type {
-            HeaderEncryptionType::None => file.read_be()?,
-            HeaderEncryptionType::Aes256 => {
-                let mut digest_table_bytes = vec![0u8; directory.digest_table_size as usize];
-                file.read_exact(&mut digest_table_bytes)?;
-
-                let digest_table_bytes = cipher
-                    .decrypt(
-                        &Nonce::from(directory.digest_table_nonce),
-                        digest_table_bytes.as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("decryption failed: {e}"))?;
-                Cursor::new(digest_table_bytes).read_be()?
-            }
-        };
-
-        // Modify the current image handle finally
         self.directory = Some(directory);
         self.protected_header = Some(protected_header);
         self.digest_table = Some(digest_table);
@@ -1112,32 +1122,24 @@ impl ImageHandle {
             .directory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("directory not loaded"))?;
+        let header = &self.primary_header;
         let primary_len = self.primary_header_len()?;
 
         let mut file = File::open(&self.path)?;
-        let mut primary_bytes = vec![0u8; primary_len as usize];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut primary_bytes)?;
-
-        let mut protected_bytes = vec![0u8; directory.protected_size as usize];
-        file.seek(SeekFrom::Start(primary_len))?;
-        file.read_exact(&mut protected_bytes)?;
-
-        let mut digest_table_bytes = vec![0u8; directory.digest_table_size as usize];
-        file.seek(SeekFrom::Start(directory.digest_table_offset))?;
-        file.read_exact(&mut digest_table_bytes)?;
-
-        let mut directory_bytes = vec![0u8; self.primary_header.directory_size as usize];
-        file.seek(SeekFrom::Start(self.primary_header.directory_offset))?;
-        file.read_exact(&mut directory_bytes)?;
-
-        let netboot_bytes = match self.primary_header.netboot_region() {
-            Some((offset, size)) => {
-                let mut buf = vec![0u8; size as usize];
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(&mut buf)?;
-                Some(buf)
-            }
+        let primary_bytes = read_region(&mut file, 0, primary_len)?;
+        let protected_bytes = read_region(&mut file, primary_len, directory.protected_size.into())?;
+        let digest_table_bytes = read_region(
+            &mut file,
+            directory.digest_table_offset,
+            directory.digest_table_size.into(),
+        )?;
+        let directory_bytes = read_region(
+            &mut file,
+            header.directory_offset,
+            header.directory_size.into(),
+        )?;
+        let netboot_bytes = match header.netboot_region() {
+            Some((offset, size)) => Some(read_region(&mut file, offset, size)?),
             None => None,
         };
 
@@ -1159,44 +1161,44 @@ impl ImageHandle {
     /// (e.g. truncated by a client that predates the format) is also
     /// treated as absent, with a warning.
     pub fn read_netboot(&self) -> Result<Option<NetbootAssets>> {
-        let (offset, size) = match self.primary_header.netboot_region() {
-            Some(region) => region,
-            None => return Ok(None),
-        };
-        if size > NETBOOT_SECTION_CAP as u64 {
-            warn!(size, "netboot section exceeds size cap; ignoring");
-            return Ok(None);
-        }
-        let mut file = File::open(&self.path)?;
-        let file_len = file.metadata()?.len();
-        if offset.checked_add(size).is_none_or(|end| end > file_len) {
-            warn!(
-                offset,
-                size, "netboot section extends past end of file; ignoring"
-            );
-            return Ok(None);
-        }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; size as usize];
-        file.read_exact(&mut buf)?;
-        match Cursor::new(buf).read_be::<NetbootSection>() {
-            Ok(section) => Ok(Some(section.into_assets()?)),
-            Err(e) => {
-                warn!(error = %e, "invalid netboot section; ignoring");
-                Ok(None)
-            }
-        }
+        self.read_trailing_section::<NetbootSection>(
+            self.primary_header.netboot_region(),
+            NETBOOT_SECTION_CAP,
+            "netboot",
+        )?
+        .map(NetbootSection::into_assets)
+        .transpose()
     }
 
     /// Read the PNG of the build VM's final screen, if the image has one. A
     /// present-but-unreadable section is treated as absent, with a warning.
     pub fn read_screenshot(&self) -> Result<Option<Vec<u8>>> {
-        let (offset, size) = match self.primary_header.screenshot_region() {
-            Some(region) => region,
-            None => return Ok(None),
+        Ok(self
+            .read_trailing_section::<ScreenshotSection>(
+                self.primary_header.screenshot_region(),
+                SCREENSHOT_SECTION_CAP,
+                "screenshot",
+            )?
+            .map(|section| section.png))
+    }
+
+    /// Read one of the plaintext sections appended after the directory, at
+    /// `region`. One that's oversized, past the end of the file, or doesn't
+    /// parse is treated as absent, with a warning.
+    fn read_trailing_section<T>(
+        &self,
+        region: Option<(u64, u64)>,
+        cap: usize,
+        label: &str,
+    ) -> Result<Option<T>>
+    where
+        T: for<'a> BinRead<Args<'a> = ()>,
+    {
+        let Some((offset, size)) = region else {
+            return Ok(None);
         };
-        if size > SCREENSHOT_SECTION_CAP as u64 {
-            warn!(size, "screenshot section exceeds size cap; ignoring");
+        if size > cap as u64 {
+            warn!(size, "{label} section exceeds size cap; ignoring");
             return Ok(None);
         }
         let mut file = File::open(&self.path)?;
@@ -1204,17 +1206,14 @@ impl ImageHandle {
         if offset.checked_add(size).is_none_or(|end| end > file_len) {
             warn!(
                 offset,
-                size, "screenshot section extends past end of file; ignoring"
+                size, "{label} section extends past end of file; ignoring"
             );
             return Ok(None);
         }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; size as usize];
-        file.read_exact(&mut buf)?;
-        match Cursor::new(buf).read_be::<ScreenshotSection>() {
-            Ok(section) => Ok(Some(section.png)),
+        match Cursor::new(read_region(&mut file, offset, size)?).read_be::<T>() {
+            Ok(section) => Ok(Some(section)),
             Err(e) => {
-                warn!(error = %e, "invalid screenshot section; ignoring");
+                warn!(error = %e, "invalid {label} section; ignoring");
                 Ok(None)
             }
         }
@@ -1237,10 +1236,7 @@ impl ImageHandle {
             .ok_or_else(|| anyhow::anyhow!("directory not loaded"))?;
 
         // The protected header sits immediately after the primary header.
-        let mut primary_only = Cursor::new(Vec::new());
-        self.primary_header.write(&mut primary_only)?;
-        let primary_len = primary_only.into_inner().len() as u64;
-        let start = primary_len + directory.protected_size as u64;
+        let start = self.primary_header_len()? + directory.protected_size as u64;
         let end = directory.digest_table_offset;
         if end < start {
             bail!(
@@ -1642,17 +1638,9 @@ impl ImageHandle {
 
         // Prepare directory
         let mut directory = Directory {
-            protected_nonce: {
-                let mut b = [0u8; 12];
-                rng.fill_bytes(&mut b);
-                b
-            },
+            protected_nonce: rng.random(),
             protected_size: 0,
-            digest_table_nonce: {
-                let mut b = [0u8; 12];
-                rng.fill_bytes(&mut b);
-                b
-            },
+            digest_table_nonce: rng.random(),
             digest_table_offset: 0,
             digest_table_size: 0,
         };
@@ -1666,11 +1654,7 @@ impl ImageHandle {
             version: 4,
             arch,
             size: source.header.size, // TODO this is aligned to the cluster size?
-            directory_nonce: {
-                let mut b = [0u8; 12];
-                rng.fill_bytes(&mut b);
-                b
-            },
+            directory_nonce: rng.random(),
             directory_offset: 0,
             directory_size: 0,
             timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -1703,19 +1687,9 @@ impl ImageHandle {
             } else {
                 ClusterEncryptionType::None
             },
-            cluster_key: {
-                let mut b = [0u8; 32];
-                rng.fill_bytes(&mut b);
-                b
-            },
+            cluster_key: rng.random(),
             nonce_table: if password.is_some() {
-                (0..cluster_count)
-                    .map(|_| {
-                        let mut b = [0u8; 12];
-                        rng.fill_bytes(&mut b);
-                        b
-                    })
-                    .collect()
+                (0..cluster_count).map(|_| rng.random()).collect()
             } else {
                 vec![]
             },
@@ -1731,18 +1705,13 @@ impl ImageHandle {
         // Write protected header
         {
             debug!(protected_header = ?protected_header, "Writing protected header");
-            let mut protected_header_bytes = Cursor::new(Vec::new());
-            protected_header.write(&mut protected_header_bytes)?;
-
-            let protected_header_bytes = match primary_header.encryption_type {
-                HeaderEncryptionType::None => protected_header_bytes.into_inner(),
-                HeaderEncryptionType::Aes256 => header_cipher
-                    .encrypt(
-                        &Nonce::from(directory.protected_nonce),
-                        protected_header_bytes.into_inner()[..].as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
-            };
+            let protected_header_bytes = encode_section(
+                &header_cipher,
+                &primary_header.encryption_type,
+                &protected_header,
+                &directory.protected_nonce,
+                "protected",
+            )?;
 
             directory.protected_size = protected_header_bytes.len() as u32;
             dest_file.write_all(&protected_header_bytes)?;
@@ -1875,18 +1844,13 @@ impl ImageHandle {
 
         // Write the completed digest table
         {
-            let mut digest_table_bytes = Cursor::new(Vec::new());
-            digest_table.write(&mut digest_table_bytes)?;
-
-            let digest_table_bytes = match primary_header.encryption_type {
-                HeaderEncryptionType::None => digest_table_bytes.into_inner(),
-                HeaderEncryptionType::Aes256 => header_cipher
-                    .encrypt(
-                        &Nonce::from(directory.digest_table_nonce),
-                        digest_table_bytes.into_inner()[..].as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
-            };
+            let digest_table_bytes = encode_section(
+                &header_cipher,
+                &primary_header.encryption_type,
+                &digest_table,
+                &directory.digest_table_nonce,
+                "digest_table",
+            )?;
 
             directory.digest_table_offset = dest_file.stream_position()?;
             directory.digest_table_size = digest_table_bytes.len() as u32;
@@ -1895,18 +1859,13 @@ impl ImageHandle {
 
         // Write the completed directory
         {
-            let mut directory_bytes = Cursor::new(Vec::new());
-            directory.write(&mut directory_bytes)?;
-
-            let directory_bytes = match primary_header.encryption_type {
-                HeaderEncryptionType::None => directory_bytes.into_inner(),
-                HeaderEncryptionType::Aes256 => header_cipher
-                    .encrypt(
-                        &Nonce::from(primary_header.directory_nonce),
-                        directory_bytes.into_inner()[..].as_ref(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?,
-            };
+            let directory_bytes = encode_section(
+                &header_cipher,
+                &primary_header.encryption_type,
+                &directory,
+                &primary_header.directory_nonce,
+                "directory",
+            )?;
 
             primary_header.directory_offset = dest_file.stream_position()?;
             primary_header.directory_size = directory_bytes.len() as u32;
@@ -1961,7 +1920,6 @@ impl ImageHandle {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_support {
     use super::*;
-    use rand::Rng;
 
     /// Build a synthetic .gb image from a list of raw blocks, deduplicating by
     /// content hash so duplicate blocks share a cluster (and thus a nonce).
@@ -1991,16 +1949,10 @@ pub mod test_support {
         let header_cipher = new_key(password.unwrap_or("").to_string());
         let mut rng = rand::rng();
 
-        // Encrypt with the header cipher, or pass through for unencrypted
-        // images (mirroring how from_qcow treats each metadata section).
-        let seal = |plain: Vec<u8>, nonce: &[u8; 12], label: &str| -> Result<Vec<u8>> {
-            if encrypted {
-                header_cipher
-                    .encrypt(&Nonce::from(*nonce), plain.as_slice())
-                    .map_err(|e| anyhow::anyhow!("encrypt {label}: {e}"))
-            } else {
-                Ok(plain)
-            }
+        let encryption = if encrypted {
+            HeaderEncryptionType::Aes256
+        } else {
+            HeaderEncryptionType::None
         };
 
         // Compute digests and figure out unique clusters (first-seen order)
@@ -2027,18 +1979,11 @@ pub mod test_support {
 
         // Build per-cluster nonces and the cluster encryption key
         let nonce_table: Vec<[u8; 12]> = if encrypted {
-            (0..unique_cluster_count)
-                .map(|_| {
-                    let mut b = [0u8; 12];
-                    rng.fill_bytes(&mut b);
-                    b
-                })
-                .collect()
+            (0..unique_cluster_count).map(|_| rng.random()).collect()
         } else {
             vec![]
         };
-        let mut cluster_key = [0u8; 32];
-        rng.fill_bytes(&mut cluster_key);
+        let cluster_key: [u8; 32] = rng.random();
         let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cluster_key));
 
         let protected_header = ProtectedHeader {
@@ -2054,25 +1999,17 @@ pub mod test_support {
             cluster_key,
         };
 
-        let mut protected_bytes = Cursor::new(Vec::new());
-        protected_header.write(&mut protected_bytes)?;
-        let protected_nonce = {
-            let mut b = [0u8; 12];
-            rng.fill_bytes(&mut b);
-            b
-        };
-        let protected_enc = seal(protected_bytes.into_inner(), &protected_nonce, "protected")?;
+        let protected_nonce: [u8; 12] = rng.random();
+        let protected_enc = encode_section(
+            &header_cipher,
+            &encryption,
+            &protected_header,
+            &protected_nonce,
+            "protected",
+        )?;
 
-        let directory_nonce = {
-            let mut b = [0u8; 12];
-            rng.fill_bytes(&mut b);
-            b
-        };
-        let digest_table_nonce = {
-            let mut b = [0u8; 12];
-            rng.fill_bytes(&mut b);
-            b
-        };
+        let directory_nonce: [u8; 12] = rng.random();
+        let digest_table_nonce: [u8; 12] = rng.random();
 
         // Build a placeholder primary header so we can compute its serialised
         // length (the cluster region starts immediately after).
@@ -2080,11 +2017,7 @@ pub mod test_support {
             version: 4,
             size: total_size,
             timestamp: 0,
-            encryption_type: if encrypted {
-                HeaderEncryptionType::Aes256
-            } else {
-                HeaderEncryptionType::None
-            },
+            encryption_type: encryption.clone(),
             element_count: 1,
             elements: vec![ElementHeader::new("test", "synthetic")?],
             arch: ImageArch::Amd64,
@@ -2145,10 +2078,10 @@ pub mod test_support {
                 })
                 .collect(),
         };
-        let mut digest_bytes = Cursor::new(Vec::new());
-        digest_table.write(&mut digest_bytes)?;
-        let digest_enc = seal(
-            digest_bytes.into_inner(),
+        let digest_enc = encode_section(
+            &header_cipher,
+            &encryption,
+            &digest_table,
             &digest_table_nonce,
             "digest_table",
         )?;
@@ -2164,9 +2097,13 @@ pub mod test_support {
             digest_table_offset,
             digest_table_size: digest_enc.len() as u32,
         };
-        let mut dir_bytes = Cursor::new(Vec::new());
-        directory.write(&mut dir_bytes)?;
-        let dir_enc = seal(dir_bytes.into_inner(), &directory_nonce, "directory")?;
+        let dir_enc = encode_section(
+            &header_cipher,
+            &encryption,
+            &directory,
+            &directory_nonce,
+            "directory",
+        )?;
 
         let directory_offset = dest.stream_position()?;
         dest.write_all(&dir_enc)?;
