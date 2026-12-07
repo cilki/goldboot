@@ -176,11 +176,7 @@ pub struct PopOsUser {
     pub password: String,
 }
 
-impl Prompt for PopOsUser {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for PopOsUser {}
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display)]
 pub enum PopOsEdition {

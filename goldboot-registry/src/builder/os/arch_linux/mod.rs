@@ -14,7 +14,7 @@ use crate::builder::options::unix_users::UnixUsers;
 use crate::builder::options::vm::{Cpus, Memory};
 use crate::builder::os::arch_linux::archinstall::ArchinstallConfig;
 use crate::builder::os::arch_linux::archinstall::ArchinstallCredentials;
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{OsCategory, QemuBuilder};
 use crate::wait;
 use crate::{builder::Builder, wait_text_ocr};
@@ -224,11 +224,7 @@ impl Default for ArchLinuxMirrorlist {
     }
 }
 
-impl Prompt for ArchLinuxMirrorlist {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxMirrorlist {}
 
 impl ArchLinuxMirrorlist {
     pub fn format_mirrorlist(&self) -> String {
@@ -276,11 +272,7 @@ impl Default for ArchLinuxKernels {
     }
 }
 
-impl Prompt for ArchLinuxKernels {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxKernels {}
 
 /// Available audio servers.
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -291,11 +283,7 @@ pub enum ArchLinuxAudio {
     Pulseaudio,
 }
 
-impl Prompt for ArchLinuxAudio {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxAudio {}
 
 /// Desktop environment / window manager profile.
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault)]
@@ -311,11 +299,7 @@ pub struct ArchLinuxProfile {
     pub greeter: Option<String>,
 }
 
-impl Prompt for ArchLinuxProfile {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxProfile {}
 
 /// Bootloader selection.
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -326,11 +310,7 @@ pub enum ArchLinuxBootloaderKind {
     Systemd,
 }
 
-impl Prompt for ArchLinuxBootloaderKind {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxBootloaderKind {}
 
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault)]
 pub struct ArchLinuxBootloader {
@@ -345,11 +325,7 @@ pub struct ArchLinuxBootloader {
     pub removable: bool,
 }
 
-impl Prompt for ArchLinuxBootloader {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxBootloader {}
 
 /// Swap configuration.
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault)]
@@ -361,28 +337,16 @@ pub struct ArchLinuxSwap {
     pub algorithm: String,
 }
 
-impl Prompt for ArchLinuxSwap {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxSwap {}
 
 /// Number of parallel pacman downloads (0 = pacman default).
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct ArchLinuxParallelDownloads(pub u32);
 
-impl Prompt for ArchLinuxParallelDownloads {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxParallelDownloads {}
 
 /// Path to an existing archinstall config JSON to merge with the generated config.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ArchLinuxConfigPath(pub std::path::PathBuf);
 
-impl Prompt for ArchLinuxConfigPath {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for ArchLinuxConfigPath {}

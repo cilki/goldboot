@@ -31,8 +31,13 @@ pub trait Prompter {
 }
 
 /// Prompt the user for additional information about a configuration value.
+///
+/// The default asks nothing, for values that are only ever configured in
+/// `goldboot.ron`.
 pub trait Prompt {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()>;
+    fn prompt(&mut self, _prompter: &mut dyn Prompter) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Ask the user to pick one of `items`, labelled by their `Display` form.

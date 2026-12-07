@@ -1,6 +1,6 @@
 use crate::builder::{
     options::windows_users::WindowsUsers,
-    prompt::{Prompt, Prompter},
+    prompt::Prompt,
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -42,11 +42,7 @@ const WINDOWS_FIREWALL_RULE: &str = "OpenSSH-Server-In-TCP";
 
 const FIREWALL_RULE: &str = "goldboot-sshd";
 
-impl Prompt for WindowsSshServer {
-    fn prompt(&mut self, _prompter: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for WindowsSshServer {}
 
 impl WindowsSshServer {
     /// Check the server against the users who would log in to it.

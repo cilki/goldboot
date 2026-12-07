@@ -151,8 +151,4 @@ pub enum TinyCoreRelease {
     V17_0,
 }
 
-impl Prompt for TinyCoreRelease {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for TinyCoreRelease {}

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::prompt::Prompt;
 use crate::builder::ssh::SshConnection;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -124,17 +124,9 @@ impl PostStep {
     }
 }
 
-impl Prompt for Vec<PreStep> {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for Vec<PreStep> {}
 
-impl Prompt for Vec<PostStep> {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for Vec<PostStep> {}
 
 #[cfg(test)]
 mod tests {

@@ -248,8 +248,4 @@ pub enum AlpineRelease {
     Edge,
 }
 
-impl Prompt for AlpineRelease {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for AlpineRelease {}

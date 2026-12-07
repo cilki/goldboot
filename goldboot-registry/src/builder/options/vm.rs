@@ -1,4 +1,4 @@
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::prompt::Prompt;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -62,17 +62,9 @@ impl Memory {
 
 // `goldboot init` writes the defaults without asking; they're edited in the
 // config when they matter
-impl Prompt for Cpus {
-    fn prompt(&mut self, _prompter: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for Cpus {}
 
-impl Prompt for Memory {
-    fn prompt(&mut self, _prompter: &mut dyn Prompter) -> Result<()> {
-        Ok(())
-    }
-}
+impl Prompt for Memory {}
 
 #[cfg(test)]
 mod tests {
