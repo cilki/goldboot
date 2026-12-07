@@ -191,155 +191,73 @@ pub struct ArchinstallConfig {
 /// right partition.
 ///
 /// archinstall wants every partition MiB-aligned with an explicit length, so
-/// the root partition is sized to fill the disk (`disk_bytes`) up to the
-/// 1 MiB archinstall reserves for the backup GPT.
+/// the partitions are laid out back to back from 1 MiB, and the root partition
+/// is sized to fill the disk (`disk_bytes`) up to the 1 MiB archinstall
+/// reserves for the backup GPT.
 fn disk_config_from(
     layout: &PartitionLayout,
     disk_bytes: u64,
 ) -> (DiskLayoutConfiguration, Option<DiskEncryption>) {
     let disk_mib = (disk_bytes / (1024 * 1024)) as i64;
-    let rest = |start: i64| disk_mib - 1 - start;
-
-    fn sector_size() -> SectorSize {
-        SectorSize {
+    let mib = |value: i64| Size {
+        sector_size: SectorSize {
             value: 512,
             unit: "B".to_string(),
-        }
-    }
-    fn mib(value: i64, offset: i64) -> (Size, Size) {
-        (
-            Size {
-                sector_size: sector_size(),
-                unit: "MiB".to_string(),
-                value: offset,
-            },
-            Size {
-                sector_size: sector_size(),
-                unit: "MiB".to_string(),
-                value,
-            },
-        )
-    }
-
-    let efi_obj_id = Uuid::new_v4().to_string();
-    let (efi_start, efi_size) = mib(512, 1);
-    let efi_part = PartitionModification {
-        btrfs: vec![],
-        flags: vec!["boot".to_string(), "esp".to_string()],
-        fs_type: "fat32".to_string(),
-        obj_id: efi_obj_id,
-        size: efi_size,
-        mount_options: vec![],
-        mountpoint: "/boot".to_string(),
-        start: efi_start,
-        status: "create".to_string(),
-        type_field: "primary".to_string(),
-        dev_path: Some("/dev/vda1".to_string()),
+        },
+        unit: "MiB".to_string(),
+        value,
     };
 
-    match layout {
-        PartitionLayout::Uefi => {
-            let (root_start, root_size) = mib(rest(513), 513);
-            let root_part = PartitionModification {
-                btrfs: vec![],
-                flags: vec![],
-                fs_type: "ext4".to_string(),
-                obj_id: Uuid::new_v4().to_string(),
-                size: root_size,
-                mount_options: vec![],
-                mountpoint: "/".to_string(),
-                start: root_start,
-                status: "create".to_string(),
-                type_field: "primary".to_string(),
-                dev_path: Some("/dev/vda2".to_string()),
-            };
-            (
-                DiskLayoutConfiguration {
-                    config_type: "manual_partitioning".to_string(),
-                    device_modifications: vec![DeviceModification {
-                        device: "/dev/vda".to_string(),
-                        wipe: true,
-                        partitions: vec![efi_part, root_part],
-                    }],
-                },
-                None,
-            )
-        }
-        PartitionLayout::UefiWithSwap { swap_size_mib } => {
-            let swap_size_mib = *swap_size_mib as i64;
-            let (swap_start, swap_size) = mib(swap_size_mib, 513);
-            let swap_part = PartitionModification {
-                btrfs: vec![],
-                flags: vec!["swap".to_string()],
-                fs_type: "linux-swap".to_string(),
-                obj_id: Uuid::new_v4().to_string(),
-                size: swap_size,
-                mount_options: vec![],
-                mountpoint: String::new(),
-                start: swap_start,
-                status: "create".to_string(),
-                type_field: "primary".to_string(),
-                dev_path: Some("/dev/vda2".to_string()),
-            };
-            let (root_start, root_size) = mib(rest(513 + swap_size_mib), 513 + swap_size_mib);
-            let root_part = PartitionModification {
-                btrfs: vec![],
-                flags: vec![],
-                fs_type: "ext4".to_string(),
-                obj_id: Uuid::new_v4().to_string(),
-                size: root_size,
-                mount_options: vec![],
-                mountpoint: "/".to_string(),
-                start: root_start,
-                status: "create".to_string(),
-                type_field: "primary".to_string(),
-                dev_path: Some("/dev/vda3".to_string()),
-            };
-            (
-                DiskLayoutConfiguration {
-                    config_type: "manual_partitioning".to_string(),
-                    device_modifications: vec![DeviceModification {
-                        device: "/dev/vda".to_string(),
-                        wipe: true,
-                        partitions: vec![efi_part, swap_part, root_part],
-                    }],
-                },
-                None,
-            )
-        }
-        PartitionLayout::UefiLuks { .. } => {
-            let root_obj_id = Uuid::new_v4().to_string();
-            let (root_start, root_size) = mib(rest(513), 513);
-            let root_part = PartitionModification {
-                btrfs: vec![],
-                flags: vec![],
-                fs_type: "ext4".to_string(),
-                obj_id: root_obj_id.clone(),
-                size: root_size,
-                mount_options: vec![],
-                mountpoint: "/".to_string(),
-                start: root_start,
-                status: "create".to_string(),
-                type_field: "primary".to_string(),
-                dev_path: Some("/dev/vda2".to_string()),
-            };
-            (
-                DiskLayoutConfiguration {
-                    config_type: "manual_partitioning".to_string(),
-                    device_modifications: vec![DeviceModification {
-                        device: "/dev/vda".to_string(),
-                        wipe: true,
-                        partitions: vec![efi_part, root_part],
-                    }],
-                },
-                Some(DiskEncryption {
-                    partitions: vec![root_obj_id],
-                    lvm_volumes: vec![],
-                    encryption_type: "luks".to_string(),
-                }),
-            )
-        }
+    let mut partitions: Vec<PartitionModification> = Vec::new();
+    let mut start = 1;
+    // Append a partition after the previous one and return its obj_id. A
+    // `size` of None fills the rest of the disk.
+    let mut add = |fs_type: &str, flags: &[&str], mountpoint: &str, size: Option<i64>| {
+        let size = size.unwrap_or(disk_mib - 1 - start);
+        let obj_id = Uuid::new_v4().to_string();
+        partitions.push(PartitionModification {
+            btrfs: vec![],
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+            fs_type: fs_type.to_string(),
+            obj_id: obj_id.clone(),
+            size: mib(size),
+            mount_options: vec![],
+            mountpoint: mountpoint.to_string(),
+            start: mib(start),
+            status: "create".to_string(),
+            type_field: "primary".to_string(),
+            dev_path: Some(format!("/dev/vda{}", partitions.len() + 1)),
+        });
+        start += size;
+        obj_id
+    };
+
+    add("fat32", &["boot", "esp"], "/boot", Some(512));
+    if let PartitionLayout::UefiWithSwap { swap_size_mib } = layout {
+        add("linux-swap", &["swap"], "", Some(*swap_size_mib as i64));
     }
+    let root_obj_id = add("ext4", &[], "/", None);
+
+    let disk_encryption = match layout {
+        PartitionLayout::UefiLuks { .. } => Some(DiskEncryption {
+            partitions: vec![root_obj_id],
+            lvm_volumes: vec![],
+            encryption_type: "luks".to_string(),
+        }),
+        PartitionLayout::Uefi | PartitionLayout::UefiWithSwap { .. } => None,
+    };
+
+    (
+        DiskLayoutConfiguration {
+            config_type: "manual_partitioning".to_string(),
+            device_modifications: vec![DeviceModification {
+                device: "/dev/vda".to_string(),
+                wipe: true,
+                partitions,
+            }],
+        },
+        disk_encryption,
+    )
 }
 
 impl From<&super::ArchLinux> for ArchinstallConfig {
@@ -432,5 +350,35 @@ mod tests {
                 .iter()
                 .all(|p| p.size.value > 0 && p.size.unit == "MiB")
         );
+    }
+
+    #[test]
+    fn luks_encrypts_the_root_partition() {
+        let (config, encryption) = disk_config_from(
+            &PartitionLayout::UefiLuks {
+                passphrase: "secret".to_string(),
+            },
+            8_000_000_000,
+        );
+        let parts = &config.device_modifications[0].partitions;
+        let layout: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                (
+                    p.dev_path.as_deref().unwrap(),
+                    p.fs_type.as_str(),
+                    p.mountpoint.as_str(),
+                    p.start.value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                ("/dev/vda1", "fat32", "/boot", 1),
+                ("/dev/vda2", "ext4", "/", 513)
+            ]
+        );
+        assert_eq!(encryption.unwrap().partitions, [parts[1].obj_id.clone()]);
     }
 }
