@@ -1,7 +1,8 @@
 //! Parses the `goldboot.ron` of an uploaded build context into OS elements.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use goldboot::config::ConfigPath;
+use ron::value::RawValue;
 
 use crate::builder::os::{OsConfig, os_config_from_ron};
 
@@ -9,89 +10,23 @@ use crate::builder::os::{OsConfig, os_config_from_ron};
 /// elements; the file contains no top-level wrapper.
 pub fn load(config: &ConfigPath) -> Result<Vec<OsConfig>> {
     let content = std::fs::read_to_string(config.path())?;
-    let trimmed = content.trim();
+    let invalid = |e| anyhow!("invalid {}: {e}", config.path().display());
 
-    if trimmed.starts_with('[') {
+    // Elements are kept as raw text rather than `ron::Value`, which would
+    // discard the struct name the OS type is told apart by. Trimming drops
+    // the comments around them too.
+    let document = RawValue::from_ron(&content).map_err(invalid)?.trim();
+    if document.get_ron().starts_with('[') {
         // Top-level list of OsConfigs.
-        let values: Vec<ron::Value> = ron::from_str(trimmed)
-            .map_err(|e| anyhow!("invalid {}: {e}", config.path().display()))?;
-        let element_strs = extract_top_level_list_items(trimmed)?;
-        if element_strs.len() != values.len() {
-            bail!(
-                "internal: parsed {} elements but extracted {} from text",
-                values.len(),
-                element_strs.len()
-            );
-        }
-        return element_strs
+        let items: Vec<&RawValue> = document.into_rust().map_err(invalid)?;
+        items
             .iter()
-            .map(|s| os_config_from_ron(s))
-            .collect::<Result<Vec<_>>>();
+            .map(|item| os_config_from_ron(item.trim().get_ron()))
+            .collect()
+    } else {
+        // Single OsConfig.
+        Ok(vec![os_config_from_ron(document.get_ron())?])
     }
-
-    // Single OsConfig.
-    Ok(vec![os_config_from_ron(trimmed)?])
-}
-
-/// Split the items of a top-level `[ItemA(..), ItemB(..), ...]` list,
-/// preserving each item's leading struct name (which `ron::Value` would
-/// discard).
-fn extract_top_level_list_items(src: &str) -> Result<Vec<String>> {
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'[' {
-        bail!("expected `[` at start of list");
-    }
-    i += 1;
-
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start: Option<usize> = None;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        match c {
-            '(' | '[' | '{' => {
-                if depth == 0 && start.is_none() && !c.is_whitespace() {
-                    start = Some(find_token_start(bytes, i));
-                }
-                depth += 1;
-            }
-            ')' | ']' | '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(s) = start.take() {
-                        out.push(src[s..=i].to_string());
-                    }
-                } else if depth < 0 {
-                    return Ok(out);
-                }
-            }
-            ',' if depth == 0 => {}
-            _ => {
-                if depth == 0 && start.is_none() && !c.is_whitespace() {
-                    start = Some(find_token_start(bytes, i));
-                }
-            }
-        }
-        i += 1;
-    }
-    bail!("unterminated list")
-}
-
-fn find_token_start(bytes: &[u8], i: usize) -> usize {
-    let mut j = i;
-    while j > 0 {
-        let prev = bytes[j - 1] as char;
-        if prev.is_ascii_alphanumeric() || prev == '_' {
-            j -= 1;
-        } else {
-            break;
-        }
-    }
-    j
 }
 
 #[cfg(test)]
@@ -103,14 +38,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         std::fs::write(
             dir.path().join("alpine-alloy.goldboot.ron"),
-            r#"[
+            r#"// Two Alpines side by side
+[
+    // The first element
     AlpineLinux(
         minimum_size: MinimumSize("8G"),
         hostname: Hostname("alpine-one"),
     ),
+    /* The second element */
     AlpineLinux(
         minimum_size: MinimumSize("8G"),
         hostname: Hostname("alpine-two"),
+        root_password: plaintext("a)b]c"),
     ),
 ]"#,
         )?;
