@@ -53,7 +53,7 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
             dryrun,
             takeover,
         } => install::run(&dest, &include, dryrun, takeover, registry),
-        Commands::Lsp => lsp::run(registry),
+        Commands::Lsp { recipients } => lsp::run(registry, recipients),
     };
     result.unwrap_or_else(|e| {
         eprintln!("{e:#}");
@@ -208,7 +208,13 @@ pub enum Commands {
     },
 
     /// Serve the goldboot LSP
-    Lsp,
+    Lsp {
+        /// age or SSH public key that the "Encrypt secret" code action
+        /// encrypts a plaintext `Secret` to. Repeat it for more recipients;
+        /// without one, the action isn't offered.
+        #[clap(long = "recipient")]
+        recipients: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]

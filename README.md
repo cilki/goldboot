@@ -412,3 +412,20 @@ indent = { tab-width = 4, unit = "    " }
 roots = ["Cargo.toml"]
 language-servers = ["goldboot-lsp"]
 ```
+
+### Secrets
+
+A field of type `Secret` (such as `value` in the `secrets` of a `Nix` element)
+holds an [age](https://age-encryption.org)-encrypted, armored value. Start the
+LSP with the public keys to encrypt to, and it offers an *Encrypt secret* fix
+for a plaintext you type there:
+
+```sh
+goldboot lsp --recipient age1... --recipient "ssh-ed25519 AAAA..."
+```
+
+The registry decrypts secrets when it builds, with the identity (an age
+identity file or an unencrypted SSH private key) given to it in the
+`RONIKER_IDENTITY` (the key itself) or `RONIKER_IDENTITY_FILE` (its path)
+environment variable. The value is a regular age file, so
+`age --decrypt -i key.txt` reads it too.

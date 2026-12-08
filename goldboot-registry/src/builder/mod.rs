@@ -29,6 +29,7 @@ pub mod ovmf;
 pub mod prompt;
 pub mod qemu;
 pub mod resources;
+pub mod secret;
 pub mod serial;
 pub mod session;
 pub mod sources;
