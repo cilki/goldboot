@@ -181,6 +181,23 @@ impl Client {
         check(rb.send()?)
     }
 
+    /// PUT `len` bytes read from `body`. Uploads (images, install media) run
+    /// to many gigabytes, so they get far longer than the client's default
+    /// timeout, which would cut them off after a minute.
+    fn put_sized(
+        &self,
+        path: &str,
+        body: impl std::io::Read + Send + 'static,
+        len: u64,
+    ) -> Result<Response> {
+        check(
+            self.request(Method::PUT, path)?
+                .body(reqwest::blocking::Body::sized(body, len))
+                .timeout(Duration::from_secs(60 * 60 * 12))
+                .send()?,
+        )
+    }
+
     /// The registry's address, as shown to people.
     pub fn address(&self) -> String {
         let mut root = self.base.clone();
@@ -254,13 +271,7 @@ impl Client {
     /// and its byte length; the request body is the file's contents
     /// verbatim.
     pub fn push_image(&self, name: &str, tag: &str, file: File, len: u64) -> Result<()> {
-        let body = reqwest::blocking::Body::sized(file, len);
-        let resp = self
-            .request(Method::PUT, &format!("images/{name}/tags/{tag}"))?
-            .header(reqwest::header::CONTENT_LENGTH, len)
-            .body(body)
-            .send()?;
-        check(resp)?;
+        self.put_sized(&format!("images/{name}/tags/{tag}"), file, len)?;
         Ok(())
     }
 
@@ -317,14 +328,7 @@ impl Client {
         if replace {
             path += "?replace=true";
         }
-        let resp = self
-            .request(Method::PUT, &path)?
-            .header(reqwest::header::CONTENT_LENGTH, len)
-            .body(reqwest::blocking::Body::sized(body, len))
-            // Install media runs to many gigabytes
-            .timeout(Duration::from_secs(60 * 60 * 12))
-            .send()?;
-        Ok(check(resp)?.json()?)
+        Ok(self.put_sized(&path, body, len)?.json()?)
     }
 
     pub fn delete_iso(&self, iso: &IsoRef) -> Result<()> {
