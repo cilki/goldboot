@@ -1,22 +1,29 @@
-//! Discovers chain-loadable bootloaders by scanning the EFI system
-//! partitions of attached disks.
+//! Builds the boot menu shown when the system was booted from goldboot.efi.
 //!
-//! This powers the boot-target selection screen shown when the system was
-//! booted from goldboot.efi: each target can be chain-loaded by registering
-//! a `Boot####` entry + `BootNext` for it (see [`chain_load`]) and rebooting.
+//! The menu lists the firmware's boot entries in `BootOrder` order, like a
+//! firmware boot menu, followed by bootloaders found by scanning the EFI
+//! system partitions of attached disks that no listed entry already points
+//! at. The scan is what makes multiboot images work on hardware whose NVRAM
+//! has no entries for them yet.
 //!
-//! Goldboot's own ESP is excluded from the results, identified by the
-//! `LoaderDevicePartUUID` EFI variable that systemd-stub sets, or — when
-//! that variable is missing — by the GPT partition name written at merge
-//! time ([`GOLDBOOT_ESP_NAME`]). If both mechanisms miss (e.g. goldboot.efi
-//! was launched from a foreign ESP by unusual firmware), the worst case is
-//! goldboot's own loader appearing as a menu entry, which merely re-enters
-//! the menu when chosen.
+//! Choosing an entry sets `BootNext` to it; choosing a scanned loader
+//! registers a `Boot####` entry for it and sets `BootNext` to that (see
+//! [`chain_load`]). Either way the machine reboots into it once without the
+//! permanent boot order changing.
+//!
+//! goldboot itself is left out: the entry this boot came from
+//! (`BootCurrent`), any entry pointing at the image systemd-stub says it
+//! loaded, and goldboot's own ESP in the scan. That ESP is identified by the
+//! `LoaderDevicePartUUID` EFI variable that systemd-stub sets, or — when that
+//! variable is missing — by the GPT partition name written at merge time
+//! ([`GOLDBOOT_ESP_NAME`]). If all of these miss, the worst case is goldboot
+//! appearing in its own menu, which merely re-enters the menu when chosen.
 
 use crate::boot::EspInfo;
 use crate::gpt::{ESP_TYPE_GUID, read_gpt};
 use anyhow::Result;
 use std::{
+    collections::HashSet,
     io::{Read, Seek, Write},
     path::Path,
 };
@@ -25,13 +32,88 @@ use uuid::Uuid;
 
 pub use crate::gpt::GOLDBOOT_ESP_NAME;
 
-/// efivarfs path of the ESP PARTUUID variable set by systemd-stub.
-const LOADER_DEVICE_PART_UUID: &str =
-    "/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// Where efivarfs is mounted.
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+
+/// Vendor GUID of the variables the UEFI spec defines (`BootOrder`,
+/// `Boot####`, ...).
+const EFI_GLOBAL_VENDOR: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+/// Vendor GUID of the variables systemd-stub sets.
+const SYSTEMD_VENDOR: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+
+/// Device path node types and subtypes (UEFI spec §10.3).
+const MEDIA_DEVICE_PATH: u8 = 0x04;
+const MEDIA_HARD_DRIVE: u8 = 0x01;
+const MEDIA_FILE_PATH: u8 = 0x04;
+const END_DEVICE_PATH: u8 = 0x7f;
+/// HARD_DRIVE signature type of a GPT partition
+const SIGNATURE_GUID: u8 = 0x02;
+
+/// Something the boot menu offers.
+#[derive(Debug, Clone)]
+pub enum BootTarget {
+    /// A `Boot####` entry from `BootOrder`
+    Entry {
+        id: u16,
+        option: LoadOption,
+        /// Whether the partition it boots from is attached, as far as the
+        /// disk scan can tell
+        available: bool,
+    },
+    /// A loader found on an ESP that no listed entry points at
+    Loader(DiskLoader),
+}
+
+impl BootTarget {
+    /// Menu title, e.g. "debian" or "alpine (vda2)".
+    pub fn label(&self) -> String {
+        match self {
+            BootTarget::Entry { id, option, .. } if option.description.trim().is_empty() => {
+                format!("Boot{id:04X}")
+            }
+            BootTarget::Entry { option, .. } => option.description.clone(),
+            BootTarget::Loader(loader) => loader.label.clone(),
+        }
+    }
+
+    /// Menu subtitle, e.g. "Boot0003 · \EFI\debian\shimx64.efi".
+    pub fn detail(&self) -> String {
+        match self {
+            BootTarget::Entry {
+                id,
+                option,
+                available,
+            } => {
+                let mut detail = format!("Boot{id:04X}");
+                if let Some(path) = &option.path {
+                    detail.push_str(" · ");
+                    detail.push_str(path);
+                }
+                if !available {
+                    detail.push_str(" · disk not found");
+                }
+                detail
+            }
+            BootTarget::Loader(loader) => loader.efi_path.clone(),
+        }
+    }
+
+    /// Whether it can be booted.
+    pub fn available(&self) -> bool {
+        !matches!(
+            self,
+            BootTarget::Entry {
+                available: false,
+                ..
+            }
+        )
+    }
+}
 
 /// A bootloader found on some ESP that goldboot can chain-load.
 #[derive(Debug, Clone)]
-pub struct BootTarget {
+pub struct DiskLoader {
     /// Whole-disk device name, e.g. "vda"
     pub disk: String,
     /// The ESP holding the loader, ready for `register_boot_entry`
@@ -46,16 +128,260 @@ pub struct BootTarget {
     pub label: String,
 }
 
-/// Scan all attached disks for chain-loadable bootloaders.
+/// What the menu needs from a `Boot####` variable, an `EFI_LOAD_OPTION`
+/// (UEFI spec §3.1.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadOption {
+    pub attributes: u32,
+    pub description: String,
+    /// PARTUUID of the GPT partition holding the loader, for disk entries
+    pub partition: Option<Uuid>,
+    /// Loader path in EFI notation, for entries that name a file
+    pub path: Option<String>,
+}
+
+impl LoadOption {
+    const ACTIVE: u32 = 0x1;
+    const HIDDEN: u32 = 0x8;
+
+    /// Parse a load option. Only the first device path instance is read,
+    /// and a malformed device path just ends it, since firmware may still
+    /// be able to boot the entry. Returns `None` when even the description
+    /// is cut short.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let attributes = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+        let list_len = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?) as usize;
+        let rest = data.get(6..)?;
+        let description_len = rest.as_chunks::<2>().0.iter().position(|c| *c == [0, 0])?;
+        let description = utf16_string(&rest[..description_len * 2]);
+        let after = &rest[(description_len + 1) * 2..];
+        let mut list = &after[..list_len.min(after.len())];
+
+        let mut option = LoadOption {
+            attributes,
+            description,
+            partition: None,
+            path: None,
+        };
+        while let [node_type, subtype, len_lo, len_hi, ..] = *list {
+            let len = u16::from_le_bytes([len_lo, len_hi]) as usize;
+            if len < 4 || len > list.len() {
+                break;
+            }
+            let node = &list[4..len];
+            list = &list[len..];
+            match (node_type, subtype) {
+                (END_DEVICE_PATH, _) => break,
+                (MEDIA_DEVICE_PATH, MEDIA_HARD_DRIVE)
+                    if node.len() >= 38 && node[37] == SIGNATURE_GUID =>
+                {
+                    option.partition = Some(Uuid::from_bytes_le(node[20..36].try_into().ok()?));
+                }
+                // A path may be split across several nodes
+                (MEDIA_DEVICE_PATH, MEDIA_FILE_PATH) => {
+                    let part = utf16_string(node);
+                    option.path = Some(match option.path.take() {
+                        Some(dir) if !dir.ends_with('\\') && !part.starts_with('\\') => {
+                            format!("{dir}\\{part}")
+                        }
+                        Some(dir) => dir + &part,
+                        None => part,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some(option)
+    }
+
+    /// Whether firmware would offer it: active and not hidden.
+    fn shown(&self) -> bool {
+        self.attributes & Self::ACTIVE != 0 && self.attributes & Self::HIDDEN == 0
+    }
+
+    /// Whether it boots `path` on the partition `partition`.
+    fn points_at(&self, partition: Uuid, path: &str) -> bool {
+        self.partition == Some(partition)
+            && self.path.as_deref().is_some_and(|p| same_efi_path(p, path))
+    }
+}
+
+/// Compare EFI paths the way FAT would: ignoring case, separator style, and
+/// a leading separator.
+fn same_efi_path(a: &str, b: &str) -> bool {
+    let normalize = |p: &str| {
+        p.replace('/', "\\")
+            .trim_start_matches('\\')
+            .to_ascii_lowercase()
+    };
+    normalize(a) == normalize(b)
+}
+
+/// Decode a UCS-2 string, up to its NUL if it has one.
+fn utf16_string(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&c| c != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Read an EFI variable from efivarfs mounted at `efivars`. Reads the file
+/// directly instead of using `efivar::system()`, which panics when no EFI
+/// variable store exists.
+fn read_var(efivars: &Path, name: &str, vendor: &str) -> Option<Vec<u8>> {
+    let mut data = std::fs::read(efivars.join(format!("{name}-{vendor}"))).ok()?;
+    // efivarfs prefixes the value with a 4-byte attribute header
+    if data.len() < 4 {
+        return None;
+    }
+    data.drain(..4);
+    Some(data)
+}
+
+/// Read a variable holding a list of `u16`s, like `BootOrder`.
+fn read_u16s(efivars: &Path, name: &str) -> Vec<u16> {
+    read_var(efivars, name, EFI_GLOBAL_VENDOR)
+        .map(|data| {
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read a string variable set by systemd-stub.
+fn read_stub_string(efivars: &Path, name: &str) -> Option<String> {
+    let text = utf16_string(&read_var(efivars, name, SYSTEMD_VENDOR)?);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn read_stub_uuid(efivars: &Path, name: &str) -> Option<Uuid> {
+    Uuid::parse_str(&read_stub_string(efivars, name)?).ok()
+}
+
+/// Read the PARTUUID of the ESP goldboot.efi was loaded from, as recorded
+/// by systemd-stub. Returns `None` on BIOS boots or when the variable is
+/// missing.
+pub fn own_esp_partuuid() -> Option<Uuid> {
+    read_stub_uuid(Path::new(EFIVARS), "LoaderDevicePartUUID")
+}
+
+/// Where the running goldboot.efi was loaded from, as recorded by
+/// systemd-stub.
+#[derive(Debug, Clone, Default)]
+struct OwnImage {
+    partition: Option<Uuid>,
+    /// Its path on that partition, e.g. "\EFI\BOOT\BOOTX64.EFI"
+    path: Option<String>,
+}
+
+impl OwnImage {
+    /// The `Stub*` variables name the UKI even when a boot loader started
+    /// it; older stubs only set the `Loader*` ones.
+    fn read(efivars: &Path) -> Self {
+        Self {
+            partition: read_stub_uuid(efivars, "StubDevicePartUUID")
+                .or_else(|| read_stub_uuid(efivars, "LoaderDevicePartUUID")),
+            path: read_stub_string(efivars, "StubImageIdentifier")
+                .or_else(|| read_stub_string(efivars, "LoaderImageIdentifier")),
+        }
+    }
+
+    /// Whether `option` boots this goldboot.efi. Without a recorded path,
+    /// the place `goldboot install` puts it is assumed.
+    fn is(&self, option: &LoadOption) -> bool {
+        self.partition.is_some_and(|partition| {
+            option.points_at(
+                partition,
+                self.path.as_deref().unwrap_or(crate::boot::UKI_EFI_PATH),
+            )
+        })
+    }
+}
+
+/// The boot entries in `BootOrder`, in order and without repeats, and the
+/// entry this boot came from (`BootCurrent`). Entries that are missing or
+/// can't be parsed are left out.
+fn read_boot_entries(efivars: &Path) -> (Vec<(u16, LoadOption)>, Option<u16>) {
+    let current = read_u16s(efivars, "BootCurrent").first().copied();
+    let mut seen = HashSet::new();
+    let entries = read_u16s(efivars, "BootOrder")
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .filter_map(|id| {
+            let name = format!("Boot{id:04X}");
+            let Some(data) = read_var(efivars, &name, EFI_GLOBAL_VENDOR) else {
+                debug!(name, "Boot entry in BootOrder is missing");
+                return None;
+            };
+            let option = LoadOption::parse(&data);
+            if option.is_none() {
+                debug!(name, "Skipping malformed boot entry");
+            }
+            Some((id, option?))
+        })
+        .collect();
+    (entries, current)
+}
+
+/// Put the menu together: the shown entries in `BootOrder` order, except
+/// goldboot's own, then the `loaders` that none of them point at. Entries on
+/// a partition not in `partitions` are marked unavailable, unless no
+/// partitions were found at all, which says more about the scan than about
+/// the entries.
+fn build_menu(
+    entries: Vec<(u16, LoadOption)>,
+    current: Option<u16>,
+    own: &OwnImage,
+    partitions: &HashSet<Uuid>,
+    loaders: Vec<DiskLoader>,
+) -> Vec<BootTarget> {
+    let listed: Vec<(u16, LoadOption)> = entries
+        .into_iter()
+        .filter(|(id, option)| option.shown() && Some(*id) != current && !own.is(option))
+        .collect();
+
+    let loaders: Vec<DiskLoader> = loaders
+        .into_iter()
+        .filter(|loader| {
+            !listed
+                .iter()
+                .any(|(_, option)| option.points_at(loader.esp.partition_guid, &loader.efi_path))
+        })
+        .collect();
+
+    listed
+        .into_iter()
+        .map(|(id, option)| BootTarget::Entry {
+            available: partitions.is_empty()
+                || option.partition.is_none_or(|p| partitions.contains(&p)),
+            id,
+            option,
+        })
+        .chain(loaders.into_iter().map(BootTarget::Loader))
+        .collect()
+}
+
+/// Build the boot menu from the firmware's boot entries and the loaders on
+/// attached disks.
 #[cfg(feature = "uki")]
 pub fn scan_boot_targets() -> Vec<BootTarget> {
+    let efivars = Path::new(EFIVARS);
     let own_esp = own_esp_partuuid();
     debug!(own_esp = ?own_esp, "Scanning for boot targets");
 
     let mut devices = crate::gui::state::scan_block_devices();
     devices.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let mut targets = Vec::new();
+    let mut partitions = HashSet::new();
+    let mut loaders = Vec::new();
     for device in devices {
         let path = format!("/dev/{}", device.name);
         let mut disk = match std::fs::File::options().read(true).open(&path) {
@@ -65,46 +391,47 @@ pub fn scan_boot_targets() -> Vec<BootTarget> {
                 continue;
             }
         };
+        if let Ok(Some(gpt)) = read_gpt(&mut disk) {
+            partitions.extend(gpt.entries.iter().map(|e| e.unique_guid));
+        }
         match scan_disk(&mut disk, &device.name, own_esp, GOLDBOOT_ESP_NAME) {
-            Ok(mut found) => targets.append(&mut found),
+            Ok(mut found) => loaders.append(&mut found),
             Err(e) => debug!(device = %path, error = %e, "Failed to scan disk"),
         }
     }
 
+    let (entries, current) = read_boot_entries(efivars);
+    let targets = build_menu(
+        entries,
+        current,
+        &OwnImage::read(efivars),
+        &partitions,
+        loaders,
+    );
     debug!(count = targets.len(), "Boot target scan complete");
     targets
 }
 
-/// Read the PARTUUID of the ESP goldboot.efi was loaded from, as recorded
-/// by systemd-stub. Returns `None` on BIOS boots or when the variable is
-/// missing. Reads efivarfs directly instead of `efivar::system()`, which
-/// panics when no EFI variable store exists.
-pub fn own_esp_partuuid() -> Option<Uuid> {
-    let raw = std::fs::read(LOADER_DEVICE_PART_UUID).ok()?;
-    // efivarfs prefixes the value with a 4-byte attribute header
-    let utf16: Vec<u16> = raw
-        .get(4..)?
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&c| c != 0)
-        .collect();
-    let text = String::from_utf16(&utf16).ok()?;
-    Uuid::parse_str(text.trim()).ok()
-}
-
-/// Register a boot entry for the target and set `BootNext` to it. The
-/// caller is expected to reboot afterwards; firmware then loads the target
-/// bootloader once without altering the permanent boot order.
+/// Boot `target` on the next power cycle: set `BootNext` to its entry,
+/// registering one first for a scanned loader. The caller is expected to
+/// reboot afterwards; firmware then boots it once without altering the
+/// permanent boot order.
 pub fn chain_load(target: &BootTarget) -> Result<u16> {
     if !Path::new("/sys/firmware/efi").exists() {
         anyhow::bail!("Cannot chain-load: not booted via EFI");
     }
-    crate::boot::register_boot_entry(
-        &target.esp,
-        &format!("goldboot: {}", target.label),
-        &target.efi_path,
-        true,
-    )
+    match target {
+        BootTarget::Entry { id, .. } => {
+            crate::boot::set_boot_next(*id)?;
+            Ok(*id)
+        }
+        BootTarget::Loader(loader) => crate::boot::register_boot_entry(
+            &loader.esp,
+            &format!("goldboot: {}", loader.label),
+            &loader.efi_path,
+            true,
+        ),
+    }
 }
 
 /// Scan one GPT disk for bootloaders on its ESPs. ESPs matching
@@ -117,7 +444,7 @@ pub fn scan_disk<S: Read + Write + Seek>(
     disk_name: &str,
     exclude_partuuid: Option<Uuid>,
     exclude_name: &str,
-) -> Result<Vec<BootTarget>> {
+) -> Result<Vec<DiskLoader>> {
     const SECTOR: u64 = 512;
 
     let Some(gpt) = read_gpt(disk)? else {
@@ -161,7 +488,7 @@ pub fn scan_disk<S: Read + Write + Seek>(
             } else {
                 format!("{loader_dir} ({part_dev})")
             };
-            targets.push(BootTarget {
+            targets.push(DiskLoader {
                 disk: disk_name.to_string(),
                 esp: EspInfo::from(entry),
                 part_dev: part_dev.clone(),
@@ -386,5 +713,323 @@ mod tests {
         assert_eq!(partition_dev_name("sdb", 1), "sdb1");
         assert_eq!(partition_dev_name("nvme0n1", 2), "nvme0n1p2");
         assert_eq!(partition_dev_name("mmcblk0", 3), "mmcblk0p3");
+    }
+
+    const ACTIVE: u32 = LoadOption::ACTIVE;
+    const HIDDEN: u32 = LoadOption::HIDDEN;
+
+    /// NUL-terminated UCS-2.
+    fn ucs2(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
+    }
+
+    fn node(node_type: u8, subtype: u8, data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![node_type, subtype];
+        bytes.extend_from_slice(&(data.len() as u16 + 4).to_le_bytes());
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    fn end_node() -> Vec<u8> {
+        node(END_DEVICE_PATH, 0xff, &[])
+    }
+
+    /// A load option with a hand-made device path list.
+    fn raw_option(attributes: u32, description: &str, list: &[u8]) -> Vec<u8> {
+        let mut bytes = attributes.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(list.len() as u16).to_le_bytes());
+        bytes.extend(ucs2(description));
+        bytes.extend_from_slice(list);
+        bytes
+    }
+
+    /// A load option for a loader on a GPT partition, as goldboot writes them.
+    fn disk_option(attributes: u32, description: &str, partition: Uuid, path: &str) -> Vec<u8> {
+        use efivar::boot::{BootEntry, BootEntryAttributes, EFIHardDrive, EFIHardDriveType};
+        use efivar::boot::{FilePath, FilePathList};
+        BootEntry {
+            attributes: BootEntryAttributes::from_bits_retain(attributes),
+            description: description.into(),
+            file_path_list: Some(FilePathList {
+                file_path: FilePath { path: path.into() },
+                hard_drive: EFIHardDrive {
+                    partition_number: 1,
+                    partition_start: 2048,
+                    partition_size: 4096,
+                    partition_sig: partition,
+                    format: 0x02,
+                    sig_type: EFIHardDriveType::Gpt,
+                },
+            }),
+            optional_data: vec![1, 2, 3],
+        }
+        .to_bytes()
+    }
+
+    /// A PXE-like entry: a hardware node, no partition or file.
+    fn network_option(attributes: u32, description: &str) -> Vec<u8> {
+        let mut list = node(0x01, 0x01, &[0, 0x1f]);
+        list.extend(end_node());
+        raw_option(attributes, description, &list)
+    }
+
+    fn loader(partition: Uuid, dir: &str, file: &str) -> DiskLoader {
+        DiskLoader {
+            disk: "vda".into(),
+            esp: EspInfo {
+                partition_number: 2,
+                partition_start_lba: 2048,
+                partition_size_lba: 4096,
+                partition_guid: partition,
+            },
+            part_dev: "vda2".into(),
+            loader_dir: dir.into(),
+            efi_path: format!("\\EFI\\{dir}\\{file}"),
+            label: format!("{dir} (vda2)"),
+        }
+    }
+
+    /// Write a variable the way efivarfs presents it.
+    fn write_var(efivars: &Path, name: &str, vendor: &str, data: &[u8]) {
+        let mut bytes = vec![0x07, 0, 0, 0];
+        bytes.extend_from_slice(data);
+        std::fs::write(efivars.join(format!("{name}-{vendor}")), bytes).unwrap();
+    }
+
+    fn write_u16s(efivars: &Path, name: &str, ids: &[u16]) {
+        let data: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        write_var(efivars, name, EFI_GLOBAL_VENDOR, &data);
+    }
+
+    fn write_entry(efivars: &Path, id: u16, data: &[u8]) {
+        write_var(efivars, &format!("Boot{id:04X}"), EFI_GLOBAL_VENDOR, data);
+    }
+
+    fn summary(menu: &[BootTarget]) -> Vec<(String, String, bool)> {
+        menu.iter()
+            .map(|t| (t.label(), t.detail(), t.available()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_disk_entries() {
+        let partition = Uuid::new_v4();
+        let option = LoadOption::parse(&disk_option(
+            ACTIVE,
+            "debian",
+            partition,
+            "\\EFI\\debian\\shimx64.efi",
+        ))
+        .unwrap();
+        assert_eq!(
+            option,
+            LoadOption {
+                attributes: ACTIVE,
+                description: "debian".into(),
+                partition: Some(partition),
+                path: Some("\\EFI\\debian\\shimx64.efi".into()),
+            }
+        );
+        assert!(option.shown());
+        assert!(option.points_at(partition, "efi/DEBIAN/shimx64.EFI"));
+        assert!(!option.points_at(Uuid::new_v4(), "\\EFI\\debian\\shimx64.efi"));
+    }
+
+    #[test]
+    fn parses_entries_without_a_disk() {
+        let option = LoadOption::parse(&network_option(ACTIVE | HIDDEN, "UEFI PXEv4")).unwrap();
+        assert_eq!(option.description, "UEFI PXEv4");
+        assert_eq!(option.partition, None);
+        assert_eq!(option.path, None);
+        assert!(!option.shown());
+    }
+
+    #[test]
+    fn joins_paths_split_across_nodes() {
+        let mut list = node(MEDIA_DEVICE_PATH, MEDIA_FILE_PATH, &ucs2("\\EFI\\debian"));
+        list.extend(node(
+            MEDIA_DEVICE_PATH,
+            MEDIA_FILE_PATH,
+            &ucs2("grubx64.efi"),
+        ));
+        list.extend(end_node());
+        let option = LoadOption::parse(&raw_option(ACTIVE, "debian", &list)).unwrap();
+        assert_eq!(option.path.as_deref(), Some("\\EFI\\debian\\grubx64.efi"));
+    }
+
+    #[test]
+    fn tolerates_malformed_entries() {
+        let good = disk_option(
+            ACTIVE,
+            "debian",
+            Uuid::new_v4(),
+            "\\EFI\\debian\\shimx64.efi",
+        );
+
+        // Cut off before the description ends
+        assert_eq!(LoadOption::parse(&good[..5]), None);
+        assert_eq!(LoadOption::parse(&good[..9]), None);
+        assert_eq!(LoadOption::parse(&[]), None);
+
+        // A device path cut short, or with a node too short to be one, still
+        // leaves the description
+        let cut = LoadOption::parse(&good[..good.len() - 30]).unwrap();
+        assert_eq!(cut.description, "debian");
+        let bad_node = LoadOption::parse(&raw_option(ACTIVE, "odd", &[0x04, 0x04, 0, 0])).unwrap();
+        assert_eq!(bad_node.description, "odd");
+        assert_eq!(bad_node.path, None);
+
+        // Unknown attribute bits don't matter
+        let category = LoadOption::parse(&network_option(ACTIVE | 0x100, "Shell")).unwrap();
+        assert!(category.shown());
+
+        // Arbitrary bytes never panic
+        for len in 0..good.len() {
+            let mut noise = good.clone();
+            noise[len] ^= 0xa5;
+            let _ = LoadOption::parse(&noise);
+        }
+    }
+
+    #[test]
+    fn menu_follows_boot_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let efivars = dir.path();
+        let own = Uuid::new_v4();
+        let debian = Uuid::new_v4();
+        let gone = Uuid::new_v4();
+
+        write_var(
+            efivars,
+            "StubDevicePartUUID",
+            SYSTEMD_VENDOR,
+            &ucs2(&own.to_string()),
+        );
+        write_var(
+            efivars,
+            "StubImageIdentifier",
+            SYSTEMD_VENDOR,
+            &ucs2("\\EFI\\BOOT\\BOOTX64.EFI"),
+        );
+        write_u16s(efivars, "BootCurrent", &[0x9]);
+        write_u16s(
+            efivars,
+            "BootOrder",
+            &[0x3, 0x1, 0x3, 0x5, 0x2, 0x4, 0x6, 0x7, 0x9, 0xa],
+        );
+        // goldboot itself
+        write_entry(
+            efivars,
+            0x1,
+            &disk_option(ACTIVE, "goldboot", own, "\\efi\\boot\\bootx64.efi"),
+        );
+        write_entry(efivars, 0x2, &network_option(ACTIVE, "UEFI PXEv4"));
+        write_entry(
+            efivars,
+            0x3,
+            &disk_option(ACTIVE, "debian", debian, "\\EFI\\debian\\shimx64.efi"),
+        );
+        write_entry(efivars, 0x4, &network_option(ACTIVE | HIDDEN, "UiApp"));
+        // 0x5 is missing
+        write_entry(efivars, 0x6, &network_option(0, "inactive"));
+        write_entry(
+            efivars,
+            0x7,
+            &disk_option(ACTIVE, "", gone, "\\EFI\\old\\grubx64.efi"),
+        );
+        // Where this boot came from, by another name
+        write_entry(efivars, 0x9, &network_option(ACTIVE, "UEFI QEMU HARDDISK"));
+        write_entry(efivars, 0xa, &[1, 0, 0]);
+
+        let (entries, current) = read_boot_entries(efivars);
+        assert_eq!(current, Some(0x9));
+        let menu = build_menu(
+            entries,
+            current,
+            &OwnImage::read(efivars),
+            &HashSet::from([own, debian]),
+            vec![
+                // Already listed as Boot0003
+                loader(debian, "Debian", "SHIMX64.EFI"),
+                loader(debian, "alpine", "grubx64.efi"),
+            ],
+        );
+
+        assert_eq!(
+            summary(&menu),
+            vec![
+                (
+                    "debian".into(),
+                    "Boot0003 · \\EFI\\debian\\shimx64.efi".into(),
+                    true
+                ),
+                ("UEFI PXEv4".into(), "Boot0002".into(), true),
+                (
+                    "Boot0007".into(),
+                    "Boot0007 · \\EFI\\old\\grubx64.efi · disk not found".into(),
+                    false
+                ),
+                (
+                    "alpine (vda2)".into(),
+                    "\\EFI\\alpine\\grubx64.efi".into(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_without_stub_image_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let efivars = dir.path();
+        let own = Uuid::new_v4();
+
+        write_var(
+            efivars,
+            "LoaderDevicePartUUID",
+            SYSTEMD_VENDOR,
+            &ucs2(&own.to_string()),
+        );
+        write_u16s(efivars, "BootOrder", &[0x1, 0x2]);
+        write_entry(
+            efivars,
+            0x1,
+            &disk_option(ACTIVE, "goldboot", own, crate::boot::UKI_EFI_PATH),
+        );
+        write_entry(
+            efivars,
+            0x2,
+            &disk_option(ACTIVE, "debian", own, "\\EFI\\debian\\shimx64.efi"),
+        );
+
+        let (entries, current) = read_boot_entries(efivars);
+        assert_eq!(current, None);
+        // No disks could be read, so nothing is marked missing
+        let menu = build_menu(
+            entries,
+            current,
+            &OwnImage::read(efivars),
+            &HashSet::new(),
+            vec![],
+        );
+        assert_eq!(
+            summary(&menu),
+            vec![(
+                "debian".into(),
+                "Boot0002 · \\EFI\\debian\\shimx64.efi".into(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn menu_without_efi_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entries, current) = read_boot_entries(&dir.path().join("missing"));
+        assert!(entries.is_empty());
+        assert_eq!(current, None);
     }
 }

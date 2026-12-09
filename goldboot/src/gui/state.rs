@@ -247,7 +247,8 @@ pub struct AppState {
     #[cfg(feature = "uki")]
     pub ip_addresses: Vec<String>,
 
-    /// Chain-loadable bootloaders found on attached disks at startup.
+    /// The boot menu, built at startup: the firmware's boot entries in
+    /// `BootOrder` order, then bootloaders found on attached disks.
     #[cfg(feature = "uki")]
     pub boot_targets: Vec<crate::boot_scan::BootTarget>,
 }

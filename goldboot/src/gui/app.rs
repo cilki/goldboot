@@ -1383,7 +1383,7 @@ impl Controller {
                 let target = &self.state.boot_targets[index];
                 match crate::boot_scan::chain_load(target) {
                     Ok(id) => {
-                        info!(target = %target.label, boot_id = id, "Chain-loading boot target");
+                        info!(target = %target.label(), boot_id = id, "Chain-loading boot target");
                         if let Err(e) = reboot() {
                             self.show_error(e);
                         }
@@ -1851,8 +1851,10 @@ impl Controller {
                     rows.push((
                         Row::Target(i),
                         ListItem {
-                            subtitle: target.efi_path.clone().into(),
-                            ..item(target.label.clone())
+                            subtitle: target.detail().into(),
+                            subtitle_warn: !target.available(),
+                            enabled: target.available(),
+                            ..item(target.label())
                         },
                     ));
                 }
@@ -1955,7 +1957,7 @@ impl Controller {
                     let label = self
                         .selected(&self.rows())
                         .and_then(|i| self.state.boot_targets.get(i))
-                        .map(|t| t.label.clone())
+                        .map(|t| t.label())
                         .unwrap_or_default();
                     format!("Booting {label} in {remaining}s — press any key to cancel")
                 });

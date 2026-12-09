@@ -130,13 +130,7 @@ pub fn register_boot_entry(
     manager.add_boot_entry(boot_id, entry)?;
 
     if boot_next {
-        manager.write(
-            &Variable::new("BootNext"),
-            VariableFlags::NON_VOLATILE
-                | VariableFlags::BOOTSERVICE_ACCESS
-                | VariableFlags::RUNTIME_ACCESS,
-            &boot_id.to_le_bytes(),
-        )?;
+        write_boot_next(&mut *manager, boot_id)?;
     }
 
     info!(
@@ -147,6 +141,25 @@ pub fn register_boot_entry(
     );
 
     Ok(boot_id)
+}
+
+fn write_boot_next(manager: &mut dyn efivar::VarManager, boot_id: u16) -> Result<()> {
+    manager.write(
+        &Variable::new("BootNext"),
+        VariableFlags::NON_VOLATILE
+            | VariableFlags::BOOTSERVICE_ACCESS
+            | VariableFlags::RUNTIME_ACCESS,
+        &boot_id.to_le_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Set `BootNext` so the firmware boots the existing `Boot####` entry
+/// `boot_id` on the next power cycle, without changing `BootOrder`.
+pub fn set_boot_next(boot_id: u16) -> Result<()> {
+    write_boot_next(&mut *efi_vars()?, boot_id)?;
+    info!(boot_id = format!("Boot{:04X}", boot_id), "Set BootNext");
+    Ok(())
 }
 
 /// Add a boot entry to the end of `BootOrder`, if it isn't there yet, so
