@@ -14,7 +14,12 @@ the registry over HTTP and never launches it.
   (`src/builds.rs`), test VMs booted from library images (`src/vms.rs`, with
   the VNC-to-WebSocket display bridge in `src/display.rs`), image storage, PXE
 - `goldboot-registry/src/builder/` — everything that builds: QEMU, VNC, serial,
-  SSH, and the OS definitions
+  the guest agent and SSH, and the OS definitions
+- `goldboot-agent/` — the C program build VMs run in place of an SSH server
+  (no authentication or encryption; see its README for the protocol). Its
+  static binaries, built by hand, go in `goldboot-registry/assets/agent/`,
+  which `goldboot-registry/build.rs` turns into a FAT16 image built into the
+  registry
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
   `Timezone`, `Ntp`, `Packages`, `UnixUsers`, `WindowsUsers`, etc.)
@@ -38,13 +43,20 @@ is given (`builder/prompt.rs`) rather than touching the terminal.
    its build VM; the registry reduces them to what its machine can spare
    (`builder::resources`).
 4. Implement `BuildImage` with a `build()` method. We need to manipulate the VM
-   until we get to a shell so we can finish the install via SSH. To wait for
+   until we get to a shell so we can finish the install through goldboot-agent
+   (`prepare_agent()` attaches its drive, `qemu.start_agent()` starts it from a
+   root shell, `qemu.agent()` connects) or, once an installed system runs its
+   own SSH server, over SSH (`forward_ssh(22)`, `qemu.ssh(user)`). The agent's
+   drive goes on virtio for Linux and USB 3 for Windows; for a guest without
+   drivers for those, pick another `DriveBus` with `prepare_agent_on(bus)`
+   (`UsbEhci` for USB 2, or `Ide` on x86, which keeps the drive with the
+   element's build state because QEMU can't make IDE disks read-only). To wait for
    given text, prefer `wait_text_serial!` when the guest can direct output to
    the serial console (e.g. by piping installer output through
    `tee /dev/ttyS0`); fall back to `wait_text_ocr!`, which OCRs the screen and
    is much more compute intensive.
-   Over SSH, use `ssh.run(...)`, which fails the build on a nonzero exit;
-   `ssh.exec(...)` only returns the exit code.
+   Either way, use `run(...)`, which fails the build on a nonzero exit;
+   `exec(...)` only returns the exit code.
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the
@@ -67,7 +79,7 @@ ends its `qemu.vnc.run(vec![...])` with `hold!()`:
 ```rust
 let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
     .with_iso(&self.iso)?
-    .prepare_ssh()?
+    .prepare_agent()?
     .start()?;
 
 qemu.vnc.run(vec![
@@ -107,7 +119,8 @@ Then loop:
    checkpoint already covers. `goldboot vm restore <name>` rolls a held VM back
    to retry a step.
 7. `goldboot vm abort`, restart the registry, and build again. Once the VM
-   reaches a shell with SSH, finish the install over SSH, remove the `hold!()`,
+   reaches a shell, start the agent and finish the install through it, remove
+   the `hold!()`,
    and run a plain `goldboot build .` — a `hold!()` left in a `build()` fails
    builds that don't pass `--hold`.
 
@@ -118,7 +131,8 @@ files out of its partitions (e.g. with `debugfs`) to check that each setting
 in the config took effect.
 
 `goldboot vm continue` resumes a held build's script (`--retry` re-runs the
-command that failed), and `goldboot vm status` shows SSH details for the VM.
+command that failed), and `goldboot vm status` shows the host port forwarded
+to the VM's agent or SSH server.
 Waits give up after a timeout (`--timeout` for the `vm wait-*` subcommands), so
 a pattern that never matches fails instead of hanging.
 
@@ -127,18 +141,31 @@ a pattern that never matches fails instead of hanging.
 Windows has no virtio drivers, so `OsCategory::Windows` VMs get an e1000e NIC
 and an NVMe disk, and files reach the guest on USB drives
 (`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
-`prepare_ssh()` puts sshdog and `goldboot\start.cmd` on a USB drive; run
-`WINDOWS_START_SSH` at the first logon (see `windows_11`) and wait for
-`WINDOWS_SSH_READY` on the serial console before connecting. Commands sent
-over SSH run in `cmd.exe` through a temporary batch file, so they can contain
-double quotes. The unattend types live in
+`prepare_agent()` attaches the agent's drive (with `goldboot-agent.cmd`) over
+USB; run `WINDOWS_START_AGENT` at the first logon (see `builder/windows`) and
+wait for `WINDOWS_AGENT_READY` on the serial console before connecting.
+Commands sent through the agent run in `cmd.exe` from a temporary batch file,
+so batch rules apply (they can contain double quotes; `%` is doubled). The
+unattend types live in
 `goldboot-registry/src/builder/unattend.rs`.
 
-sshdog only serves the build. An image's own SSH server is `ssh_server`
+`windows_10` and `windows_11` only hold their options. The build they share is
+`WindowsInstall` in `goldboot-registry/src/builder/windows/`: the answer file,
+then everything else through the agent. What differs is what Windows 11 requires of the
+machine: a TPM (`tpm`), and the checks of Setup that the build VM doesn't pass
+(`skipped_checks`).
+
+The agent only serves the build. An image's own SSH server is `ssh_server`
 (`options::windows_ssh_server`): Windows' OpenSSH Server feature, with each
 user's `authorized_keys` in `C:\ProgramData\ssh\authorized_keys\<user>` (a
 user's profile doesn't exist yet at build time). The build deletes the host
 keys sshd made, so each deployed machine makes its own.
+
+`registry` (`options::windows_registry`) sets registry values with a generated
+PowerShell script, which runs through the agent after everything else is
+installed.
+`HKCU` values go to the default user's hive (`C:\Users\Default\NTUSER.DAT`),
+because no user has a profile at build time.
 
 ## Firmware
 
@@ -213,3 +240,10 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   administrator and as a normal user on a deployed image), and that it makes
   new host keys on first start. If `%u` doesn't work, fall back to
   `administrators_authorized_keys` for administrators.
+- `registry` hasn't been through a real build yet. Check an `HKLM` value and
+  an `HKCU` value (as a user who first logs on to a deployed image), and that
+  the default user's hive unloads.
+- `windows_10` hasn't been through a real build yet. It's the `windows_11`
+  build without the TPM and without the skipped checks, so check that Setup
+  gets through the out-of-box experience unattended to the first logon, and
+  `debloat`, which runs Win11Debloat's defaults for Windows 11.

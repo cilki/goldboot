@@ -61,7 +61,7 @@ impl BuildImage for TinyCore {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
-            .prepare_ssh()?
+            .prepare_agent()?
             .start()?;
 
         // tc-install arguments:
@@ -85,8 +85,9 @@ impl BuildImage for TinyCore {
             enter!("sudo reboot"),
         ])?;
 
-        // Wait for SSH after reboot
-        let mut ssh = qemu.ssh("tc")?;
+        // TODO start the agent (as root) once the installed system is up;
+        // nothing starts it yet
+        let mut ssh = qemu.agent()?;
 
         // Set root password
         ssh.exec(&format!(

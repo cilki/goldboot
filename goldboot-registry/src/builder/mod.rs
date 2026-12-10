@@ -19,6 +19,7 @@ use std::{
 };
 use tracing::{info, warn};
 
+pub mod agent;
 pub mod alloy;
 pub mod config;
 pub mod http;
@@ -37,6 +38,7 @@ pub mod ssh;
 pub mod steps;
 pub mod unattend;
 pub mod vnc;
+pub mod windows;
 
 /// A random alphanumeric name for a temporary file.
 pub(crate) fn random_name() -> String {
@@ -113,6 +115,10 @@ pub struct Builder {
     /// Working qcow2 of the element being built
     pub qcow_path: PathBuf,
 
+    /// Where the element's goldboot-agent drive is kept when it's attached
+    /// over IDE, which makes it writable and so part of every checkpoint
+    pub agent_drive: PathBuf,
+
     /// SSH keys of the element being built. They're kept with its working
     /// qcow2 because a VM resumed from a checkpoint still trusts them.
     pub ssh_dir: PathBuf,
@@ -152,6 +158,7 @@ impl Builder {
             resources: VmResources::default_for(OsCategory::Linux),
             resume_from: None,
             qcow_path: first.qcow,
+            agent_drive: first.agent,
             ssh_dir: first.ssh_dir,
             vnc_port: find_open_port(5900, 5999),
             name,
@@ -270,6 +277,7 @@ impl Builder {
             std::fs::write(&state.config, &config)?;
 
             self.qcow_path = state.qcow.clone();
+            self.agent_drive = state.agent.clone();
             self.ssh_dir = state.ssh_dir.clone();
             self.resources = resources;
             self.qcow = Some(if state.qcow.exists() {
@@ -394,6 +402,10 @@ struct ElementState {
     /// UEFI variable store, checkpointed along with the qcow2
     vars: PathBuf,
 
+    /// goldboot-agent's drive when attached over IDE, checkpointed along
+    /// with the qcow2
+    agent: PathBuf,
+
     /// The configuration the qcow2 was built from
     config: PathBuf,
 
@@ -409,6 +421,7 @@ impl ElementState {
         });
         Self {
             vars: qcow.with_extension("vars.qcow2"),
+            agent: qcow.with_extension("agent.qcow2"),
             config: qcow.with_extension("ron"),
             ssh_dir: qcow.with_extension("ssh"),
             qcow,
@@ -419,6 +432,7 @@ impl ElementState {
     fn discard(&self) -> Result<()> {
         remove_if_exists(&self.qcow)?;
         remove_if_exists(&self.vars)?;
+        remove_if_exists(&self.agent)?;
         remove_if_exists(&self.config)?;
         if self.ssh_dir.exists() {
             std::fs::remove_dir_all(&self.ssh_dir)?;
@@ -476,6 +490,10 @@ mod tests {
         let first = ElementState::new(work_dir, "alpine", 0);
         assert_eq!(first.qcow, Path::new("/data/.build/qcow/alpine.qcow2"));
         assert_eq!(first.vars, Path::new("/data/.build/qcow/alpine.vars.qcow2"));
+        assert_eq!(
+            first.agent,
+            Path::new("/data/.build/qcow/alpine.agent.qcow2")
+        );
         assert_eq!(first.config, Path::new("/data/.build/qcow/alpine.ron"));
         let third = ElementState::new(work_dir, "alpine", 2);
         assert_eq!(third.qcow, Path::new("/data/.build/qcow/alpine.2.qcow2"));

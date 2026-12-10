@@ -136,7 +136,7 @@ impl BuildImage for ArchLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
-            .prepare_ssh()?
+            .prepare_agent()?
             .start()?;
 
         // Generate an archinstall config, optionally merging a user-supplied one
@@ -170,12 +170,11 @@ impl BuildImage for ArchLinux {
     			wait_text_ocr!("root.archiso"),
     		])?;
 
-            qemu.install_ssh()?;
+            qemu.start_agent()?;
             qemu.checkpoint("boot")?;
         }
 
-        // Wait for SSH
-        let mut ssh = qemu.ssh("root")?;
+        let mut ssh = qemu.agent()?;
 
         if !worker.has_checkpoint("install") {
             // Run install script

@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use goldboot_image::ImageArch;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use ssh2::Session;
 use std::{
@@ -11,7 +10,7 @@ use std::{
 };
 use tracing::{debug, info};
 
-use super::qemu::OsCategory;
+use super::qemu::{GuestConnection, OsCategory};
 
 /// How long to keep trying to reach a VM over SSH.
 const SSH_WAIT: Duration = Duration::from_secs(600);
@@ -43,37 +42,7 @@ fn write_key(key_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Download and extract sshdog.
-pub fn download_sshdog(arch: ImageArch, os_category: OsCategory) -> Result<Vec<u8>> {
-    // TODO embed binaries?
-    let url = format!(
-        "https://github.com/fossable/sshdog/releases/download/v0.2.1/sshdog_0.2.1_{}_{}.tar.gz",
-        os_category, arch,
-    )
-    .to_lowercase();
-
-    debug!(url, "Downloading sshdog");
-    let response = reqwest::blocking::get(url)?;
-    if !response.status().is_success() {
-        bail!("Failed to download");
-    }
-    let uncompressed = flate2::read::GzDecoder::new(response);
-    let mut archive = tar::Archive::new(uncompressed);
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-
-        if entry.path()?.file_stem().unwrap().to_string_lossy() == "sshdog" {
-            let mut content = Vec::new();
-            entry.read_to_end(&mut content)?;
-            return Ok(content);
-        }
-    }
-
-    bail!("Executable not found in archive");
-}
-
-/// Represents an SSH session to a running VM.
+/// Represents an SSH session to the SSH server of a running VM.
 pub struct SshConnection {
     pub username: String,
     pub private_key: PathBuf,
@@ -133,32 +102,6 @@ impl SshConnection {
         session.set_timeout(0);
         debug!("Established SSH connection");
         Ok(session)
-    }
-
-    /// Send the shutdown command to the VM. Builders shut down through
-    /// [`QemuProcess::shutdown`](super::qemu::QemuProcess::shutdown), which
-    /// also wipes free space and takes the final screenshot first.
-    pub fn send_shutdown(self, command: &str) -> Result<()> {
-        debug!("Sending shutdown command");
-        let mut channel = self.session.channel_session()?;
-        channel.exec(command)?;
-        Ok(())
-    }
-
-    /// Wipe free space which reduces final image size.
-    pub fn wipe_free(&mut self) -> Result<()> {
-        debug!("Wiping free space");
-
-        match self.os {
-            OsCategory::Darwin => todo!(),
-            OsCategory::Linux => {
-                self.exec("sh -c 'cat /dev/zero >/zero 2>/dev/null; rm -f /zero'")?;
-            }
-            // Windows has no quick way to zero free space (cipher /w makes
-            // three passes), so leave it be
-            OsCategory::Windows => {}
-        };
-        Ok(())
     }
 
     pub fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
@@ -223,10 +166,9 @@ impl SshConnection {
     }
 
     /// On Windows, write the command to a batch file on the VM and return
-    /// the command that runs it. sshdog hands commands to `cmd.exe` through
-    /// Go's argument quoting, which escapes double quotes in a way cmd.exe
-    /// doesn't understand, and it replaces the whole environment with
-    /// whatever variables the client sets. A script sidesteps both.
+    /// the command that runs it. The builders' commands are written for
+    /// batch files (see [`AgentConnection`](super::agent::AgentConnection)),
+    /// and the file sets the environment.
     fn windows_script(&self, cmdline: &str, env: &[(&str, &str)]) -> Result<Option<String>> {
         if !matches!(self.os, OsCategory::Windows) {
             return Ok(None);
@@ -240,7 +182,7 @@ impl SshConnection {
         script.push_str(cmdline);
         script.push_str("\r\nexit /b %errorlevel%\r\n");
 
-        // scp paths go through sshdog's shell-style parsing, which would eat
+        // scp paths may go through shell-style parsing, which would eat
         // backslashes
         self.upload(script.as_bytes(), &format!("C:/Windows/Temp/gb_{id}.cmd"))?;
         Ok(Some(format!(r"C:\Windows\Temp\gb_{id}.cmd")))
@@ -344,6 +286,23 @@ impl SshConnection {
             0 => Ok(()),
             code => bail!("command '{cmdline}' exited with code {code}"),
         }
+    }
+}
+
+impl GuestConnection for SshConnection {
+    fn os(&self) -> OsCategory {
+        self.os
+    }
+
+    fn exec(&mut self, cmdline: &str) -> Result<i32> {
+        SshConnection::exec(self, cmdline)
+    }
+
+    fn send_shutdown(self, command: &str) -> Result<()> {
+        debug!("Sending shutdown command");
+        let mut channel = self.session.channel_session()?;
+        channel.exec(command)?;
+        Ok(())
     }
 }
 

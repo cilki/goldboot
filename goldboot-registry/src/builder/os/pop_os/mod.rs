@@ -79,7 +79,7 @@ impl BuildImage for PopOs {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso)?
-            .prepare_ssh()?
+            .prepare_agent()?
             .start()?;
 
         let root_password = self.root_password.plaintext();
@@ -131,14 +131,10 @@ impl BuildImage for PopOs {
             enter!(format!("timedatectl set-timezone {}", self.timezone.0)),
             // Enable/disable NTP
             enter!(format!("timedatectl set-ntp {}", self.ntp.0)),
-            // Enable SSH
-            enter!("apt install -y openssh-server"),
-            enter!("echo 'PermitRootLogin yes' >>/etc/ssh/sshd_config"),
-            enter!("systemctl restart sshd"),
         ])?;
 
-        // Wait for SSH
-        let mut ssh = qemu.ssh("root")?;
+        qemu.start_agent()?;
+        let mut ssh = qemu.agent()?;
 
         // Install extra packages
         if let Some(packages) = &self.packages {

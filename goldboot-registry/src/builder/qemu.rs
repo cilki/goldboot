@@ -1,6 +1,7 @@
 use crate::{
     builder::{
         Builder,
+        agent::AgentConnection,
         ovmf::Firmware,
         serial::SerialConnection,
         session::{BuildSession, VmHandle},
@@ -11,9 +12,9 @@ use crate::{
     enter,
     isos::IsoLibrary,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::IsoRef;
-use goldboot_image::ImageArch;
+use goldboot_image::{ImageArch, qcow::Qcow3};
 use rand::RngExt;
 use std::{
     collections::HashMap,
@@ -86,6 +87,36 @@ impl std::fmt::Display for Accel {
     }
 }
 
+/// How a drive is attached to a VM. A guest needs a driver for the bus as
+/// well as for the drive's filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveBus {
+    /// virtio-blk: Linux (2.6.25 and newer) and the BSDs. Windows and macOS
+    /// have no driver for it.
+    Virtio,
+    /// USB mass storage on a USB 3 (xHCI) controller: Windows 8 and newer,
+    /// Linux, macOS.
+    UsbXhci,
+    /// USB mass storage on a USB 2 (EHCI) controller, for guests without an
+    /// xHCI driver (e.g. Windows 7 and older).
+    UsbEhci,
+    /// An IDE hard disk, which nearly every x86 OS can read, DOS included.
+    /// Only x86 VMs have an IDE controller, and QEMU can't make an IDE hard
+    /// disk read-only.
+    Ide,
+}
+
+impl DriveBus {
+    /// The bus a drive is attached on unless a builder chooses another.
+    pub fn default_for(os: OsCategory) -> Self {
+        match os {
+            // Windows has no virtio drivers out of the box
+            OsCategory::Windows => DriveBus::UsbXhci,
+            OsCategory::Darwin | OsCategory::Linux => DriveBus::Virtio,
+        }
+    }
+}
+
 /// Detect the best acceleration type for the current hardware.
 pub fn detect_accel() -> Accel {
     let kvm = std::env::var("CI").is_err()
@@ -112,24 +143,60 @@ pub fn select_accel(arch: ImageArch, no_accel: bool) -> Result<Accel> {
     })
 }
 
-/// Command line that starts sshdog on a Windows guest from the drive attached
-/// by [`QemuBuilder::prepare_ssh`], whatever letter the drive got.
-pub const WINDOWS_START_SSH: &str = r"cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\goldboot\start.cmd call %d:\goldboot\start.cmd";
+/// Command line that starts goldboot-agent on a Windows guest from the drive
+/// attached by [`QemuBuilder::prepare_agent`], whatever letter the drive got.
+pub const WINDOWS_START_AGENT: &str = r"cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\goldboot-agent.cmd call %d:\goldboot-agent.cmd";
 
-/// What a Windows guest writes to the serial console once sshdog is up.
-pub const WINDOWS_SSH_READY: &str = "goldboot: ssh ready";
+/// What a Windows guest writes to the serial console once goldboot-agent is
+/// up. `goldboot-agent.cmd` on the agent's drive writes it.
+pub const WINDOWS_AGENT_READY: &str = "goldboot: agent ready";
 
-/// Port sshdog listens on inside the guest. It's fixed so a VM resumed from
-/// a checkpoint is still reachable; only the host side of the forward varies.
-pub const SSHDOG_PORT: u16 = 2222;
+/// Port goldboot-agent listens on inside the guest. It's fixed so a VM
+/// resumed from a checkpoint is still reachable; only the host side of the
+/// forward varies. `goldboot-agent.cmd` on the agent's drive uses it too.
+pub const AGENT_PORT: u16 = 2222;
 
-/// Wraps a qemu process and provides easy access to VNC and SSH.
+/// A connection that runs commands in a build VM: goldboot-agent, or the SSH
+/// server of an installed system.
+pub trait GuestConnection {
+    fn os(&self) -> OsCategory;
+
+    /// Run a command and return its exit code.
+    fn exec(&mut self, cmdline: &str) -> Result<i32>;
+
+    /// Start the command that shuts the VM down, without waiting for it.
+    fn send_shutdown(self, command: &str) -> Result<()>;
+
+    /// Wipe free space which reduces final image size.
+    fn wipe_free(&mut self) -> Result<()> {
+        debug!("Wiping free space");
+
+        match self.os() {
+            OsCategory::Darwin => todo!(),
+            OsCategory::Linux => {
+                self.exec("sh -c 'cat /dev/zero >/zero 2>/dev/null; rm -f /zero'")?;
+            }
+            // Windows has no quick way to zero free space (cipher /w makes
+            // three passes), so leave it be
+            OsCategory::Windows => {}
+        };
+        Ok(())
+    }
+}
+
+/// USB controllers (`-device`) and the names of their buses.
+const XHCI: (&str, &str) = ("qemu-xhci,id=xhci", "xhci.0");
+const EHCI: (&str, &str) = ("usb-ehci,id=ehci", "ehci.0");
+
+/// Wraps a qemu process and provides easy access to VNC and the guest.
 pub struct QemuProcess {
     pub process: Child,
     pub tpm_process: Option<Child>,
+    /// Host port forwarded to the guest's agent or SSH server
     pub ssh_port: u16,
     pub private_key: PathBuf,
     pub vnc: VncConnection,
+    pub arch: ImageArch,
     pub os_category: OsCategory,
     pub qmp_socket: PathBuf,
     cpu_logger_stop: Arc<AtomicBool>,
@@ -222,6 +289,39 @@ pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String>
     Ok(line)
 }
 
+/// Shell command that mounts the agent's drive at `/tmp/goldboot` on a Linux
+/// guest. The drive's name depends on its bus (`vd*` on virtio, `sd*` on USB
+/// and IDE, `hd*` on IDE with old kernels) and on the other drives, so this
+/// tries each disk and keeps the one with the given binary.
+fn mount_agent_drive(binary: &str) -> String {
+    format!(
+        "for d in /dev/vd? /dev/sd? /dev/hd?; do \
+         mount -t vfat -o ro $d /tmp/goldboot 2>/dev/null && [ -e /tmp/goldboot/{binary} ] && break; \
+         umount /tmp/goldboot 2>/dev/null; done"
+    )
+}
+
+/// Copy a raw disk image into a new qcow2 one, replacing any that's there.
+fn create_qcow2(raw: &Path, qcow2: &Path) -> Result<()> {
+    if let Some(parent) = qcow2.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let output = Command::new("qemu-img")
+        .args(["convert", "-f", "raw", "-O", "qcow2"])
+        .arg(raw)
+        .arg(qcow2)
+        .output()
+        .context("failed to run qemu-img")?;
+    if !output.status.success() {
+        bail!(
+            "Failed to create {}: {}",
+            qcow2.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Save a qcow2 snapshot of the VM behind the given QMP socket.
 pub fn save_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
     goldboot_image::validate_ref_segment(name)?;
@@ -239,20 +339,29 @@ pub fn load_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
 }
 
 impl QemuProcess {
-    pub fn install_ssh(&mut self) -> Result<()> {
+    /// Start goldboot-agent from a root shell on a Linux guest's screen,
+    /// from the drive attached by [`QemuBuilder::prepare_agent`]. It keeps
+    /// running in the foreground.
+    pub fn start_agent(&mut self) -> Result<()> {
+        let binary = crate::builder::agent::binary_name(self.os_category, self.arch);
+
         #[rustfmt::skip]
         self.vnc.run(vec![
-            // Mount the prepared filesystem
-            enter!("mkdir /tmp/goldboot"),
-            enter!("mount -t vfat /dev/vdb /tmp/goldboot"),
-
-            // Spawn the temporary SSH server
-            enter!(format!("/tmp/goldboot/sshdog {SSHDOG_PORT} /tmp/goldboot/host_key /tmp/goldboot/public_key")),
+            enter!("mkdir -p /tmp/goldboot"),
+            enter!(mount_agent_drive(&binary)),
+            enter!(format!("/tmp/goldboot/{binary} {AGENT_PORT}")),
         ])?;
 
         Ok(())
     }
 
+    /// Wait for goldboot-agent in the guest.
+    pub fn agent(&mut self) -> Result<AgentConnection> {
+        AgentConnection::new(self.ssh_port, self.os_category)
+    }
+
+    /// Wait for the SSH server of the guest, forwarded with
+    /// [`QemuBuilder::forward_ssh`].
     pub fn ssh(&mut self, username: &str) -> Result<SshConnection> {
         SshConnection::new(username, &self.private_key, self.ssh_port, self.os_category)
     }
@@ -279,13 +388,13 @@ impl QemuProcess {
         }
     }
 
-    /// Shut the guest down over SSH: wipe its free space, take the final
-    /// screenshot (unless `screenshot!()` already did), send the shutdown
-    /// command, and wait for QEMU to exit.
-    pub fn shutdown(mut self, mut ssh: SshConnection, command: &str) -> Result<()> {
-        ssh.wipe_free()?;
+    /// Shut the guest down through the agent or SSH: wipe its free space,
+    /// take the final screenshot (unless `screenshot!()` already did), send
+    /// the shutdown command, and wait for QEMU to exit.
+    pub fn shutdown(mut self, mut guest: impl GuestConnection, command: &str) -> Result<()> {
+        guest.wipe_free()?;
         self.fallback_screenshot();
-        ssh.send_shutdown(command)?;
+        guest.send_shutdown(command)?;
         self.shutdown_wait()
     }
 
@@ -386,8 +495,8 @@ impl QemuArgs {
                 "none",
                 vec![
                     String::from("virtio-gpu-pci"),
-                    String::from("qemu-xhci"),
-                    String::from("usb-kbd"),
+                    String::from(XHCI.0),
+                    format!("usb-kbd,bus={}", XHCI.1),
                 ],
             ),
             // QEMU's default CPU model lacks instructions current OSes
@@ -454,10 +563,56 @@ impl QemuArgs {
     /// Add a USB tablet, which puts the guest's pointer where a VNC client
     /// points rather than moving it relative to where it was.
     pub fn add_tablet(&mut self) {
-        if !self.device.iter().any(|d| d == "qemu-xhci") {
-            self.device.push(String::from("qemu-xhci"));
+        let usb = self.usb_bus(DriveBus::UsbXhci);
+        self.device.push(format!("usb-tablet,bus={usb}"));
+    }
+
+    /// Add the USB controller for the given bus unless it's there already,
+    /// and return the name of its bus. Devices name their bus because a VM
+    /// can have more than one.
+    fn usb_bus(&mut self, bus: DriveBus) -> &'static str {
+        let (controller, name) = match bus {
+            DriveBus::UsbEhci => EHCI,
+            _ => XHCI,
+        };
+        if !self.device.iter().any(|d| d == controller) {
+            self.device.push(String::from(controller));
         }
-        self.device.push(String::from("usb-tablet"));
+        name
+    }
+
+    /// Attach a raw disk image read-only on the given bus. Fails for IDE,
+    /// which can't be read-only, and on a bus the VM doesn't have.
+    pub fn attach_read_only(&mut self, path: &Path, bus: DriveBus) -> Result<()> {
+        match bus {
+            DriveBus::Virtio => self.drive.push(format!(
+                "file={},if=virtio,read-only=on,format=raw",
+                path.display()
+            )),
+            DriveBus::UsbXhci | DriveBus::UsbEhci => {
+                let id = format!("usb{}", self.drive.len());
+                self.drive.push(format!(
+                    "file={},if=none,id={id},format=raw,read-only=on",
+                    path.display()
+                ));
+                let usb = self.usb_bus(bus);
+                self.device
+                    .push(format!("usb-storage,bus={usb},drive={id},removable=on"));
+            }
+            DriveBus::Ide => bail!("QEMU can't attach an IDE hard disk read-only"),
+        }
+        Ok(())
+    }
+
+    /// Attach a qcow2 image as a writable IDE hard disk. It's qcow2 so the
+    /// VM can still take snapshots (`savevm` refuses writable raw drives).
+    pub fn attach_ide(&mut self, arch: ImageArch, path: &Path) -> Result<()> {
+        if !matches!(arch, ImageArch::Amd64 | ImageArch::I386) {
+            bail!("Only x86 VMs have an IDE controller, not {arch} ones");
+        }
+        self.drive
+            .push(format!("file={},if=ide,format=qcow2", path.display()));
+        Ok(())
     }
 }
 
@@ -508,7 +663,8 @@ pub struct QemuBuilder {
     isos: Arc<IsoLibrary>,
     ssh_port: u16,
     ssh_private_key: PathBuf,
-    ssh_host_key: PathBuf,
+    /// Where an IDE agent drive is kept between builds
+    agent_drive: PathBuf,
     vnc_port: u16,
     temp: PathBuf,
     os_category: OsCategory,
@@ -522,8 +678,6 @@ impl QemuBuilder {
         let ssh_port = rand::rng().random_range(10000..11000);
         let ssh_private_key =
             crate::builder::ssh::load_or_generate_key(&worker.ssh_dir.join("id")).unwrap();
-        let ssh_host_key =
-            crate::builder::ssh::load_or_generate_key(&worker.ssh_dir.join("host_key")).unwrap();
         let qmp_socket = worker.tmp.path().join("qmp.sock");
         let serial_socket = worker.tmp.path().join("serial.sock");
         let arch = worker.arch().expect("arch must be known");
@@ -558,7 +712,7 @@ impl QemuBuilder {
             os_category,
             ssh_port,
             ssh_private_key,
-            ssh_host_key,
+            agent_drive: worker.agent_drive.clone(),
             temp: worker.tmp.path().to_path_buf(),
             vnc_port: worker.vnc_port,
             qmp_socket,
@@ -600,10 +754,7 @@ impl QemuBuilder {
     /// to the invocation.
     pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
         let fs_path = self.sized_fat_image(files)?;
-        self.args.drive.push(format!(
-            "file={},if=virtio,read-only=on,format=raw",
-            fs_path.display()
-        ));
+        self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
         Ok(self)
     }
 
@@ -614,17 +765,7 @@ impl QemuBuilder {
     /// directories.
     pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
         let fs_path = self.sized_fat_image(files)?;
-        let id = format!("usb{}", self.args.drive.len());
-        self.args.drive.push(format!(
-            "file={},if=none,id={id},format=raw,read-only=on",
-            fs_path.display()
-        ));
-        if !self.args.device.iter().any(|d| d == "qemu-xhci") {
-            self.args.device.push(String::from("qemu-xhci"));
-        }
-        self.args
-            .device
-            .push(format!("usb-storage,drive={id},removable=on"));
+        self.args.attach_read_only(&fs_path, DriveBus::UsbXhci)?;
         Ok(self)
     }
 
@@ -715,7 +856,7 @@ impl QemuBuilder {
 
     /// Forward the host's SSH port to the given guest TCP port. Use this when
     /// the guest runs its own SSH daemon (e.g. an installed system whose sshd
-    /// listens on port 22) rather than the bundled sshdog.
+    /// listens on port 22) rather than goldboot-agent.
     pub fn forward_ssh(mut self, guest_port: u16) -> Self {
         self.args.netdev = vec![format!(
             "user,id=user.0,hostfwd=tcp::{}-:{}",
@@ -724,46 +865,61 @@ impl QemuBuilder {
         self
     }
 
-    /// Attach a drive holding sshdog and its keys, and forward the host's
-    /// SSH port to it.
+    /// Attach the FAT16 drive holding goldboot-agent for every platform on
+    /// the OS's default bus ([`DriveBus::default_for`]), and forward the
+    /// host's port to the agent. See [`Self::prepare_agent_on`].
+    pub fn prepare_agent(self) -> Result<Self> {
+        let bus = DriveBus::default_for(self.os_category);
+        self.prepare_agent_on(bus)
+    }
+
+    /// Attach the FAT16 drive holding goldboot-agent for every platform on
+    /// the given bus, and forward the host's port to the agent. Fails when
+    /// the registry was built without the agent for this VM.
     ///
-    /// On Linux the drive is virtio, and [`QemuProcess::install_ssh`] starts
-    /// sshdog from a shell. On Windows it's a USB drive that also carries
-    /// `goldboot\start.cmd`, which opens the firewall, starts sshdog, and
-    /// writes [`WINDOWS_SSH_READY`] to the serial console; run it with
-    /// [`WINDOWS_START_SSH`] (e.g. as a `FirstLogonCommands` entry).
-    pub fn prepare_ssh(mut self) -> Result<Self> {
-        let sshdog = crate::builder::ssh::download_sshdog(self.arch, self.os_category)?;
-        let host_key = std::fs::read(&self.ssh_host_key)?;
-        let public_key = std::fs::read(self.ssh_private_key.with_extension("pub"))?;
+    /// On Linux, [`QemuProcess::start_agent`] starts the agent from a shell.
+    /// On Windows, the drive's `goldboot-agent.cmd` opens the firewall,
+    /// starts the agent, and writes [`WINDOWS_AGENT_READY`] to the serial
+    /// console; run it with [`WINDOWS_START_AGENT`] (e.g. as a
+    /// `FirstLogonCommands` entry).
+    pub fn prepare_agent_on(mut self, bus: DriveBus) -> Result<Self> {
+        let image = crate::builder::agent::image(self.os_category, self.arch)?;
 
-        self.args.netdev.clear();
-        self.args.netdev.push(format!(
-            "user,id=user.0,hostfwd=tcp::{}-:{SSHDOG_PORT}",
-            self.ssh_port
-        ));
-
-        match self.os_category {
-            OsCategory::Windows => {
-                let start = format!(
-                    "@echo off\r\n\
-                     netsh advfirewall firewall add rule name=goldboot dir=in action=allow protocol=TCP localport={SSHDOG_PORT}\r\n\
-                     start \"goldboot\" %~dp0sshdog.exe {SSHDOG_PORT} %~dp0host_key %~dp0public_key\r\n\
-                     echo {WINDOWS_SSH_READY}> COM1\r\n"
-                );
-                self.usb_files(HashMap::from([
-                    ("goldboot/sshdog.exe".to_string(), sshdog),
-                    ("goldboot/host_key".to_string(), host_key),
-                    ("goldboot/public_key".to_string(), public_key),
-                    ("goldboot/start.cmd".to_string(), start.into_bytes()),
-                ]))
+        match bus {
+            DriveBus::Ide => {
+                // The drive is writable, so like the disk it has to hold
+                // every checkpoint, and a resumed VM keeps the copy it had
+                match &self.args.loadvm {
+                    Some(checkpoint) => {
+                        let has_checkpoint = Qcow3::open(&self.agent_drive)
+                            .is_ok_and(|qcow| qcow.snapshot_by_name(checkpoint).is_some());
+                        if !has_checkpoint {
+                            bail!(
+                                "The agent's IDE drive has no checkpoint '{checkpoint}' to \
+                                 resume from; build again with --clean"
+                            );
+                        }
+                    }
+                    None => {
+                        let raw = self.temp.join("agent.img");
+                        std::fs::write(&raw, image)?;
+                        create_qcow2(&raw, &self.agent_drive)?;
+                    }
+                }
+                self.args.attach_ide(self.arch, &self.agent_drive)?;
             }
-            _ => self.drive_files(HashMap::from([
-                ("sshdog".to_string(), sshdog),
-                ("host_key".to_string(), host_key),
-                ("public_key".to_string(), public_key),
-            ])),
+            _ => {
+                let path = self.temp.join("agent.img");
+                std::fs::write(&path, image)?;
+                self.args.attach_read_only(&path, bus)?;
+            }
         }
+
+        self.args.netdev = vec![format!(
+            "user,id=user.0,hostfwd=tcp::{}-:{AGENT_PORT}",
+            self.ssh_port
+        )];
+        Ok(self)
     }
 
     /// Enable TPM emulation.
@@ -913,6 +1069,7 @@ impl QemuBuilder {
             ssh_port: self.ssh_port,
             private_key: self.ssh_private_key,
             vnc,
+            arch: self.arch,
             os_category: self.os_category,
             qmp_socket: self.qmp_socket,
             cpu_logger_stop,
@@ -962,6 +1119,113 @@ mod tests {
         );
         assert_eq!(flag(&args, "-m"), ["6144M"]);
         assert_eq!(flag(&args, "-smp"), ["6,sockets=1,cores=6,threads=1"]);
+    }
+
+    fn qemu_args(arch: ImageArch) -> QemuArgs {
+        QemuArgs::new(Hardware {
+            arch,
+            accel: Accel::Tcg,
+            os_category: OsCategory::Linux,
+            firmware: &Firmware {
+                code: PathBuf::from("/fw/OVMF.fd"),
+                vars_template: None,
+            },
+            vars_path: None,
+            disk: Path::new("/disk.qcow2"),
+            vnc_port: 5901,
+            qmp_socket: Path::new("/qmp.sock"),
+            resources: VmResources::default_for(OsCategory::Linux),
+        })
+    }
+
+    #[test]
+    fn drives_on_each_bus() -> Result<()> {
+        let mut args = qemu_args(ImageArch::Amd64);
+        args.attach_read_only(Path::new("/v.img"), DriveBus::Virtio)?;
+        args.attach_read_only(Path::new("/x.img"), DriveBus::UsbXhci)?;
+        args.attach_read_only(Path::new("/e.img"), DriveBus::UsbEhci)?;
+        args.attach_read_only(Path::new("/x2.img"), DriveBus::UsbXhci)?;
+        args.add_tablet();
+        args.attach_ide(ImageArch::Amd64, Path::new("/i.qcow2"))?;
+        let args: Vec<String> = args.into();
+
+        let drives = flag(&args, "-drive");
+        assert!(drives.contains(&"file=/v.img,if=virtio,read-only=on,format=raw"));
+        assert!(drives.contains(&"file=/x.img,if=none,id=usb2,format=raw,read-only=on"));
+        assert!(drives.contains(&"file=/e.img,if=none,id=usb3,format=raw,read-only=on"));
+        assert!(drives.contains(&"file=/i.qcow2,if=ide,format=qcow2"));
+
+        // One controller of each kind, and every device names its bus
+        let devices = flag(&args, "-device");
+        assert_eq!(
+            devices
+                .iter()
+                .filter(|d| d.starts_with("qemu-xhci"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            devices.iter().filter(|d| d.starts_with("usb-ehci")).count(),
+            1
+        );
+        assert!(devices.contains(&"usb-storage,bus=xhci.0,drive=usb2,removable=on"));
+        assert!(devices.contains(&"usb-storage,bus=ehci.0,drive=usb3,removable=on"));
+        assert!(devices.contains(&"usb-storage,bus=xhci.0,drive=usb4,removable=on"));
+        assert!(devices.contains(&"usb-tablet,bus=xhci.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn ide_is_writable_and_x86_only() {
+        let mut args = qemu_args(ImageArch::Amd64);
+        assert!(
+            args.attach_read_only(Path::new("/i.img"), DriveBus::Ide)
+                .is_err()
+        );
+
+        let mut args = qemu_args(ImageArch::Arm64);
+        assert!(
+            args.attach_ide(ImageArch::Arm64, Path::new("/i.qcow2"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn arm64_keyboard_shares_the_xhci_controller() -> Result<()> {
+        let mut args = qemu_args(ImageArch::Arm64);
+        args.attach_read_only(Path::new("/x.img"), DriveBus::UsbXhci)?;
+        let args: Vec<String> = args.into();
+
+        let devices = flag(&args, "-device");
+        assert_eq!(
+            devices
+                .iter()
+                .filter(|d| d.starts_with("qemu-xhci"))
+                .count(),
+            1
+        );
+        assert!(devices.contains(&"usb-kbd,bus=xhci.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn default_buses() {
+        assert_eq!(DriveBus::default_for(OsCategory::Linux), DriveBus::Virtio);
+        assert_eq!(
+            DriveBus::default_for(OsCategory::Windows),
+            DriveBus::UsbXhci
+        );
+    }
+
+    #[test]
+    fn mount_agent_drive_is_valid_sh() -> Result<()> {
+        let status = Command::new("sh")
+            .arg("-n")
+            .arg("-c")
+            .arg(mount_agent_drive("agent-linux-amd64"))
+            .status()?;
+        assert!(status.success());
+        Ok(())
     }
 
     #[test]
