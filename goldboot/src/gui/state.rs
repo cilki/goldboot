@@ -298,8 +298,9 @@ fn post_write_hooks(
     Ok(())
 }
 
+/// This machine's non-loopback addresses, as shown in the GUI corner.
 #[cfg(feature = "uki")]
-fn collect_ip_addresses() -> Vec<String> {
+pub(crate) fn collect_ip_addresses() -> Vec<String> {
     use std::net::IpAddr;
 
     let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() else {

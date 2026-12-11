@@ -93,6 +93,8 @@ enum Event {
         /// Whether the user asked for it, rather than it being tried at
         /// startup
         asked: bool,
+        /// Which attempt it was; only the latest counts
+        attempt: u64,
     },
     Refreshed(Result<Snapshot, String>),
     /// Something done in the background, and why it failed if it did
@@ -324,6 +326,39 @@ fn validate_address(address: &str) -> AddressValidity {
     }
 }
 
+/// How long to wait at startup for this machine to get an address
+#[cfg(feature = "uki")]
+const NETWORK_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait (up to [`NETWORK_WAIT`]) for this machine to get an address from the
+/// DHCP the init script runs in the background, unless the registry at
+/// `address` is on this machine.
+#[cfg(feature = "uki")]
+fn wait_for_network(address: &str) {
+    let local = crate::registry::registry_root(address)
+        .ok()
+        .and_then(|url| {
+            url.host().map(|host| match host {
+                url::Host::Domain(name) => name == "localhost",
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            })
+        })
+        .unwrap_or(false);
+    if local {
+        return;
+    }
+    let start = Instant::now();
+    while super::state::collect_ip_addresses().is_empty() {
+        if start.elapsed() >= NETWORK_WAIT {
+            info!("No network address yet; connecting anyway");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    debug!(waited = ?start.elapsed(), "Got a network address");
+}
+
 /// Restart the machine (UKI mode), or ask the system to. Returns only if it
 /// couldn't.
 fn reboot() -> Result<(), String> {
@@ -367,6 +402,9 @@ struct Controller {
     address: String,
     auth: Option<(String, String)>,
     connecting: bool,
+    /// The latest attempt to connect, so earlier ones that finish later are
+    /// ignored
+    connect_attempt: u64,
     builds: Vec<BuildStatus>,
     vms: Vec<TestVmStatus>,
     build_screens: HashMap<String, Image>,
@@ -391,6 +429,9 @@ struct Controller {
     /// When the selected bootloader is booted, unless a key is pressed
     #[cfg(feature = "uki")]
     countdown: Option<Instant>,
+    /// When this machine's addresses were last looked up
+    #[cfg(feature = "uki")]
+    last_addresses: Option<Instant>,
 
     error: Option<String>,
     login: Login,
@@ -466,6 +507,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         address: options.registry.clone(),
         auth: options.auth.clone(),
         connecting: false,
+        connect_attempt: 0,
         builds: Vec::new(),
         vms: Vec::new(),
         build_screens: HashMap::new(),
@@ -480,6 +522,8 @@ pub fn run(options: Options) -> std::process::ExitCode {
         device_row: None,
         #[cfg(feature = "uki")]
         target_row: None,
+        #[cfg(feature = "uki")]
+        last_addresses: None,
         error: None,
         login: Login::default(),
         question: None,
@@ -641,6 +685,21 @@ impl Controller {
             changed = true;
         }
 
+        // DHCP runs in the background, so the addresses can come after the UI
+        #[cfg(feature = "uki")]
+        if self.page == Page::Images
+            && self
+                .last_addresses
+                .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
+        {
+            self.last_addresses = Some(Instant::now());
+            let addresses = super::state::collect_ip_addresses();
+            if addresses != self.state.ip_addresses {
+                self.state.ip_addresses = addresses;
+                changed = true;
+            }
+        }
+
         if self.page == Page::Apply
             && self
                 .last_progress
@@ -666,7 +725,15 @@ impl Controller {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Connected { result, asked } => {
+            Event::Connected {
+                result,
+                asked,
+                attempt,
+            } => {
+                if attempt != self.connect_attempt {
+                    debug!(attempt, "Ignoring an earlier attempt to connect");
+                    return;
+                }
                 self.connecting = false;
                 self.login.busy = false;
                 match result {
@@ -813,17 +880,29 @@ impl Controller {
     // ── The registry ────────────────────────────────────────────────────
 
     fn connect(&mut self, address: String, auth: Option<(String, String)>, asked: bool) {
+        self.connect_attempt += 1;
+        let attempt = self.connect_attempt;
         self.connecting = true;
-        self.login.busy = true;
+        // The login dialog stays usable while the startup attempt waits for
+        // the network
+        self.login.busy = asked;
         self.login.error.clear();
         self.address = address.clone();
         self.auth = auth.clone();
         std::thread::spawn(move || {
+            #[cfg(feature = "uki")]
+            if !asked {
+                wait_for_network(&address);
+            }
             // Listing the images is also what checks the credentials
             let result = Client::new(&address, auth)
                 .and_then(|client| client.list_images().map(|_| Arc::new(client)))
                 .map_err(|e| format!("{e:#}"));
-            post(Event::Connected { result, asked });
+            post(Event::Connected {
+                result,
+                asked,
+                attempt,
+            });
         });
     }
 

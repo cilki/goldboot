@@ -90,8 +90,20 @@ udevd --daemon
 
 # Trigger udev to process devices and wait for them to settle
 udevadm trigger --action=add
-sleep 2
 udevadm settle --timeout=30
+
+# A USB stick goldboot booted from can show up after udev settles, and it may
+# hold images. systemd-stub records the PARTUUID of the ESP it was loaded
+# from (unset for network boots), so wait up to 5s for that partition.
+esp_var=/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+if [ -e "$esp_var" ]; then
+  # efivarfs puts a 4-byte attribute header before the UTF-16 value
+  esp_uuid=$(tail -c +5 "$esp_var" | tr -d '\000' | tr 'A-F' 'a-f')
+  for attempt in $(seq 1 50); do
+    [ -e "/dev/disk/by-partuuid/$esp_uuid" ] && break
+    sleep 0.1
+  done
+fi
 
 # Mount goldboot images to /var/lib/goldboot/images
 mkdir -p /var/lib/goldboot/images
@@ -110,30 +122,25 @@ done
 # Set up networking
 ip link set lo up
 
-# Bring up all non-loopback interfaces
-for iface in /sys/class/net/*; do
-  iface=$(basename "$iface")
-  [ "$iface" = "lo" ] && continue
-  ip link set "$iface" up
-done
-
-# Poll for carrier on any interface (some PHYs take several seconds
-# to negotiate) and DHCP on the first one that comes up.
-got_lease=0
-for attempt in $(seq 1 6); do
-  for iface in /sys/class/net/*; do
-    iface=$(basename "$iface")
-    [ "$iface" = "lo" ] && continue
-    carrier=$(cat "/sys/class/net/$iface/carrier" 2>/dev/null || echo 0)
-    [ "$carrier" = "1" ] || continue
-    if udhcpc -i "$iface" -n -q -s /etc/udhcpc.script; then
-      got_lease=1
-      break
-    fi
+# DHCP in the background, so the UI doesn't wait for it: poll for carrier on
+# any interface (some PHYs take several seconds to negotiate, and USB NICs
+# can appear late) until one gets a lease. The UI waits for an address
+# before connecting to a registry that isn't on this machine.
+(
+  while :; do
+    for iface in /sys/class/net/*; do
+      iface=$(basename "$iface")
+      [ "$iface" = "lo" ] && continue
+      ip link set "$iface" up || true
+      carrier=$(cat "/sys/class/net/$iface/carrier" 2>/dev/null || echo 0)
+      [ "$carrier" = "1" ] || continue
+      if udhcpc -i "$iface" -n -q -s /etc/udhcpc.script; then
+        exit 0
+      fi
+    done
+    sleep 1
   done
-  [ "$got_lease" = "1" ] && break
-  sleep 1
-done
+) >/network.log 2>&1 &
 
 # goldboot draws straight to the display with DRM/KMS and reads input with
 # libinput, so there's no compositor; it reboots when it exits
