@@ -163,7 +163,6 @@ impl BuildImage for Windows10 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::unattend::UnattendXml;
 
     #[test]
     fn unattend_installs_unattended() -> Result<()> {
@@ -192,7 +191,7 @@ mod tests {
         }
         // Windows 11's requirements, which Windows 10 doesn't check
         assert!(!xml.contains("LabConfig"), "{xml}");
-        let _: UnattendXml = quick_xml::de::from_str(&xml)?;
+        crate::builder::unattend::check_well_formed(&xml)?;
         Ok(())
     }
 

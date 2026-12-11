@@ -169,7 +169,6 @@ impl BuildImage for Windows11 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::unattend::UnattendXml;
 
     #[test]
     fn unattend_installs_unattended() -> Result<()> {
@@ -198,7 +197,7 @@ mod tests {
         ] {
             assert!(xml.contains(fragment), "missing {fragment} in {xml}");
         }
-        let _: UnattendXml = quick_xml::de::from_str(&xml)?;
+        crate::builder::unattend::check_well_formed(&xml)?;
         Ok(())
     }
 

@@ -257,7 +257,6 @@ impl WindowsInstall<'_> {
             .0
             .iter()
             .map(|user| LocalAccount {
-                Description: None,
                 DisplayName: Some(user.username.clone()),
                 Group: Some(
                     if user.administrator {
@@ -330,7 +329,6 @@ impl WindowsInstall<'_> {
                                     ModifyPartitions: ModifyPartitions {
                                         ModifyPartition: vec![
                                             ModifyPartition {
-                                                Active: None,
                                                 Format: "FAT32".into(),
                                                 Label: "System".into(),
                                                 Letter: None,
@@ -340,7 +338,6 @@ impl WindowsInstall<'_> {
                                                 action: Some("add".into()),
                                             },
                                             ModifyPartition {
-                                                Active: None,
                                                 Format: "NTFS".into(),
                                                 Label: "Recovery".into(),
                                                 Letter: None,
@@ -352,7 +349,6 @@ impl WindowsInstall<'_> {
                                                 action: Some("add".into()),
                                             },
                                             ModifyPartition {
-                                                Active: None,
                                                 Format: "NTFS".into(),
                                                 Label: "Windows".into(),
                                                 Letter: Some("C".into()),
@@ -382,7 +378,6 @@ impl WindowsInstall<'_> {
                                         PartitionID: "4".into(),
                                     }),
                                     WillShowUI: Some("OnError".into()),
-                                    InstallToAvailablePartition: None,
                                 },
                             }),
                             UserData: Some(UserData {
