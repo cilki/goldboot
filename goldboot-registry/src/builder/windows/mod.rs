@@ -26,7 +26,8 @@ use crate::{
         },
         os::BuildOutput,
         qemu::{
-            AGENT_PORT, Accel, OsCategory, QemuBuilder, WINDOWS_AGENT_READY, WINDOWS_START_AGENT,
+            AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, WINDOWS_AGENT_READY,
+            WINDOWS_START_AGENT,
         },
         unattend::*,
         vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,

@@ -15,7 +15,7 @@ use crate::builder::options::vm::{Cpus, Memory};
 use crate::builder::os::arch_linux::archinstall::ArchinstallConfig;
 use crate::builder::os::arch_linux::archinstall::ArchinstallCredentials;
 use crate::builder::prompt::Prompt;
-use crate::builder::qemu::{OsCategory, QemuBuilder};
+use crate::builder::qemu::{GuestConnection, OsCategory, QemuBuilder};
 use crate::wait;
 use crate::{builder::Builder, wait_text_ocr};
 use anyhow::Result;

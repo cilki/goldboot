@@ -154,14 +154,6 @@ impl LineLog {
     }
 }
 
-/// How a command's output is handled.
-enum Output {
-    /// Log stdout and stderr
-    Log,
-    /// Keep stdout, log stderr
-    Capture(Vec<u8>),
-}
-
 /// The agent in a running VM, reached through a forwarded port.
 pub struct AgentConnection {
     pub port: u16,
@@ -226,20 +218,36 @@ impl AgentConnection {
         request.string(cmdline)
     }
 
-    pub fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
-        let id = super::random_name();
-        let path = format!("/tmp/gb_{id}");
-
-        self.upload(source, &path)?;
-        let exit = self.exec_env(&path, env)?;
-
-        // Attempt to cleanup, but don't fail if we can't
-        _ = self.exec(&format!("rm -f {path}"));
-        Ok(exit)
+    /// Read a file from the VM.
+    pub fn download(&self, path: &str) -> Result<Vec<u8>> {
+        debug!(path, "Downloading file from the agent");
+        let mut reply = self.request(Request::new(b'g').string(path)?)?;
+        reply.expect(b'd', &format!("Failed to download {path}"))?;
+        let size = reply.u64()?;
+        Ok(reply.bytes(size)?)
     }
 
-    /// Write a file in the VM, executable by its owner on Unix.
-    pub fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
+    /// The connection dropped while a command ran, so the VM is probably
+    /// rebooting; wait for the agent to come back up.
+    fn wait_after_disconnect(&self) -> Result<()> {
+        info!("Agent disconnected; waiting for it to come back");
+        std::thread::sleep(Duration::from_secs(10));
+        for _ in 0..5 {
+            match Self::connect(self.port) {
+                Ok(_) => return Ok(()),
+                Err(_) => std::thread::sleep(Duration::from_secs(50)),
+            }
+        }
+        bail!("The agent did not come back in a reasonable amount of time");
+    }
+}
+
+impl GuestConnection for AgentConnection {
+    fn os(&self) -> OsCategory {
+        self.os
+    }
+
+    fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
         debug!(bytes = source.len(), dest, "Uploading file to the agent");
         let request = Request::new(b'p')
             .string(dest)?
@@ -250,91 +258,16 @@ impl AgentConnection {
             .expect(b'k', &format!("Failed to upload {dest}"))
     }
 
-    /// Read a file from the VM.
-    pub fn download(&self, path: &str) -> Result<Vec<u8>> {
-        debug!(path, "Downloading file from the agent");
-        let mut reply = self.request(Request::new(b'g').string(path)?)?;
-        reply.expect(b'd', &format!("Failed to download {path}"))?;
-        let size = reply.u64()?;
-        Ok(reply.bytes(size)?)
-    }
-
-    /// Run a command on the VM and return its trimmed stdout. Unlike
-    /// [`Self::exec`], a non-zero exit code is an error.
-    pub fn exec_capture(&mut self, cmdline: &str) -> Result<String> {
-        debug!(
-            cmdline,
-            "Executing command with the agent (capturing stdout)"
-        );
-
-        let script = self.windows_script(cmdline, &[])?;
-        let result = self.run_command(
-            script.as_deref().unwrap_or(cmdline),
-            &[],
-            Output::Capture(Vec::new()),
-        );
-        self.remove_windows_script(script);
-
-        let (exit, stdout) = result?;
-        if exit != 0 {
-            bail!("command '{cmdline}' exited with code {exit}");
-        }
-        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
-    }
-
-    /// On Windows, write the command to a batch file on the VM and return
-    /// the command that runs it. The builders' commands are written for
-    /// batch files, where `%` and quotes follow different rules than on a
-    /// command line, and the file sets the environment.
-    fn windows_script(&self, cmdline: &str, env: &[(&str, &str)]) -> Result<Option<String>> {
-        if !matches!(self.os, OsCategory::Windows) {
-            return Ok(None);
-        }
-
-        let id = super::random_name();
-        let mut script = String::from("@echo off\r\n");
-        for (var, val) in env {
-            script.push_str(&format!("set \"{var}={val}\"\r\n"));
-        }
-        script.push_str(cmdline);
-        script.push_str("\r\nexit /b %errorlevel%\r\n");
-
-        let path = format!(r"C:\Windows\Temp\gb_{id}.cmd");
-        self.upload(script.as_bytes(), &path)?;
-        Ok(Some(path))
-    }
-
-    fn remove_windows_script(&self, script: Option<String>) {
-        if let Some(script) = script {
-            let _ = self.run_command(&format!("del {script}"), &[], Output::Log);
-        }
-    }
-
-    /// Run a command on the VM with the given environment.
-    pub fn exec_env(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
-        debug!(cmdline, environment = ?env, "Executing command with the agent");
-
-        let script = self.windows_script(cmdline, &env)?;
-        let result = match &script {
-            Some(script) => self.run_command(script, &[], Output::Log),
-            None => self.run_command(cmdline, &env, Output::Log),
-        };
-        self.remove_windows_script(script);
-
-        let (exit, _) = result?;
-        debug!("Exit code: {}", exit);
-        Ok(exit)
-    }
-
-    fn run_command(
-        &self,
+    fn exec_direct(
+        &mut self,
         cmdline: &str,
         env: &[(&str, &str)],
-        mut output: Output,
+        capture: bool,
     ) -> Result<(i32, Vec<u8>)> {
         let mut reply = self.request(Self::exec_request(cmdline, env)?)?;
         let mut stdout_log = LineLog::default();
         let mut stderr_log = LineLog::default();
+        let mut stdout = Vec::new();
 
         enum Frame {
             Stdout(Vec<u8>),
@@ -355,10 +288,8 @@ impl AgentConnection {
 
         let exit = loop {
             match next_frame() {
-                Ok(Frame::Stdout(data)) => match &mut output {
-                    Output::Log => stdout_log.push(&data),
-                    Output::Capture(stdout) => stdout.extend_from_slice(&data),
-                },
+                Ok(Frame::Stdout(data)) if capture => stdout.extend_from_slice(&data),
+                Ok(Frame::Stdout(data)) => stdout_log.push(&data),
                 Ok(Frame::Stderr(data)) => stderr_log.push(&data),
                 Ok(Frame::Exit(exit)) => break exit,
                 Ok(Frame::Failed(message)) => bail!(
@@ -377,50 +308,7 @@ impl AgentConnection {
         stdout_log.flush();
         stderr_log.flush();
 
-        Ok((
-            exit,
-            match output {
-                Output::Log => Vec::new(),
-                Output::Capture(stdout) => stdout,
-            },
-        ))
-    }
-
-    /// The connection dropped while a command ran, so the VM is probably
-    /// rebooting; wait for the agent to come back up.
-    fn wait_after_disconnect(&self) -> Result<()> {
-        info!("Agent disconnected; waiting for it to come back");
-        std::thread::sleep(Duration::from_secs(10));
-        for _ in 0..5 {
-            match Self::connect(self.port) {
-                Ok(_) => return Ok(()),
-                Err(_) => std::thread::sleep(Duration::from_secs(50)),
-            }
-        }
-        bail!("The agent did not come back in a reasonable amount of time");
-    }
-
-    /// Run a command on the VM and return its exit code.
-    pub fn exec(&mut self, cmdline: &str) -> Result<i32> {
-        self.exec_env(cmdline, Vec::new())
-    }
-
-    /// Run a command on the VM, failing if it exits with a nonzero code.
-    pub fn run(&mut self, cmdline: &str) -> Result<()> {
-        match self.exec(cmdline)? {
-            0 => Ok(()),
-            code => bail!("command '{cmdline}' exited with code {code}"),
-        }
-    }
-}
-
-impl GuestConnection for AgentConnection {
-    fn os(&self) -> OsCategory {
-        self.os
-    }
-
-    fn exec(&mut self, cmdline: &str) -> Result<i32> {
-        AgentConnection::exec(self, cmdline)
+        Ok((exit, stdout))
     }
 
     fn send_shutdown(self, command: &str) -> Result<()> {

@@ -12,7 +12,7 @@ use crate::{
             hostname::Hostname, iso::Iso, minimum_size::MinimumSize, packages::Packages,
             root_password::RootPassword, unix_users::UnixUsers,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
     enter, wait, wait_screen_rect,
 };

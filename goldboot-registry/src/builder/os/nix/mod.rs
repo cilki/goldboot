@@ -17,7 +17,7 @@ use crate::{
         options::{
             arch::Arch, iso::Iso, minimum_size::MinimumSize, partition_layout::PartitionLayout,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
         secret::{self, Secret},
         steps::{PostStep, PreStep},
     },

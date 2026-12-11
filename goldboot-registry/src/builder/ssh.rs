@@ -104,18 +104,6 @@ impl SshConnection {
         Ok(session)
     }
 
-    pub fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
-        let id = super::random_name();
-        let path = format!("/tmp/gb_{id}");
-
-        self.upload(source, &path)?;
-        let exit = self.exec_env(&path, env)?;
-
-        // Attempt to cleanup, but don't fail if we can't
-        _ = self.exec(&format!("rm -f {path}"));
-        Ok(exit)
-    }
-
     /// Download a file from the VM.
     pub fn download(&self, path: &str) -> Result<Vec<u8>> {
         debug!(path, "Downloading file with scp");
@@ -140,64 +128,14 @@ impl SshConnection {
 
         Ok(contents)
     }
+}
 
-    /// Run a command on the VM and return its trimmed stdout. Unlike
-    /// [`Self::exec`], a non-zero exit code is an error.
-    pub fn exec_capture(&mut self, cmdline: &str) -> Result<String> {
-        debug!(cmdline, "Executing command over ssh (capturing stdout)");
-
-        let script = self.windows_script(cmdline, &[])?;
-        let result = (|| {
-            let mut channel = self.session.channel_session()?;
-            channel.exec(script.as_deref().unwrap_or(cmdline))?;
-
-            let mut stdout = String::new();
-            channel.read_to_string(&mut stdout)?;
-
-            channel.wait_close()?;
-            let exit = channel.exit_status()?;
-            if exit != 0 {
-                bail!("command '{cmdline}' exited with code {exit}");
-            }
-            Ok(stdout.trim().to_string())
-        })();
-        self.remove_windows_script(script);
-        result
+impl GuestConnection for SshConnection {
+    fn os(&self) -> OsCategory {
+        self.os
     }
 
-    /// On Windows, write the command to a batch file on the VM and return
-    /// the command that runs it. The builders' commands are written for
-    /// batch files (see [`AgentConnection`](super::agent::AgentConnection)),
-    /// and the file sets the environment.
-    fn windows_script(&self, cmdline: &str, env: &[(&str, &str)]) -> Result<Option<String>> {
-        if !matches!(self.os, OsCategory::Windows) {
-            return Ok(None);
-        }
-
-        let id = super::random_name();
-        let mut script = String::from("@echo off\r\n");
-        for (var, val) in env {
-            script.push_str(&format!("set \"{var}={val}\"\r\n"));
-        }
-        script.push_str(cmdline);
-        script.push_str("\r\nexit /b %errorlevel%\r\n");
-
-        // scp paths may go through shell-style parsing, which would eat
-        // backslashes
-        self.upload(script.as_bytes(), &format!("C:/Windows/Temp/gb_{id}.cmd"))?;
-        Ok(Some(format!(r"C:\Windows\Temp\gb_{id}.cmd")))
-    }
-
-    fn remove_windows_script(&self, script: Option<String>) {
-        if let Some(script) = script {
-            if let Ok(mut channel) = self.session.channel_session() {
-                let _ = channel.exec(&format!("del {script}"));
-                let _ = channel.wait_close();
-            }
-        }
-    }
-
-    pub fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
+    fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
         debug!(bytes = source.len(), dest, "Uploading file with scp");
         let mut channel =
             self.session
@@ -212,25 +150,25 @@ impl SshConnection {
         Ok(())
     }
 
-    /// Run a command on the VM with the given environment.
-    pub fn exec_env(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
-        debug!(cmdline, environment = ?env, "Executing command over ssh");
-
-        let script = self.windows_script(cmdline, &env)?;
-        let result = match &script {
-            Some(script) => self.exec_channel(script, Vec::new()),
-            None => self.exec_channel(cmdline, env),
-        };
-        self.remove_windows_script(script);
-        result
-    }
-
-    fn exec_channel(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
+    fn exec_direct(
+        &mut self,
+        cmdline: &str,
+        env: &[(&str, &str)],
+        capture: bool,
+    ) -> Result<(i32, Vec<u8>)> {
         let mut channel = self.session.channel_session()?;
 
         // Set environment
         for (var, val) in env {
             channel.setenv(var, val)?;
+        }
+
+        if capture {
+            channel.exec(cmdline)?;
+            let mut stdout = Vec::new();
+            channel.read_to_end(&mut stdout)?;
+            channel.wait_close()?;
+            return Ok((channel.exit_status()?, stdout));
         }
 
         // Log stdout and stderr together. Reading only one would leave the
@@ -259,7 +197,7 @@ impl SshConnection {
                         match Self::connect(&self.username, &self.private_key, self.port) {
                             Ok(session) => {
                                 self.session = session;
-                                return Ok(0);
+                                return Ok((0, Vec::new()));
                             }
                             Err(_) => std::thread::sleep(Duration::from_secs(50)),
                         }
@@ -270,32 +208,7 @@ impl SshConnection {
         }
 
         channel.wait_close()?;
-        let exit = channel.exit_status()?;
-        debug!("Exit code: {}", exit);
-        Ok(exit)
-    }
-
-    /// Run a command on the VM and return its exit code.
-    pub fn exec(&mut self, cmdline: &str) -> Result<i32> {
-        self.exec_env(cmdline, Vec::new())
-    }
-
-    /// Run a command on the VM, failing if it exits with a nonzero code.
-    pub fn run(&mut self, cmdline: &str) -> Result<()> {
-        match self.exec(cmdline)? {
-            0 => Ok(()),
-            code => bail!("command '{cmdline}' exited with code {code}"),
-        }
-    }
-}
-
-impl GuestConnection for SshConnection {
-    fn os(&self) -> OsCategory {
-        self.os
-    }
-
-    fn exec(&mut self, cmdline: &str) -> Result<i32> {
-        SshConnection::exec(self, cmdline)
+        Ok((channel.exit_status()?, Vec::new()))
     }
 
     fn send_shutdown(self, command: &str) -> Result<()> {

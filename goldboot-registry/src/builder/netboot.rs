@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use goldboot_image::NetbootAssets;
 use tracing::info;
 
-use super::ssh::SshConnection;
+use super::{qemu::GuestConnection, ssh::SshConnection};
 
 /// Collect the netboot payload from the installed system. Must run while
 /// SSH'd into the *installed* (rebooted) system after the bootloader is

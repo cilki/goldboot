@@ -161,11 +161,97 @@ pub const AGENT_PORT: u16 = 2222;
 pub trait GuestConnection {
     fn os(&self) -> OsCategory;
 
-    /// Run a command and return its exit code.
-    fn exec(&mut self, cmdline: &str) -> Result<i32>;
+    /// Write a file in the VM, executable by its owner on Unix.
+    fn upload(&self, source: &[u8], dest: &str) -> Result<()>;
+
+    /// Run a command line as given and return its exit code, logging its
+    /// stderr. Its stdout is returned when `capture` is set, and logged
+    /// otherwise.
+    fn exec_direct(
+        &mut self,
+        cmdline: &str,
+        env: &[(&str, &str)],
+        capture: bool,
+    ) -> Result<(i32, Vec<u8>)>;
 
     /// Start the command that shuts the VM down, without waiting for it.
     fn send_shutdown(self, command: &str) -> Result<()>;
+
+    /// Run a command with the given environment. On Windows, it runs from a
+    /// batch file: the builders' commands are written for batch files, where
+    /// `%` and quotes follow different rules than on a command line, and the
+    /// file sets the environment.
+    fn exec_script(
+        &mut self,
+        cmdline: &str,
+        env: &[(&str, &str)],
+        capture: bool,
+    ) -> Result<(i32, Vec<u8>)> {
+        if !matches!(self.os(), OsCategory::Windows) {
+            return self.exec_direct(cmdline, env, capture);
+        }
+
+        let mut script = String::from("@echo off\r\n");
+        for (var, val) in env {
+            script.push_str(&format!("set \"{var}={val}\"\r\n"));
+        }
+        script.push_str(cmdline);
+        script.push_str("\r\nexit /b %errorlevel%\r\n");
+
+        // scp paths may go through shell-style parsing, which would eat
+        // backslashes
+        let id = super::random_name();
+        self.upload(script.as_bytes(), &format!("C:/Windows/Temp/gb_{id}.cmd"))?;
+        let path = format!(r"C:\Windows\Temp\gb_{id}.cmd");
+        let result = self.exec_direct(&path, &[], capture);
+        let _ = self.exec_direct(&format!("del {path}"), &[], false);
+        result
+    }
+
+    /// Run a command with the given environment and return its exit code.
+    fn exec_env(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
+        debug!(cmdline, environment = ?env, "Executing command");
+        let (exit, _) = self.exec_script(cmdline, &env, false)?;
+        debug!("Exit code: {}", exit);
+        Ok(exit)
+    }
+
+    /// Run a command and return its exit code.
+    fn exec(&mut self, cmdline: &str) -> Result<i32> {
+        self.exec_env(cmdline, Vec::new())
+    }
+
+    /// Run a command, failing if it exits with a nonzero code.
+    fn run(&mut self, cmdline: &str) -> Result<()> {
+        match self.exec(cmdline)? {
+            0 => Ok(()),
+            code => bail!("command '{cmdline}' exited with code {code}"),
+        }
+    }
+
+    /// Run a command and return its trimmed stdout. Unlike [`Self::exec`], a
+    /// non-zero exit code is an error.
+    fn exec_capture(&mut self, cmdline: &str) -> Result<String> {
+        debug!(cmdline, "Executing command (capturing stdout)");
+        let (exit, stdout) = self.exec_script(cmdline, &[], true)?;
+        if exit != 0 {
+            bail!("command '{cmdline}' exited with code {exit}");
+        }
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    }
+
+    /// Upload a script to the VM, run it with the given environment, and
+    /// return its exit code.
+    fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
+        let path = format!("/tmp/gb_{}", super::random_name());
+
+        self.upload(source, &path)?;
+        let exit = self.exec_env(&path, env)?;
+
+        // Attempt to cleanup, but don't fail if we can't
+        _ = self.exec(&format!("rm -f {path}"));
+        Ok(exit)
+    }
 
     /// Wipe free space which reduces final image size.
     fn wipe_free(&mut self) -> Result<()> {

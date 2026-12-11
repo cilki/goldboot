@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::builder::prompt::Prompt;
-use crate::builder::ssh::SshConnection;
+use crate::builder::{qemu::GuestConnection, ssh::SshConnection};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::info;

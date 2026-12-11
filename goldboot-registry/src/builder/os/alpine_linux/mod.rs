@@ -14,7 +14,7 @@ use crate::{
             netboot::Netboot, ntp::Ntp, packages::Packages, root_password::RootPassword,
             timezone::Timezone, unix_users::UnixUsers,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
     enter, screenshot, wait, wait_text_serial,
 };

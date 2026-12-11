@@ -13,7 +13,7 @@ use crate::{
             ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
     enter, input, spacebar, tab, wait, wait_screen_rect,
 };
