@@ -19,8 +19,9 @@
 //! ([`GOLDBOOT_ESP_NAME`]). If all of these miss, the worst case is goldboot
 //! appearing in its own menu, which merely re-enters the menu when chosen.
 
-use crate::boot::EspInfo;
-use crate::gpt::{ESP_TYPE_GUID, read_gpt};
+use crate::boot::{EspInfo, open_esp};
+use crate::fs::partition_device_path;
+use crate::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, Gpt};
 use anyhow::Result;
 use std::{
     collections::HashSet,
@@ -29,8 +30,6 @@ use std::{
 };
 use tracing::debug;
 use uuid::Uuid;
-
-pub use crate::gpt::GOLDBOOT_ESP_NAME;
 
 /// Where efivarfs is mounted.
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
@@ -114,14 +113,8 @@ impl BootTarget {
 /// A bootloader found on some ESP that goldboot can chain-load.
 #[derive(Debug, Clone)]
 pub struct DiskLoader {
-    /// Whole-disk device name, e.g. "vda"
-    pub disk: String,
     /// The ESP holding the loader, ready for `register_boot_entry`
     pub esp: EspInfo,
-    /// Partition device name for display, e.g. "vda2" or "nvme0n1p2"
-    pub part_dev: String,
-    /// Vendor directory the loader was found in, e.g. "alpine" or "BOOT"
-    pub loader_dir: String,
     /// Loader path in EFI notation, e.g. "\\EFI\\alpine\\grubx64.efi"
     pub efi_path: String,
     /// Human-readable menu label, e.g. "alpine (vda2)"
@@ -391,12 +384,13 @@ pub fn scan_boot_targets() -> Vec<BootTarget> {
                 continue;
             }
         };
-        if let Ok(Some(gpt)) = read_gpt(&mut disk) {
-            partitions.extend(gpt.entries.iter().map(|e| e.unique_guid));
-        }
-        match scan_disk(&mut disk, &device.name, own_esp, GOLDBOOT_ESP_NAME) {
-            Ok(mut found) => loaders.append(&mut found),
-            Err(e) => debug!(device = %path, error = %e, "Failed to scan disk"),
+        match crate::gpt::read_gpt(&mut disk) {
+            Ok(Some(gpt)) => {
+                partitions.extend(gpt.entries.iter().map(|e| e.unique_guid));
+                loaders.extend(scan_disk(&mut disk, &gpt, &device.name, own_esp));
+            }
+            Ok(None) => {}
+            Err(e) => debug!(device = %path, error = %e, "Failed to read partition table"),
         }
     }
 
@@ -417,9 +411,6 @@ pub fn scan_boot_targets() -> Vec<BootTarget> {
 /// reboot afterwards; firmware then boots it once without altering the
 /// permanent boot order.
 pub fn chain_load(target: &BootTarget) -> Result<u16> {
-    if !Path::new("/sys/firmware/efi").exists() {
-        anyhow::bail!("Cannot chain-load: not booted via EFI");
-    }
     match target {
         BootTarget::Entry { id, .. } => {
             crate::boot::set_boot_next(*id)?;
@@ -434,71 +425,53 @@ pub fn chain_load(target: &BootTarget) -> Result<u16> {
     }
 }
 
-/// Scan one GPT disk for bootloaders on its ESPs. ESPs matching
-/// `exclude_partuuid` are skipped; when it is `None`, ESPs whose GPT name is
-/// `exclude_name` are skipped instead.
+/// Find the bootloaders on the ESPs of the disk named `disk_name` (e.g.
+/// "vda"), whose partition table is `gpt`. The ESP with the PARTUUID
+/// `own_esp` is skipped; when it is `None`, ESPs named [`GOLDBOOT_ESP_NAME`]
+/// are skipped instead.
 ///
 /// The `Write` bound comes from `fatfs`; nothing is ever written.
 pub fn scan_disk<S: Read + Write + Seek>(
     disk: &mut S,
+    gpt: &Gpt,
     disk_name: &str,
-    exclude_partuuid: Option<Uuid>,
-    exclude_name: &str,
-) -> Result<Vec<DiskLoader>> {
-    const SECTOR: u64 = 512;
-
-    let Some(gpt) = read_gpt(disk)? else {
-        return Ok(Vec::new());
-    };
-
-    let mut targets = Vec::new();
+    own_esp: Option<Uuid>,
+) -> Vec<DiskLoader> {
+    let mut loaders = Vec::new();
     for entry in gpt.entries.iter().filter(|e| e.type_guid == ESP_TYPE_GUID) {
-        let own = match exclude_partuuid {
+        let own = match own_esp {
             Some(uuid) => entry.unique_guid == uuid,
-            None => entry.name == exclude_name,
+            None => entry.name == GOLDBOOT_ESP_NAME,
         };
         if own {
             debug!(partition = entry.index, "Skipping goldboot's own ESP");
             continue;
         }
 
-        let part_dev = partition_dev_name(disk_name, entry.index);
-        let loaders = {
-            let slice = fscommon::StreamSlice::new(
-                &mut *disk,
-                entry.first_lba * SECTOR,
-                (entry.last_lba + 1) * SECTOR,
-            )?;
-            let fs = match fatfs::FileSystem::new(
-                fscommon::BufStream::new(slice),
-                fatfs::FsOptions::new(),
-            ) {
-                Ok(fs) => fs,
-                Err(e) => {
-                    debug!(partition = %part_dev, error = %e, "Skipping unreadable ESP");
-                    continue;
-                }
-            };
-            scan_esp_loaders(&fs)
+        // For display, e.g. "vda2" or "nvme0n1p2"
+        let part_dev = partition_device_path(Path::new(disk_name), entry.index)
+            .display()
+            .to_string();
+        let fs = match open_esp(&mut *disk, entry) {
+            Ok(fs) => fs,
+            Err(e) => {
+                debug!(partition = %part_dev, error = %e, "Skipping unreadable ESP");
+                continue;
+            }
         };
-
-        for (loader_dir, file_name) in loaders {
-            let label = if loader_dir.eq_ignore_ascii_case("BOOT") {
-                format!("fallback ({part_dev})")
-            } else {
-                format!("{loader_dir} ({part_dev})")
-            };
-            targets.push(DiskLoader {
-                disk: disk_name.to_string(),
-                esp: EspInfo::from(entry),
-                part_dev: part_dev.clone(),
+        for (loader_dir, file_name) in scan_esp_loaders(&fs) {
+            loaders.push(DiskLoader {
+                esp: entry.into(),
                 efi_path: format!("\\EFI\\{loader_dir}\\{file_name}"),
-                loader_dir,
-                label,
+                label: if loader_dir.eq_ignore_ascii_case("BOOT") {
+                    format!("fallback ({part_dev})")
+                } else {
+                    format!("{loader_dir} ({part_dev})")
+                },
             });
         }
     }
-    Ok(targets)
+    loaders
 }
 
 /// Collect `EFI/*/*.efi` loaders from an ESP filesystem, vendor directories
@@ -538,20 +511,10 @@ fn scan_esp_loaders<T: fatfs::ReadWriteSeek>(fs: &fatfs::FileSystem<T>) -> Vec<(
     loaders
 }
 
-/// Derive a partition device name from a whole-disk name and a 1-based
-/// partition index: "vda" + 2 → "vda2", "nvme0n1" + 2 → "nvme0n1p2".
-fn partition_dev_name(disk: &str, index: u32) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) {
-        format!("{disk}p{index}")
-    } else {
-        format!("{disk}{index}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpt::{PartitionEntry, write_gpt};
+    use crate::gpt::{PartitionEntry, read_gpt, write_gpt};
     use std::io::{Cursor, SeekFrom};
 
     const SECTOR: u64 = 512;
@@ -609,6 +572,16 @@ mod tests {
         Ok(disk)
     }
 
+    /// Scan a synthetic disk, which has a GPT.
+    fn scan(
+        disk: &mut Cursor<Vec<u8>>,
+        disk_name: &str,
+        own_esp: Option<Uuid>,
+    ) -> Result<Vec<DiskLoader>> {
+        let gpt = read_gpt(disk)?.expect("the disk has a GPT");
+        Ok(scan_disk(disk, &gpt, disk_name, own_esp))
+    }
+
     #[test]
     fn scan_finds_loaders_and_orders_vendor_dirs_first() -> Result<()> {
         let mut disk = synthetic_disk(&[(
@@ -621,7 +594,7 @@ mod tests {
             ],
         )])?;
 
-        let targets = scan_disk(&mut disk, "vda", None, GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "vda", None)?;
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].efi_path, "\\EFI\\alpine\\grubx64.efi");
         assert_eq!(targets[0].label, "alpine (vda1)");
@@ -639,11 +612,11 @@ mod tests {
             &[("efi/debian/shimx64.EFI", b"shim".as_slice())],
         )])?;
 
-        let targets = scan_disk(&mut disk, "nvme0n1", None, GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "nvme0n1", None)?;
         assert_eq!(targets.len(), 1);
         // On-disk case is preserved in the loader path
         assert_eq!(targets[0].efi_path, "\\EFI\\debian\\shimx64.EFI");
-        assert_eq!(targets[0].part_dev, "nvme0n1p1");
+        assert_eq!(targets[0].label, "debian (nvme0n1p1)");
         Ok(())
     }
 
@@ -665,19 +638,19 @@ mod tests {
 
         // Excluded by PARTUUID
         let mut disk = synthetic_disk(esps)?;
-        let targets = scan_disk(&mut disk, "vda", Some(own_uuid), GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "vda", Some(own_uuid))?;
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].loader_dir, "alpine");
+        assert_eq!(targets[0].label, "alpine (vda2)");
 
         // Excluded by GPT name when no PARTUUID is known
         let mut disk = synthetic_disk(esps)?;
-        let targets = scan_disk(&mut disk, "vda", None, GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "vda", None)?;
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].loader_dir, "alpine");
+        assert_eq!(targets[0].label, "alpine (vda2)");
 
         // Not excluded when neither matches
         let mut disk = synthetic_disk(esps)?;
-        let targets = scan_disk(&mut disk, "vda", Some(Uuid::new_v4()), GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "vda", Some(Uuid::new_v4()))?;
         assert_eq!(targets.len(), 2);
         Ok(())
     }
@@ -702,17 +675,9 @@ mod tests {
         )?;
         disk.seek(SeekFrom::Start(0))?;
 
-        let targets = scan_disk(&mut disk, "vda", None, GOLDBOOT_ESP_NAME)?;
+        let targets = scan(&mut disk, "vda", None)?;
         assert!(targets.is_empty());
         Ok(())
-    }
-
-    #[test]
-    fn partition_dev_names() {
-        assert_eq!(partition_dev_name("vda", 2), "vda2");
-        assert_eq!(partition_dev_name("sdb", 1), "sdb1");
-        assert_eq!(partition_dev_name("nvme0n1", 2), "nvme0n1p2");
-        assert_eq!(partition_dev_name("mmcblk0", 3), "mmcblk0p3");
     }
 
     const ACTIVE: u32 = LoadOption::ACTIVE;
@@ -778,15 +743,12 @@ mod tests {
 
     fn loader(partition: Uuid, dir: &str, file: &str) -> DiskLoader {
         DiskLoader {
-            disk: "vda".into(),
             esp: EspInfo {
                 partition_number: 2,
                 partition_start_lba: 2048,
                 partition_size_lba: 4096,
                 partition_guid: partition,
             },
-            part_dev: "vda2".into(),
-            loader_dir: dir.into(),
             efi_path: format!("\\EFI\\{dir}\\{file}"),
             label: format!("{dir} (vda2)"),
         }

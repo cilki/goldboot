@@ -340,8 +340,9 @@ fn efi_path_components(path: &str) -> Vec<&str> {
     path.split('\\').filter(|c| !c.is_empty()).collect()
 }
 
+/// Open the FAT filesystem in `esp`.
 #[cfg(any(feature = "ui", test))]
-fn open_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
+pub(crate) fn open_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
     disk: S,
     esp: &PartitionEntry,
 ) -> Result<fatfs::FileSystem<fscommon::BufStream<fscommon::StreamSlice<S>>>> {

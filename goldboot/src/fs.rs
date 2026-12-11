@@ -236,4 +236,14 @@ mod tests {
         assert_eq!(detect(&[(0x438, &[0x53, 0xEF])]), Some(Filesystem::Ext));
         assert_eq!(detect(&[]), None);
     }
+
+    #[test]
+    fn partition_device_paths() {
+        let path = |parent: &str, index| partition_device_path(Path::new(parent), index);
+        assert_eq!(path("/dev/sdb", 1), Path::new("/dev/sdb1"));
+        assert_eq!(path("/dev/nvme0n1", 2), Path::new("/dev/nvme0n1p2"));
+        assert_eq!(path("/dev/mmcblk0", 3), Path::new("/dev/mmcblk0p3"));
+        // A bare device name, as the boot menu labels partitions
+        assert_eq!(path("vda", 2), Path::new("vda2"));
+    }
 }
