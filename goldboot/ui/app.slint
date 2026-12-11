@@ -245,12 +245,9 @@ export component App inherits Window {
     in property <bool> login-busy;
     in property <bool> login-can-connect;
 
-    // Offer to restart under sudo, which writing to devices needs
-    in property <bool> sudo-open;
-    // Ask before rebooting the machine
-    in property <bool> reboot-open;
-    // Ask before deleting this image from the registry, if not empty
-    in property <string> delete-image;
+    // A yes-or-no question, asked while its title isn't empty
+    in property <string> question-title;
+    in property <string> question-text;
 
     in property <bool> terminal-open;
     in property <image> terminal-screen;
@@ -428,12 +425,12 @@ export component App inherits Window {
         }
     }
 
-    if root.sudo-open: Dialog {
+    if root.question-title != "": Dialog {
         DialogTitle {
-            text: "Elevated Permissions Required";
+            text: root.question-title;
         }
         Text {
-            text: "Elevated permissions are required to write images. Restart goldboot with sudo?";
+            text: root.question-text;
             color: Theme.text;
             wrap: word-wrap;
         }
@@ -444,72 +441,14 @@ export component App inherits Window {
             Button {
                 text: "[N] No";
                 clicked => {
-                    root.action("sudo-no");
+                    root.action("no");
                 }
             }
             Button {
                 text: "[Y] Yes";
                 primary: true;
                 clicked => {
-                    root.action("sudo-yes");
-                }
-            }
-        }
-    }
-
-    if root.reboot-open: Dialog {
-        DialogTitle {
-            text: "Reboot";
-        }
-        Text {
-            text: "Reboot this machine now?";
-            color: Theme.text;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-
-            Button {
-                text: "[N] No";
-                clicked => {
-                    root.action("reboot-no");
-                }
-            }
-            Button {
-                text: "[Y] Yes";
-                primary: true;
-                clicked => {
-                    root.action("reboot-yes");
-                }
-            }
-        }
-    }
-
-    if root.delete-image != "": Dialog {
-        DialogTitle {
-            text: "Delete Image";
-        }
-        Text {
-            text: "Delete " + root.delete-image + " from the registry? This can't be undone.";
-            color: Theme.text;
-            wrap: word-wrap;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-
-            Button {
-                text: "[N] No";
-                clicked => {
-                    root.action("delete-no");
-                }
-            }
-            Button {
-                text: "[Y] Yes";
-                primary: true;
-                clicked => {
-                    root.action("delete-yes");
+                    root.action("yes");
                 }
             }
         }

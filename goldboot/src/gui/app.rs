@@ -194,6 +194,36 @@ struct BootSetup {
     status: String,
 }
 
+/// A yes-or-no question asked in a dialog.
+enum Question {
+    /// Restart under sudo, which writing to devices needs
+    Sudo,
+    Reboot,
+    /// Delete this image from the registry
+    Delete {
+        name: String,
+        tag: String,
+    },
+}
+
+impl Question {
+    /// The dialog's title and text.
+    fn text(&self) -> (String, String) {
+        match self {
+            Question::Sudo => (
+                "Elevated Permissions Required".into(),
+                "Elevated permissions are required to write images. Restart goldboot with sudo?"
+                    .into(),
+            ),
+            Question::Reboot => ("Reboot".into(), "Reboot this machine now?".into()),
+            Question::Delete { name, tag } => (
+                "Delete Image".into(),
+                format!("Delete {name}:{tag} from the registry? This can't be undone."),
+            ),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Login {
     open: bool,
@@ -364,11 +394,7 @@ struct Controller {
 
     error: Option<String>,
     login: Login,
-    sudo_open: bool,
-    /// Asking whether to reboot
-    reboot_open: bool,
-    /// Asking whether to delete this image from the registry
-    delete_open: Option<(String, String)>,
+    question: Option<Question>,
 
     /// The answer the post-write dialog has selected, once it's shown
     next: Option<Next>,
@@ -456,9 +482,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         target_row: None,
         error: None,
         login: Login::default(),
-        sudo_open: false,
-        reboot_open: false,
-        delete_open: None,
+        question: None,
         next: None,
         boot: BootSetup::default(),
         last_progress: None,
@@ -1022,26 +1046,10 @@ impl Controller {
             }
             return true;
         }
-        if self.sudo_open {
+        if self.question.is_some() {
             match text.to_ascii_lowercase().as_str() {
-                "y" => self.action("sudo-yes"),
-                "n" | KEY_ESCAPE => self.action("sudo-no"),
-                _ => {}
-            }
-            return true;
-        }
-        if self.reboot_open {
-            match text.to_ascii_lowercase().as_str() {
-                "y" => self.action("reboot-yes"),
-                "n" | KEY_ESCAPE => self.action("reboot-no"),
-                _ => {}
-            }
-            return true;
-        }
-        if self.delete_open.is_some() {
-            match text.to_ascii_lowercase().as_str() {
-                "y" => self.action("delete-yes"),
-                "n" | KEY_ESCAPE => self.action("delete-no"),
+                "y" => self.action("yes"),
+                "n" | KEY_ESCAPE => self.action("no"),
                 _ => {}
             }
             return true;
@@ -1120,33 +1128,39 @@ impl Controller {
                 #[cfg(not(feature = "uki"))]
                 let _ = slint::quit_event_loop();
             }
-            "reboot" => self.reboot_open = true,
-            "reboot-yes" => {
-                self.reboot_open = false;
-                if let Err(e) = reboot() {
-                    self.show_error(e);
-                }
-            }
-            "reboot-no" => {
-                self.reboot_open = false;
-                self.focus_main();
-            }
+            "reboot" => self.question = Some(Question::Reboot),
             "delete-image" => {
                 if self.page == Page::Images
                     && let Some(Row::Registry { name, tag }) = self.selected_row()
                 {
-                    self.delete_open = Some((name, tag));
+                    self.question = Some(Question::Delete { name, tag });
                 }
             }
-            "delete-yes" => {
-                if let Some((name, tag)) = self.delete_open.take() {
-                    self.delete_image(name, tag);
+            "yes" => {
+                self.focus_main();
+                match self.question.take() {
+                    Some(Question::Sudo) => match crate::sudo::reinvoke() {
+                        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                        Err(e) => {
+                            error!(error = %e, "Failed to run sudo");
+                            self.show_error(format!("Failed to run sudo: {e}"));
+                        }
+                    },
+                    Some(Question::Reboot) => {
+                        if let Err(e) = reboot() {
+                            self.show_error(e);
+                        }
+                    }
+                    Some(Question::Delete { name, tag }) => self.delete_image(name, tag),
+                    None => {}
                 }
-                self.focus_main();
             }
-            "delete-no" => {
-                self.delete_open = None;
+            "no" => {
                 self.focus_main();
+                // Carry on without root
+                if let Some(Question::Sudo) = self.question.take() {
+                    self.show_devices();
+                }
             }
             "login" => self.open_login(),
             "login-cancel" => {
@@ -1239,19 +1253,6 @@ impl Controller {
             "error-close" => {
                 self.error = None;
                 self.focus_main();
-            }
-            "sudo-yes" => match crate::sudo::reinvoke() {
-                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-                Err(e) => {
-                    error!(error = %e, "Failed to run sudo");
-                    self.sudo_open = false;
-                    self.show_error(format!("Failed to run sudo: {e}"));
-                }
-            },
-            "sudo-no" => {
-                self.sudo_open = false;
-                self.focus_main();
-                self.show_devices();
             }
             _ => warn!(name, "Unknown action"),
         }
@@ -1359,7 +1360,7 @@ impl Controller {
                 if cfg!(feature = "uki") || self.is_root {
                     self.show_devices();
                 } else {
-                    self.sudo_open = true;
+                    self.question = Some(Question::Sudo);
                 }
             }
             Row::Test => self.start_vm(),
@@ -2266,15 +2267,13 @@ impl Controller {
         app.set_console_status(self.console_status.clone().into());
 
         app.set_error(self.error.clone().unwrap_or_default().into());
-        app.set_sudo_open(self.sudo_open);
-        app.set_reboot_open(self.reboot_open);
-        app.set_delete_image(
-            self.delete_open
-                .as_ref()
-                .map(|(name, tag)| format!("{name}:{tag}"))
-                .unwrap_or_default()
-                .into(),
-        );
+        let (title, text) = self
+            .question
+            .as_ref()
+            .map(Question::text)
+            .unwrap_or_default();
+        app.set_question_title(title.into());
+        app.set_question_text(text.into());
         app.set_login_open(self.login.open);
         app.set_login_busy(self.login.busy);
         app.set_login_error(self.login.error.clone().into());
