@@ -11,15 +11,46 @@ network anyone else can reach.
 ## Building
 
 `agent.c` is one file with no dependencies beyond libc (and Winsock on
-Windows). Build it statically for every platform builds should support, and
-put the binaries in `goldboot-registry/assets/agent/`, named
-`agent-<os>-<arch>[.exe]`:
+Windows). Its binaries are checked in at `goldboot-registry/assets/agent/`,
+named `agent-<os>-<arch>[.exe]`. The registry looks one up by the platform of
+a build:
 
 - `<os>`: `linux`, `windows`, or `darwin`
 - `<arch>`: an `ImageArch` in lowercase (`amd64`, `arm64`, `i386`, `mips`,
   `mips64`, `s390x`)
 
-For example:
+The binaries with other names are for platforms goldboot can't build yet.
+
+`build.sh` builds all of them. `shell.nix` takes its compilers from a pinned
+nixpkgs, so building again gives the same files:
+
+```sh
+nix-shell --run ./build.sh
+```
+
+| OS        | Architectures                                                                                                                                                                 | Runs on                              | Built with                                             |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------ |
+| `linux`   | `amd64`, `arm`, `arm64`, `arm64be`, `armeb`, `hexagon`, `i386`, `loong64`, `mips`, `mips64`, `mips64el`, `mipsel`, `powerpc`, `ppc64`, `ppc64el`, `riscv32`, `riscv64`, `s390x` | any distribution                     | `zig cc`, statically against musl                      |
+| `windows` | `amd64`, `i386`                                                                                                                                                               | Windows XP and later                 | mingw-w64 GCC, against `msvcrt.dll`                    |
+| `windows` | `arm64`                                                                                                                                                                       | Windows 10 and later                 | `zig cc`, against the Universal CRT                    |
+| `darwin`  | `amd64`, `arm64`                                                                                                                                                              | macOS 10.8 (`arm64`: 11) and later   | `zig cc`, against libSystem                            |
+| `freebsd` | `amd64`, `arm`, `arm64`, `i386`, `ppc64`, `ppc64el`, `riscv64`                                                                                                                | FreeBSD 14.0 and later               | `zig cc`, against the system's libc                    |
+| `netbsd`  | `amd64`, `arm`, `arm64`, `arm64be`, `armeb`, `i386`, `mips`, `mipsel`, `powerpc`, `riscv32`, `riscv64`                                                                        | NetBSD 10.1 (RISC-V: 11.0) and later | `zig cc`, against the system's libc                    |
+
+Guests from the 2000s are why each binary targets the oldest CPU its compiler
+can: a 486 for Linux `i386` and a Pentium Pro for Windows `i386`, ARMv6K for
+`arm` and `armeb` (with the soft-float ABI, as for `mips`, `mipsel`, and
+`powerpc`), MIPS II for `mips` and `mipsel`, MIPS III for `mips64` and
+`mips64el`, a PowerPC 970 for `ppc64`, and a z10 for `s390x`. FreeBSD's `arm`
+is ARMv7 with hardware floating point.
+
+Zig sets the limits of the rest. It has no static libc for macOS and the BSDs,
+none older than the versions above, and none for PowerPC or 32-bit x86 Macs.
+A NetBSD binary therefore needs an installed or live system: the installer
+runs from a RAM disk without the shared libc. OpenBSD is left out because a
+binary only runs on the release it was linked for.
+
+One binary can also be built by hand:
 
 ```sh
 cc -O2 -static -o ../goldboot-registry/assets/agent/agent-linux-amd64 agent.c

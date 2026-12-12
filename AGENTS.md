@@ -17,7 +17,9 @@ the registry over HTTP and never launches it.
   the guest agent and SSH, and the OS definitions
 - `goldboot-agent/` — the C program build VMs run in place of an SSH server
   (no authentication or encryption; see its README for the protocol). Its
-  static binaries, built by hand, go in `goldboot-registry/assets/agent/`,
+  binaries, built for every platform by `goldboot-agent/build.sh` (inside
+  the `nix-shell` of that directory), are checked in at
+  `goldboot-registry/assets/agent/`,
   which `goldboot-registry/build.rs` turns into a FAT16 image built into the
   registry
 - `goldboot-registry/src/builder/os/` — one module per supported OS
@@ -205,26 +207,11 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
    the `iso` field.
 5. Run `cargo check` to confirm everything compiles.
 
-# Roadmap to 1.0
+# TODO
 
-> This project has been in development for a long time and we need to rapidly
-> move toward a MVP and then a stable 1.0 release afterwards. This roadmap
-> outlines our overall requirements in no particular order.
-
-- [x] Create "PreStep" facility that allows the context directory to be
-      customized before build (pre-steps run on the registry against its own
-      copy of the uploaded context directory, so they're free to make changes;
-      the `AnsibleLocal` PreStep renders config templates there)
-  - TODO: convert ISO (install media) download to a "built in" PreStep?
 - Figure out how to package goldboot.efi so it's available to `goldboot install`
 - Finish remaining builders
 - Finish multiboot builds
-- "Vault" to store encrypted secrets directly inline in `goldboot.ron`
-  - `goldboot vault` subcommand to add, list, or decrypt entries
-  - optionally more than one to select among prod/dev?
-- Make it so agents can drive the install process
-  - Implemented as `goldboot build --hold` plus the `goldboot vm` subcommands,
-    and used to fix the Alpine builder against a real VM
 - Bring back encrypted builds (the registry can't serve encrypted images yet)
 
 ## Open investigations
