@@ -270,6 +270,73 @@ pub trait GuestConnection {
     }
 }
 
+/// How long to keep trying to reach a guest that is starting up.
+const GUEST_WAIT: Duration = Duration::from_secs(600);
+
+/// Keep trying to connect to a guest until it answers. `failure` begins the
+/// error for one that never does, e.g. `No SSH connection to root@localhost:2222`.
+pub(super) fn wait_until_up<T>(failure: &str, mut connect: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = Instant::now() + GUEST_WAIT;
+    loop {
+        match connect() {
+            Ok(connection) => return Ok(connection),
+            Err(error) => {
+                debug!("{}", error);
+                if Instant::now() >= deadline {
+                    bail!(
+                        "{failure} after {}s (last error: {error}); check the VM's screen and \
+                         serial console",
+                        GUEST_WAIT.as_secs()
+                    );
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// A connection dropped while a command ran, so the VM is probably
+/// rebooting; reconnect once the guest is back up. `what` names what
+/// disconnected, e.g. `SSH`.
+pub(super) fn wait_until_back<T>(what: &str, mut connect: impl FnMut() -> Result<T>) -> Result<T> {
+    info!("{what} disconnected; waiting for it to come back");
+    std::thread::sleep(Duration::from_secs(10));
+    for _ in 0..5 {
+        match connect() {
+            Ok(connection) => return Ok(connection),
+            Err(_) => std::thread::sleep(Duration::from_secs(50)),
+        }
+    }
+    bail!("{what} did not come back in a reasonable amount of time");
+}
+
+/// Splits a command's output into lines for the log.
+#[derive(Default)]
+pub(super) struct LineLog(Vec<u8>);
+
+impl LineLog {
+    pub(super) fn push(&mut self, data: &[u8]) {
+        self.0.extend_from_slice(data);
+        while let Some(end) = self.0.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.0.drain(..=end).collect();
+            Self::log(&line);
+        }
+    }
+
+    /// Log what's left of a last line that didn't end.
+    pub(super) fn flush(&mut self) {
+        if !self.0.is_empty() {
+            Self::log(&std::mem::take(&mut self.0));
+        }
+    }
+
+    fn log(line: &[u8]) {
+        let line = String::from_utf8_lossy(line);
+        // TODO part of some span like goldboot::builder::steps::exe
+        debug!("(step) {}", line.trim_end_matches(['\r', '\n']));
+    }
+}
+
 /// USB controllers (`-device`) and the names of their buses.
 const XHCI: (&str, &str) = ("qemu-xhci,id=xhci", "xhci.0");
 const EHCI: (&str, &str) = ("usb-ehci,id=ehci", "ehci.0");
@@ -1327,6 +1394,35 @@ mod tests {
             !flag(&linux, "-device")
                 .iter()
                 .any(|d| d.starts_with("nvme"))
+        );
+    }
+
+    #[test]
+    fn output_is_logged_line_by_line() {
+        use crate::builds::{BuildLogLayer, capture_log};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let session = BuildSession::new(false);
+        let subscriber = tracing_subscriber::registry().with(BuildLogLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let _capture = capture_log(session.clone());
+            let mut log = LineLog::default();
+            // Lines arrive in whatever pieces the connection delivers them
+            log.push(b"one\r\ntw");
+            log.push(b"o\n\nnot \xe9 UTF-8\nno newline");
+            log.flush();
+            log.flush();
+        });
+
+        assert_eq!(
+            session.logs(0).0,
+            [
+                "DEBUG (step) one",
+                "DEBUG (step) two",
+                "DEBUG (step) ",
+                "DEBUG (step) not \u{fffd} UTF-8",
+                "DEBUG (step) no newline",
+            ]
         );
     }
 }

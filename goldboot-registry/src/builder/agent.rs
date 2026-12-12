@@ -8,17 +8,14 @@ use goldboot_image::ImageArch;
 use std::{
     io::{BufReader, BufWriter, Read, Write},
     net::TcpStream,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{debug, info};
 
-use super::qemu::{GuestConnection, OsCategory};
+use super::qemu::{GuestConnection, LineLog, OsCategory, wait_until_back, wait_until_up};
 
 /// What the agent sends first on every connection.
 const GREETING: &[u8; 8] = b"GBAGENT\x01";
-
-/// How long to keep trying to reach the agent.
-const AGENT_WAIT: Duration = Duration::from_secs(600);
 
 /// How long one connection waits for the greeting. QEMU's port forward
 /// accepts connections whether or not anything in the guest listens.
@@ -128,32 +125,6 @@ impl Reply {
     }
 }
 
-/// Splits output into lines for the log.
-#[derive(Default)]
-struct LineLog(Vec<u8>);
-
-impl LineLog {
-    fn push(&mut self, data: &[u8]) {
-        self.0.extend_from_slice(data);
-        while let Some(end) = self.0.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.0.drain(..=end).collect();
-            Self::log(&line);
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.0.is_empty() {
-            Self::log(&std::mem::take(&mut self.0));
-        }
-    }
-
-    fn log(line: &[u8]) {
-        let line = String::from_utf8_lossy(line);
-        // TODO part of some span like goldboot::builder::steps::exe
-        debug!("(step) {}", line.trim_end_matches(['\r', '\n']));
-    }
-}
-
 /// The agent in a running VM, reached through a forwarded port.
 pub struct AgentConnection {
     pub port: u16,
@@ -164,27 +135,12 @@ impl AgentConnection {
     /// Wait for the agent to answer on the given host port.
     pub fn new(port: u16, os: OsCategory) -> Result<AgentConnection> {
         info!(port, "Waiting for the agent");
-        let deadline = Instant::now() + AGENT_WAIT;
-        loop {
-            debug!("Trying the agent at localhost:{port}");
-            match Self::connect(port) {
-                Ok(_) => {
-                    debug!("Agent is up");
-                    return Ok(AgentConnection { port, os });
-                }
-                Err(error) => {
-                    debug!("{}", error);
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "No answer from the agent at localhost:{port} after {}s \
-                             (last error: {error}); check the VM's screen and serial console",
-                            AGENT_WAIT.as_secs()
-                        );
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_secs(5));
-        }
+        wait_until_up(
+            &format!("No answer from the agent at localhost:{port}"),
+            || Self::connect(port),
+        )?;
+        debug!("Agent is up");
+        Ok(AgentConnection { port, os })
     }
 
     /// Open a connection and wait for the agent's greeting.
@@ -225,20 +181,6 @@ impl AgentConnection {
         reply.expect(b'd', &format!("Failed to download {path}"))?;
         let size = reply.u64()?;
         Ok(reply.bytes(size)?)
-    }
-
-    /// The connection dropped while a command ran, so the VM is probably
-    /// rebooting; wait for the agent to come back up.
-    fn wait_after_disconnect(&self) -> Result<()> {
-        info!("Agent disconnected; waiting for it to come back");
-        std::thread::sleep(Duration::from_secs(10));
-        for _ in 0..5 {
-            match Self::connect(self.port) {
-                Ok(_) => return Ok(()),
-                Err(_) => std::thread::sleep(Duration::from_secs(50)),
-            }
-        }
-        bail!("The agent did not come back in a reasonable amount of time");
     }
 }
 
@@ -300,7 +242,7 @@ impl GuestConnection for AgentConnection {
                 Err(_) => {
                     stdout_log.flush();
                     stderr_log.flush();
-                    self.wait_after_disconnect()?;
+                    wait_until_back("The agent", || Self::connect(self.port))?;
                     return Ok((0, Vec::new()));
                 }
             }
@@ -328,6 +270,7 @@ impl GuestConnection for AgentConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn binary_names() {
