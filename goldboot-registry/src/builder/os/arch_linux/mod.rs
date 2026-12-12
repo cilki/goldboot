@@ -12,8 +12,6 @@ use crate::builder::options::root_password::RootPassword;
 use crate::builder::options::timezone::Timezone;
 use crate::builder::options::unix_users::UnixUsers;
 use crate::builder::options::vm::{Cpus, Memory};
-use crate::builder::os::arch_linux::archinstall::ArchinstallConfig;
-use crate::builder::os::arch_linux::archinstall::ArchinstallCredentials;
 use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{GuestConnection, OsCategory, QemuBuilder};
 use crate::wait;
@@ -141,19 +139,14 @@ impl BuildImage for ArchLinux {
             .start()?;
 
         // Generate an archinstall config, optionally merging a user-supplied one
-        let archinstall_config = if let Some(path) = &self.archinstall_config {
-            let user_bytes = std::fs::read(&path.0)?;
-            let mut base: serde_json::Value =
-                serde_json::from_str(&serde_json::to_string(&ArchinstallConfig::from(self))?)?;
-            let overlay: serde_json::Value = serde_json::from_slice(&user_bytes)?;
-            json_merge(&mut base, overlay);
-            serde_json::from_value::<ArchinstallConfig>(base)?
-        } else {
-            ArchinstallConfig::from(self)
-        };
+        let mut archinstall_config = archinstall::config(self);
+        if let Some(path) = &self.archinstall_config {
+            let overlay = serde_json::from_slice(&std::fs::read(&path.0)?)?;
+            json_merge(&mut archinstall_config, overlay);
+        }
         debug!(config = %serde_json::to_string_pretty(&archinstall_config)?, "Archinstall config");
 
-        let archinstall_creds = ArchinstallCredentials::from(self);
+        let archinstall_creds = archinstall::credentials(self);
 
         // Start HTTP
         let http = HttpServer::builder()?
