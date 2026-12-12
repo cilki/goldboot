@@ -78,11 +78,6 @@ pub struct StartArgs {
     pub pxe_stub: Vec<String>,
 }
 
-#[derive(Clone)]
-pub struct ServerConfig {
-    pub max_upload_size: u64,
-}
-
 /// Parse a `[ARCH=]PATH` stub argument; a bare path means amd64.
 fn parse_stub_arg(arg: &str) -> Result<(ImageArch, PathBuf)> {
     match arg.split_once('=') {
@@ -103,9 +98,6 @@ pub async fn run(args: StartArgs) -> Result<()> {
     let data_dir = args.data_dir.clone();
     let storage = Arc::new(Storage::new(args.data_dir)?);
     let isos = Arc::new(IsoLibrary::new(&data_dir)?);
-    let server_config = ServerConfig {
-        max_upload_size: args.max_upload_size,
-    };
     let max_upload = args.max_upload_size as usize;
     let firmware: Vec<_> = args
         .ovmf_path
@@ -185,8 +177,7 @@ pub async fn run(args: StartArgs) -> Result<()> {
         .layer(axum::Extension(storage.clone()))
         .layer(axum::Extension(isos))
         .layer(axum::Extension(builds))
-        .layer(axum::Extension(vms))
-        .layer(axum::Extension(server_config));
+        .layer(axum::Extension(vms));
 
     info!(
         addr = %bind,

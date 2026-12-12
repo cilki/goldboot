@@ -119,7 +119,7 @@ impl PxeState {
     /// cmdline override, stub), so re-pushed images and edited mappings
     /// naturally miss the old entries; stale cache files are inert and
     /// deleting the cache directory is always safe.
-    pub fn uki_for_mac(&self, mac: &str) -> Result<Arc<Vec<u8>>, PxeError> {
+    pub fn uki_for_mac(&self, mac: &str) -> Result<Vec<u8>, PxeError> {
         let entry = self
             .mappings
             .get(mac)
@@ -157,7 +157,7 @@ impl PxeState {
         let cache_path = self.cache_dir.join(format!("{cache_key}.efi"));
         if let Ok(bytes) = fs::read(&cache_path) {
             debug!(mac, image = %image_ref, "Serving cached UKI");
-            return Ok(Arc::new(bytes));
+            return Ok(bytes);
         }
 
         let assets = handle
@@ -185,7 +185,7 @@ impl PxeState {
             debug!(path = %cache_path.display(), "Failed to cache UKI");
         }
 
-        Ok(Arc::new(uki))
+        Ok(uki)
     }
 }
 

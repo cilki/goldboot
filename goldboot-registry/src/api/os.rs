@@ -69,9 +69,7 @@ fn configure(
         .struct_names(true)
         .enumerate_arrays(false)
         .compact_arrays(false);
-    let ron = os
-        .serialize_ron(&ron_config)
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    let ron = os.serialize_ron(&ron_config)?;
     Ok(OsConfigResponse::Config { ron })
 }
 

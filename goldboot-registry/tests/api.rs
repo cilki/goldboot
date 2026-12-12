@@ -446,3 +446,69 @@ fn test_vms_refuse_images_they_cannot_boot() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn images_are_pushed_over_http() -> Result<()> {
+    let (dir, _rt, client, url) = start_registry_with_url()?;
+    let uploads = TempDir::new()?;
+
+    let image = uploads.path().join("image.gb");
+    build_synthetic_image(&image, &[vec![0x42u8; 4096]], 4096, None, None)?;
+    let len = image.metadata()?.len();
+    let push = |name: &str, tag: &str, path: &std::path::Path| {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        client.push_image(name, tag, file, len)
+    };
+
+    // The fixture's header names it synthetic:test
+    push("synthetic", "test", &image)?;
+    assert_eq!(
+        std::fs::read(dir.path().join("synthetic/test.gb"))?,
+        std::fs::read(&image)?
+    );
+    let stored = |client: &Client| -> Result<Vec<String>> {
+        Ok(client
+            .list_images()?
+            .iter()
+            .map(|i| format!("{}:{}", i.name, i.tag))
+            .collect())
+    };
+    assert_eq!(stored(&client)?, ["synthetic:test"]);
+
+    // An image is only stored under the name and tag its header carries
+    let error = push("other", "test", &image).unwrap_err().to_string();
+    assert!(error.contains("400"), "{error}");
+    let error = push("synthetic", "v2", &image).unwrap_err().to_string();
+    assert!(error.contains("400"), "{error}");
+
+    // ... and only if it is an image at all
+    let garbage = uploads.path().join("garbage.gb");
+    std::fs::write(&garbage, vec![0x5au8; 64 * 1024])?;
+    let error = push("synthetic", "test", &garbage).unwrap_err().to_string();
+    assert!(error.contains("400"), "{error}");
+
+    // An upload over --max-upload-size is refused, whether it says how big
+    // it is up front or not. The registry may hang up before the client is
+    // done sending, so the client doesn't always get to see the status.
+    let oversized = uploads.path().join("oversized.gb");
+    std::fs::write(&oversized, vec![0u8; 17 * 1024 * 1024])?;
+    assert!(push("synthetic", "test", &oversized).is_err());
+    let chunked = reqwest::blocking::Client::new()
+        .put(format!("{url}/v1/images/synthetic/tags/test"))
+        .body(reqwest::blocking::Body::new(std::fs::File::open(
+            &oversized,
+        )?))
+        .send();
+    assert!(!chunked.is_ok_and(|resp| resp.status().is_success()));
+
+    // None of that replaced the image or left anything behind
+    assert_eq!(stored(&client)?, ["synthetic:test"]);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("synthetic/test.gb"))?.len(),
+        len
+    );
+    assert!(!dir.path().join("other").exists());
+    assert_eq!(std::fs::read_dir(dir.path().join("synthetic"))?.count(), 1);
+    Ok(())
+}

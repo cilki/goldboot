@@ -1,12 +1,12 @@
 //! Image endpoints: list, manifest, clusters (range-supported), push, delete.
 
 use super::{ApiError, blocking};
-use crate::{cmd::start::ServerConfig, storage::Storage, vms::VmManager};
+use crate::{storage::Storage, vms::VmManager};
 use anyhow::Result;
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Request},
+    extract::{Extension, Path, Request},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -14,16 +14,14 @@ use futures_util::TryStreamExt;
 use goldboot::registry::protocol::{ImageListResponse, MANIFEST_CONTENT_TYPE, RegistryImageEntry};
 use goldboot_image::ImageHandle;
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 /// `GET /v1/images`
-pub async fn list(
-    storage: axum::extract::Extension<Arc<Storage>>,
-) -> Result<Json<ImageListResponse>, StatusCode> {
+pub async fn list(storage: Extension<Arc<Storage>>) -> Result<Json<ImageListResponse>, ApiError> {
     let storage = storage.0.clone();
-    let images = tokio::task::spawn_blocking(move || -> Result<Vec<RegistryImageEntry>> {
+    let images = blocking(move || {
         let mut out = Vec::new();
         for (name, tag) in storage.list()? {
             let path = storage.image_path(&name, &tag)?;
@@ -45,12 +43,7 @@ pub async fn list(
         }
         Ok(out)
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|e| {
-        warn!(error = ?e, "list failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .await?;
     Ok(Json(ImageListResponse { images }))
 }
 
@@ -69,26 +62,18 @@ fn existing_image(storage: &Storage, name: &str, tag: &str) -> Result<PathBuf, A
 
 /// `GET /v1/images/:name/tags/:tag/manifest`
 pub async fn manifest(
-    storage: axum::extract::Extension<Arc<Storage>>,
+    storage: Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
     let blob_bytes = blocking(move || {
-        let path = existing_image(&storage, &name, &tag)?;
-        let read = || -> Result<Vec<u8>> {
-            let mut handle = ImageHandle::open(&path)?;
-            if handle.directory.is_none() {
-                handle.load(None).map_err(|_| {
-                    anyhow::anyhow!("encrypted images are not yet supported by the registry")
-                })?;
-            }
-            let blob = handle.read_manifest_blob()?;
-            Ok(blob.write_to())
-        };
-        read().map_err(|e| {
-            warn!(error = ?e, "manifest failed");
-            ApiError::internal(format!("{e:#}"))
-        })
+        let mut handle = ImageHandle::open(existing_image(&storage, &name, &tag)?)?;
+        if handle.directory.is_none() {
+            handle.load(None).map_err(|_| {
+                anyhow::anyhow!("encrypted images are not yet supported by the registry")
+            })?;
+        }
+        Ok(handle.read_manifest_blob()?.write_to())
     })
     .await?;
 
@@ -105,18 +90,13 @@ pub async fn manifest(
 /// `GET /v1/images/:name/tags/:tag/screenshot` — a PNG of the build VM's
 /// final screen.
 pub async fn screenshot(
-    storage: axum::extract::Extension<Arc<Storage>>,
+    storage: Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
     let png = blocking(move || {
-        let path = existing_image(&storage, &name, &tag)?;
-        ImageHandle::open(&path)
-            .and_then(|handle| handle.read_screenshot())
-            .map_err(|e| {
-                warn!(error = ?e, "screenshot failed");
-                ApiError::internal(format!("{e:#}"))
-            })?
+        ImageHandle::open(existing_image(&storage, &name, &tag)?)?
+            .read_screenshot()?
             .ok_or_else(|| ApiError::not_found(format!("image {name}:{tag} has no screenshot")))
     })
     .await?;
@@ -131,42 +111,31 @@ pub async fn screenshot(
 /// `GET /v1/images/:name/tags/:tag/clusters` — streams the cluster region.
 /// Supports `Range:` for resume.
 pub async fn clusters(
-    storage: axum::extract::Extension<Arc<Storage>>,
+    storage: Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
-    let (file_path, cluster_start, cluster_end) =
-        tokio::task::spawn_blocking(move || -> Result<(std::path::PathBuf, u64, u64)> {
-            let path = storage.image_path(&name, &tag)?;
-            let mut handle = ImageHandle::open(&path)?;
-            if handle.directory.is_none() {
-                handle.load(None).ok();
-            }
-            let (s, e) = handle.cluster_region_bounds()?;
-            Ok((path, s, e))
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| {
-            warn!(error = ?e, "clusters lookup failed");
-            StatusCode::NOT_FOUND
-        })?;
+    let (file_path, cluster_start, cluster_end) = blocking(move || {
+        let path = existing_image(&storage, &name, &tag)?;
+        let mut handle = ImageHandle::open(&path)?;
+        if handle.directory.is_none() {
+            handle.load(None).ok();
+        }
+        let (start, end) = handle.cluster_region_bounds()?;
+        Ok((path, start, end))
+    })
+    .await?;
 
     let total_len = cluster_end - cluster_start;
-    let (range_start, range_end_inclusive) =
-        parse_range_header(&headers, total_len).map_err(|_| StatusCode::RANGE_NOT_SATISFIABLE)?;
+    let (range_start, range_end_inclusive) = parse_range_header(&headers, total_len)
+        .map_err(|e| ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, format!("{e:#}")))?;
 
     let absolute_start = cluster_start + range_start;
     let absolute_len = range_end_inclusive - range_start + 1;
 
-    let mut file = tokio::fs::File::open(&file_path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    use tokio::io::AsyncSeekExt;
-    file.seek(std::io::SeekFrom::Start(absolute_start))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut file = tokio::fs::File::open(&file_path).await?;
+    file.seek(std::io::SeekFrom::Start(absolute_start)).await?;
     let limited = file.take(absolute_len);
     let stream = ReaderStream::new(limited);
     let body = Body::from_stream(stream.map_err(std::io::Error::from));
@@ -223,70 +192,39 @@ fn parse_range_header(headers: &HeaderMap, total_len: u64) -> Result<(u64, u64)>
     Ok((start, end))
 }
 
-/// `PUT /v1/images/:name/tags/:tag` — upload an image. Body size is capped
-/// by the global RequestBodyLimitLayer applied during router construction.
+/// `PUT /v1/images/:name/tags/:tag` — upload an image, streamed to disk.
+/// Its size is capped by the RequestBodyLimitLayer on the router.
 pub async fn push(
-    storage: axum::extract::Extension<Arc<Storage>>,
-    vms: axum::extract::Extension<Arc<VmManager>>,
-    server_config: axum::extract::Extension<ServerConfig>,
+    storage: Extension<Arc<Storage>>,
+    vms: Extension<Arc<VmManager>>,
     Path((name, tag)): Path<(String, String)>,
     req: Request,
-) -> Result<StatusCode, StatusCode> {
-    let cap = server_config.0.max_upload_size;
-    let body = req.into_body();
-    let body_stream = body.into_data_stream();
-    let async_read = tokio_util::io::StreamReader::new(body_stream.map_err(std::io::Error::other));
+) -> Result<StatusCode, ApiError> {
+    let body = tokio_util::io::StreamReader::new(
+        req.into_body()
+            .into_data_stream()
+            .map_err(std::io::Error::other),
+    );
 
-    // Hop to a blocking task to write the file with the sync API.
-    let storage_clone = storage.0.clone();
-    let name_c = name.clone();
-    let tag_c = tag.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<u64> {
-        use std::io::{Cursor, Read};
-        let mut sync_reader = tokio_util::io::SyncIoBridge::new(async_read);
-        let mut capped = (&mut sync_reader).take(cap + 1);
-        let mut buf = Vec::new();
-        capped.read_to_end(&mut buf)?;
-        if buf.len() as u64 > cap {
-            anyhow::bail!("upload exceeds max_upload_size");
-        }
-
-        // Parse the PrimaryHeader from the in-memory buffer and verify
-        // that its `name` / `tag` match the URL path. Refuse mismatches —
-        // the image carries its own identity now, so divergence means the
-        // client is misconfigured.
-        let header = goldboot_image::PrimaryHeader::read_from_bytes(&buf)
-            .map_err(|e| anyhow::anyhow!("invalid image header: {e}"))?;
-        let header_name = header.name_str();
-        let header_tag = header.tag_str();
-        if header_name != name_c {
-            anyhow::bail!("URL name '{name_c}' does not match image header name '{header_name}'");
-        }
-        if header_tag != tag_c {
-            anyhow::bail!("URL tag '{tag_c}' does not match image header tag '{header_tag}'");
-        }
-
-        storage_clone.put(&name_c, &tag_c, Cursor::new(buf))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    match result {
-        Ok(written) => {
-            info!(
-                event = "push.ok",
-                image = %name,
-                tag = %tag,
-                bytes = written
-            );
-            prune_vm_disks(vms.0.clone());
-            Ok(StatusCode::CREATED)
-        }
-        Err(e) => {
+    let storage = storage.0.clone();
+    blocking(move || {
+        let body = tokio_util::io::SyncIoBridge::new(body);
+        let written = storage.put(&name, &tag, body).map_err(|e| {
             warn!(error = ?e, "push failed");
-            Err(StatusCode::BAD_REQUEST)
-        }
-    }
+            ApiError::bad_request(format!("upload failed: {e:#}"))
+        })?;
+        info!(
+            event = "push.ok",
+            image = %name,
+            tag = %tag,
+            bytes = written
+        );
+        Ok(())
+    })
+    .await?;
+
+    prune_vm_disks(vms.0.clone());
+    Ok(StatusCode::CREATED)
 }
 
 /// Drop the cached test VM disks of images that were deleted or replaced.
@@ -296,19 +234,19 @@ fn prune_vm_disks(vms: Arc<VmManager>) {
 
 /// `DELETE /v1/images/:name/tags/:tag`
 pub async fn delete(
-    storage: axum::extract::Extension<Arc<Storage>>,
-    vms: axum::extract::Extension<Arc<VmManager>>,
+    storage: Extension<Arc<Storage>>,
+    vms: Extension<Arc<VmManager>>,
     Path((name, tag)): Path<(String, String)>,
-) -> Result<StatusCode, super::ApiError> {
+) -> Result<StatusCode, ApiError> {
     match storage.delete(&name, &tag) {
         Ok(true) => {
             info!(event = "delete.ok", image = %name, tag = %tag);
             prune_vm_disks(vms.0.clone());
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(super::ApiError::not_found(format!(
+        Ok(false) => Err(ApiError::not_found(format!(
             "no image {name}:{tag} in the registry"
         ))),
-        Err(e) => Err(super::ApiError::bad_request(format!("{e:#}"))),
+        Err(e) => Err(ApiError::bad_request(format!("{e:#}"))),
     }
 }

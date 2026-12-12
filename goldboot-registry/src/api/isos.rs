@@ -33,13 +33,7 @@ fn not_found(r: &IsoRef) -> ApiError {
 /// `GET /v1/isos`
 pub async fn list(library: Extension<Arc<IsoLibrary>>) -> Result<Json<IsoListResponse>, ApiError> {
     let library = library.0.clone();
-    let isos = blocking(move || {
-        library.list().map_err(|e| {
-            warn!(error = ?e, "ISO list failed");
-            ApiError::internal(format!("{e:#}"))
-        })
-    })
-    .await?;
+    let isos = blocking(move || Ok(library.list()?)).await?;
     Ok(Json(IsoListResponse { isos }))
 }
 
@@ -51,13 +45,7 @@ pub async fn show(
 ) -> Result<Json<IsoEntry>, ApiError> {
     let r = iso_ref(&name, &tag)?;
     let library = library.0.clone();
-    let entry = blocking(move || {
-        library
-            .entry(&r, true)
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?
-            .ok_or_else(|| not_found(&r))
-    })
-    .await?;
+    let entry = blocking(move || library.entry(&r, true)?.ok_or_else(|| not_found(&r))).await?;
     Ok(Json(entry))
 }
 
@@ -118,7 +106,7 @@ pub async fn delete(
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(not_found(&r)),
-        Err(e) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(e) => Err(e.into()),
     })
     .await
 }

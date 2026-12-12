@@ -49,7 +49,7 @@ pub async fn create(
             .map_err(|e| match e {
                 StartError::NotFound(message) => ApiError::not_found(message),
                 StartError::Invalid(message) => ApiError::bad_request(message),
-                StartError::Internal(e) => ApiError::internal(format!("{e:#}")),
+                StartError::Internal(e) => e.into(),
             })
     })
     .await?;
@@ -94,10 +94,10 @@ pub async fn screenshot(
 ) -> Result<Response, ApiError> {
     let vm = find(&manager, &id)?;
     let png = blocking(move || {
-        vm.screen()
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))?
-            .to_png()
-            .map_err(|e| ApiError::internal(format!("{e:#}")))
+        let screen = vm
+            .screen()
+            .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        Ok(screen.to_png()?)
     })
     .await?;
     Ok((

@@ -11,16 +11,6 @@ use async_tftp::server::Handler;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 use tracing::{info, warn};
 
-/// `AsRef<[u8]>` view of shared UKI bytes, so the TFTP reader can serve a
-/// cached UKI without copying it per request.
-pub struct SharedBytes(Arc<Vec<u8>>);
-
-impl AsRef<[u8]> for SharedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 pub struct TftpHandler {
     state: Arc<PxeState>,
 }
@@ -42,7 +32,7 @@ fn mac_from_path(path: &Path) -> Option<String> {
 }
 
 impl Handler for TftpHandler {
-    type Reader = futures_util::io::Cursor<SharedBytes>;
+    type Reader = futures_util::io::Cursor<Vec<u8>>;
     type Writer = futures_util::io::Sink;
 
     async fn read_req_open(
@@ -68,7 +58,7 @@ impl Handler for TftpHandler {
             Ok(bytes) => {
                 let len = bytes.len() as u64;
                 info!(client = %client, size = len, "Serving UKI");
-                Ok((futures_util::io::Cursor::new(SharedBytes(bytes)), Some(len)))
+                Ok((futures_util::io::Cursor::new(bytes), Some(len)))
             }
             Err(e @ (PxeError::NoMapping(_) | PxeError::ImageNotFound(_))) => {
                 warn!(client = %client, error = %e, "TFTP request refused");

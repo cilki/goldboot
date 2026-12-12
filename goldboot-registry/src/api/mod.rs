@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use goldboot::registry::protocol::ErrorResponse;
+use tracing::warn;
 
 /// An error status with a message the client can show.
 pub struct ApiError(pub StatusCode, pub String);
@@ -34,6 +35,15 @@ impl ApiError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+/// A failure that isn't the client's doing, so `?` turns it into a 500.
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        let e = e.into();
+        warn!(error = ?e, "request failed");
+        Self::internal(format!("{e:#}"))
     }
 }
 

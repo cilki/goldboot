@@ -476,15 +476,6 @@ impl PrimaryHeader {
         parts.join(" / ")
     }
 
-    /// Parse a `PrimaryHeader` from the start of an in-memory byte slice.
-    /// Useful for callers (e.g. the registry server) that already have the
-    /// raw upload buffer and want to inspect the header without taking a
-    /// dependency on `binrw` themselves.
-    pub fn read_from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut cursor = Cursor::new(bytes);
-        Ok(cursor.read_be()?)
-    }
-
     /// Byte range `(offset, size)` of the netboot section, or `None` if the
     /// image has none (v2 image, or v3 built without netboot data).
     pub fn netboot_region(&self) -> Option<(u64, u64)> {

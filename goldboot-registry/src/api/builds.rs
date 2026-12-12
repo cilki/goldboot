@@ -101,7 +101,7 @@ pub async fn create(
             .map_err(|e| match e {
                 StartError::Invalid(message) => ApiError::bad_request(message),
                 StartError::Conflict(message) => ApiError::conflict(message),
-                StartError::Internal(e) => ApiError::internal(format!("{e:#}")),
+                StartError::Internal(e) => e.into(),
             })
     })
     .await?;
@@ -214,10 +214,7 @@ pub async fn screenshot(
             }
             None => &*screen,
         };
-        let png = screen
-            .to_png()
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-        Ok((png, screen.hash(), screen.width, screen.height))
+        Ok((screen.to_png()?, screen.hash(), screen.width, screen.height))
     })
     .await?;
 
@@ -243,11 +240,10 @@ pub async fn text(
 ) -> Result<Json<TextResponse>, ApiError> {
     let build = find(&manager, &id)?;
     let text = blocking(move || {
-        build
+        let screen = build
             .screen()
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))?
-            .ocr_text()
-            .map_err(|e| ApiError::internal(format!("{e:#}")))
+            .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        Ok(screen.ocr_text()?)
     })
     .await?;
     Ok(Json(TextResponse { text }))

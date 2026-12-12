@@ -1,6 +1,7 @@
 //! PXE endpoints: manage MAC→image mappings and serve assembled UKIs over
 //! HTTP (for debugging and UEFI HTTP-boot firmware).
 
+use super::{ApiError, blocking};
 use crate::pxe::{PxeError, PxeState};
 use axum::{
     Json, Router,
@@ -9,11 +10,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use goldboot::registry::protocol::{
-    ErrorResponse, PxeMappingEntry, PxeMappingListResponse, PxeMappingRequest,
-};
+use goldboot::registry::protocol::{PxeMappingEntry, PxeMappingListResponse, PxeMappingRequest};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Routes merged into the main router when PXE is enabled.
 pub fn router() -> Router {
@@ -23,19 +22,12 @@ pub fn router() -> Router {
         .route("/v1/pxe/{mac}/uki", get(uki))
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ErrorResponse {
-            message: message.into(),
-        }),
-    )
-        .into_response()
+fn parse_mac(mac: &str) -> Result<String, ApiError> {
+    crate::pxe::mapping::normalize_mac(mac).map_err(|e| ApiError::bad_request(e.to_string()))
 }
 
-fn parse_mac(mac: &str) -> Result<String, Response> {
-    crate::pxe::mapping::normalize_mac(mac)
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))
+fn no_mapping(mac: &str) -> ApiError {
+    ApiError::not_found(format!("no PXE mapping for {mac}"))
 }
 
 /// `GET /v1/pxe`
@@ -46,15 +38,16 @@ pub async fn list(state: Extension<Arc<PxeState>>) -> Json<PxeMappingListRespons
 }
 
 /// `GET /v1/pxe/:mac`
-pub async fn show(state: Extension<Arc<PxeState>>, Path(mac): Path<String>) -> Response {
-    let mac = match parse_mac(&mac) {
-        Ok(mac) => mac,
-        Err(resp) => return resp,
-    };
-    match state.mappings.get(&mac) {
-        Some(entry) => Json(entry).into_response(),
-        None => error(StatusCode::NOT_FOUND, format!("no PXE mapping for {mac}")),
-    }
+pub async fn show(
+    state: Extension<Arc<PxeState>>,
+    Path(mac): Path<String>,
+) -> Result<Json<PxeMappingEntry>, ApiError> {
+    let mac = parse_mac(&mac)?;
+    state
+        .mappings
+        .get(&mac)
+        .map(Json)
+        .ok_or_else(|| no_mapping(&mac))
 }
 
 /// `PUT /v1/pxe/:mac`
@@ -62,77 +55,65 @@ pub async fn put(
     state: Extension<Arc<PxeState>>,
     Path(mac): Path<String>,
     Json(req): Json<PxeMappingRequest>,
-) -> Response {
-    let mac = match parse_mac(&mac) {
-        Ok(mac) => mac,
-        Err(resp) => return resp,
-    };
+) -> Result<StatusCode, ApiError> {
+    let mac = parse_mac(&mac)?;
     let entry = PxeMappingEntry {
         mac: mac.clone(),
         name: req.name,
         tag: req.tag,
         cmdline: req.cmdline,
     };
-    match state.mappings.put(entry) {
-        Ok(created) => {
-            info!(event = "pxe.map", mac = %mac, "PXE mapping updated");
-            if created {
-                StatusCode::CREATED.into_response()
-            } else {
-                StatusCode::OK.into_response()
-            }
-        }
-        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
-    }
+    let created = state
+        .mappings
+        .put(entry)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    info!(event = "pxe.map", mac = %mac, "PXE mapping updated");
+    Ok(if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    })
 }
 
 /// `DELETE /v1/pxe/:mac`
-pub async fn delete(state: Extension<Arc<PxeState>>, Path(mac): Path<String>) -> Response {
-    let mac = match parse_mac(&mac) {
-        Ok(mac) => mac,
-        Err(resp) => return resp,
-    };
-    match state.mappings.remove(&mac) {
-        Ok(true) => {
-            info!(event = "pxe.unmap", mac = %mac, "PXE mapping removed");
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => error(StatusCode::NOT_FOUND, format!("no PXE mapping for {mac}")),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+pub async fn delete(
+    state: Extension<Arc<PxeState>>,
+    Path(mac): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let mac = parse_mac(&mac)?;
+    if !state.mappings.remove(&mac)? {
+        return Err(no_mapping(&mac));
     }
+    info!(event = "pxe.unmap", mac = %mac, "PXE mapping removed");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/pxe/:mac/uki` — the assembled UKI as an EFI binary.
-pub async fn uki(state: Extension<Arc<PxeState>>, Path(mac): Path<String>) -> Response {
-    let mac = match parse_mac(&mac) {
-        Ok(mac) => mac,
-        Err(resp) => return resp,
-    };
-
+pub async fn uki(
+    state: Extension<Arc<PxeState>>,
+    Path(mac): Path<String>,
+) -> Result<Response, ApiError> {
+    let mac = parse_mac(&mac)?;
     let state = state.0.clone();
-    let result = match tokio::task::spawn_blocking(move || state.uki_for_mac(&mac)).await {
-        Ok(result) => result,
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "task failed"),
-    };
+    let uki = blocking(move || {
+        state.uki_for_mac(&mac).map_err(|e| match e {
+            PxeError::NoMapping(_) | PxeError::ImageNotFound(_) => {
+                ApiError::not_found(e.to_string())
+            }
+            PxeError::Encrypted(_) | PxeError::NoNetboot(_) | PxeError::NoStub(_) => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+            }
+            PxeError::Internal(e) => e.into(),
+        })
+    })
+    .await?;
 
-    match result {
-        Ok(bytes) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/efi-image"),
-            )],
-            bytes.to_vec(),
-        )
-            .into_response(),
-        Err(e @ (PxeError::NoMapping(_) | PxeError::ImageNotFound(_))) => {
-            error(StatusCode::NOT_FOUND, e.to_string())
-        }
-        Err(e @ (PxeError::Encrypted(_) | PxeError::NoNetboot(_) | PxeError::NoStub(_))) => {
-            error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-        }
-        Err(PxeError::Internal(e)) => {
-            warn!(error = ?e, "UKI assembly failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-        }
-    }
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/efi-image"),
+        )],
+        uki,
+    )
+        .into_response())
 }

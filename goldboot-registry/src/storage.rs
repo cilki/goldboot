@@ -5,13 +5,17 @@
 //! filesystem path. This is the only barrier between an attacker-controlled
 //! path component and the host's filesystem.
 
-use anyhow::{Context, Result};
-use goldboot_image::validate_ref_segment as validate_component;
+use anyhow::{Context, Result, ensure};
+use goldboot_image::{ImageHandle, validate_ref_segment as validate_component};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+/// Uploads are received into `<data_dir>/<UPLOAD_PREFIX>*`.
+const UPLOAD_PREFIX: &str = ".upload-";
 
 #[derive(Clone)]
 pub struct Storage {
@@ -23,6 +27,18 @@ impl Storage {
         let data_dir = data_dir.into();
         fs::create_dir_all(&data_dir)
             .with_context(|| format!("create data_dir {}", data_dir.display()))?;
+
+        // Uploads that were cut off when the previous registry process died
+        for entry in fs::read_dir(&data_dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(UPLOAD_PREFIX)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
         Ok(Self { data_dir })
     }
 
@@ -34,29 +50,32 @@ impl Storage {
         Ok(self.data_dir.join(name).join(format!("{tag}.gb")))
     }
 
-    /// Atomically write a new image by streaming `body` into a sibling
-    /// temp file, then renaming it into place.
+    /// Store an uploaded image: stream `body` into a temp file, then rename
+    /// it into place if it's an image whose header carries `name` and `tag`.
+    /// An image carries its own identity, so one uploaded as something else
+    /// means the client is misconfigured.
     pub fn put(&self, name: &str, tag: &str, mut body: impl Read) -> Result<u64> {
         let final_path = self.image_path(name, tag)?;
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = final_path.with_extension("gb.partial");
-        let mut tmp_file = fs::File::create(&tmp_path)
-            .with_context(|| format!("create temp {}", tmp_path.display()))?;
-        let mut total = 0u64;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = body.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            tmp_file.write_all(&buf[..n])?;
-            total += n as u64;
-        }
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, &final_path)?;
+        // Removed again if anything below fails. The permissions are those
+        // of the images builds leave here.
+        let mut tmp = tempfile::Builder::new()
+            .prefix(UPLOAD_PREFIX)
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(&self.data_dir)?;
+        let total = std::io::copy(&mut body, &mut tmp)?;
+        tmp.as_file().sync_all()?;
+
+        let header = ImageHandle::open(tmp.path())
+            .context("not a goldboot image")?
+            .primary_header;
+        let (header_name, header_tag) = (header.name_str(), header.tag_str());
+        ensure!(
+            header_name == name && header_tag == tag,
+            "the image's header says it's {header_name}:{header_tag}, not {name}:{tag}"
+        );
+
+        fs::create_dir_all(final_path.parent().unwrap())?;
+        tmp.persist(&final_path)?;
         Ok(total)
     }
 
@@ -131,6 +150,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goldboot_image::test_support::build_synthetic_image;
     use tempfile::tempdir;
 
     #[test]
@@ -159,22 +179,41 @@ mod tests {
     }
 
     #[test]
-    fn put_and_open_round_trip() {
+    fn put_stores_images_under_their_own_name() {
         let dir = tempdir().unwrap();
         let s = Storage::new(dir.path()).unwrap();
-        let body = b"hello world".to_vec();
-        let len = s.put("img", "tag", body.as_slice()).unwrap();
+        // The fixture's header names it synthetic:test
+        let uploads = tempdir().unwrap();
+        let upload = uploads.path().join("image.gb");
+        build_synthetic_image(&upload, &[vec![7u8; 4096]], 4096, None, None).unwrap();
+        let body = fs::read(&upload).unwrap();
+
+        let len = s.put("synthetic", "test", body.as_slice()).unwrap();
         assert_eq!(len, body.len() as u64);
+        let path = s.image_path("synthetic", "test").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions(),
+            fs::metadata(&upload).unwrap().permissions()
+        );
+        assert_eq!(s.list().unwrap(), vec![("synthetic".into(), "test".into())]);
 
-        let path = s.image_path("img", "tag").unwrap();
-        let mut f = fs::File::open(&path).unwrap();
-        assert_eq!(f.metadata().unwrap().len(), len);
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).unwrap();
-        assert_eq!(buf, body);
+        // Refused uploads leave nothing behind
+        assert!(s.put("other", "test", body.as_slice()).is_err());
+        assert!(s.put("synthetic", "v2", body.as_slice()).is_err());
+        assert!(s.put("synthetic", "test", &b"hello world"[..]).is_err());
+        assert!(s.put("synthetic", "test", &body[..body.len() / 2]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
-        let listing = s.list().unwrap();
-        assert_eq!(listing, vec![("img".into(), "tag".into())]);
+    #[test]
+    fn new_removes_interrupted_uploads() {
+        let dir = tempdir().unwrap();
+        let partial = dir.path().join(".upload-abc");
+        fs::write(&partial, b"half").unwrap();
+        Storage::new(dir.path()).unwrap();
+        assert!(!partial.exists());
     }
 
     #[test]
