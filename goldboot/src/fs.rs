@@ -1,16 +1,13 @@
-use crate::gpt::ExtendedPartition;
+use crate::gpt::PartitionEntry;
 use anyhow::{Result, anyhow};
 use std::{
-    fs::OpenOptions,
-    io::Read,
-    os::unix::{fs::FileTypeExt, io::AsRawFd},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use tracing::{info, warn};
-
-/// `BLKGETSIZE64` — returns the size of a block device in bytes via ioctl.
-const BLKGETSIZE64: u64 = 0x80081272;
 
 /// Resolve the partition device path for `parent` at `index`. Linux's naming
 /// convention appends `p` between the parent name and the partition number
@@ -62,17 +59,6 @@ fn detect_filesystem(partition_path: &Path) -> Result<Option<Filesystem>> {
     }
 }
 
-/// Query the kernel's view of a block device's size in bytes via `BLKGETSIZE64`.
-pub fn blkgetsize64(path: &Path) -> Result<u64> {
-    let f = OpenOptions::new().read(true).open(path)?;
-    let mut size: u64 = 0;
-    let ret = unsafe { libc::ioctl(f.as_raw_fd(), BLKGETSIZE64, &mut size as *mut u64) };
-    if ret != 0 {
-        return Err(anyhow!("BLKGETSIZE64 ioctl failed on {}", path.display()));
-    }
-    Ok(size)
-}
-
 /// Refresh the kernel's per-partition size cache after the GPT entry was
 /// changed. `partprobe` (BLKRRPART) only works when no partition on the
 /// device is open — in our flow that's usually true, but we also run
@@ -98,14 +84,14 @@ fn refresh_partition_table(parent: &Path) {
     let _ = Command::new("udevadm").arg("settle").status();
 }
 
-/// After [`crate::gpt::extend_last_partition`] grew the GPT entry, refresh the
-/// kernel's view of the partition table and resize the filesystem inside the
-/// trailing partition to fill the new space.
+/// After [`crate::gpt::fit_to_disk`] grew the trailing partition's GPT entry
+/// to `extended`, refresh the kernel's view of the partition table and resize
+/// the filesystem inside the partition to fill the new space.
 ///
 /// Silently no-op when `parent` is not a block device (e.g. deploying to a
 /// regular file): there's no partition device node to address and no kernel
 /// state to refresh.
-pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Result<()> {
+pub fn resize_partition_fs(parent: &Path, extended: &PartitionEntry) -> Result<()> {
     if !is_block_device(parent) {
         info!(
             target = %parent.display(),
@@ -128,8 +114,8 @@ pub fn resize_partition_fs(parent: &Path, extended: &ExtendedPartition) -> Resul
     // size. Without this guard, a stale kernel size silently turns the resize
     // into a no-op (the filesystem is "already" the partition size as far as
     // the kernel knows), and the disk reboots with the same small FS.
-    let expected_size = (extended.new_last_lba - extended.first_lba + 1) * 512;
-    let kernel_size = blkgetsize64(&partition_path)?;
+    let expected_size = (extended.last_lba - extended.first_lba + 1) * 512;
+    let kernel_size = File::open(&partition_path)?.seek(SeekFrom::End(0))?;
     if kernel_size != expected_size {
         return Err(anyhow!(
             "Kernel partition size for {} is {} bytes but GPT says {} bytes; \

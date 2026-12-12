@@ -330,149 +330,94 @@ pub fn write_gpt<D: Write + Seek>(
     Ok(())
 }
 
-/// Read the primary GPT header from `dest`, construct the backup GPT header and
-/// partition entries, then write them to the correct location at the end of the
-/// disk.
+/// Fit the GPT of the disk at `path` to the disk's real size, after an image
+/// built for a smaller disk was written to it:
 ///
-/// `dest_size` is the byte size of the destination device or file, provided by
-/// the caller (avoids a platform-specific ioctl inside the image library).
+/// - the primary header's `AlternateLBA` and `LastUsableLBA` are set for the
+///   disk's real last LBA,
+/// - the backup header and its copy of the partition entries are written at
+///   the end of the disk (the image has them where its own disk ended),
+/// - the protective MBR is made to cover the whole disk, and
+/// - with `extend`, the trailing partition (the one with the highest
+///   `first_lba`) is grown up to `LastUsableLBA`.
 ///
-/// The backup GPT header is a copy of the primary with:
-/// - `MyLBA` set to the last LBA of the disk
-/// - `AlternateLBA` set to LBA 1 (the primary)
-/// - `PartitionEntryLBA` set to `MyLBA - 32` (32 sectors before the backup header)
-/// - `HeaderCRC32` recomputed (with the field zeroed while computing)
-///
-/// The backup partition entry array is an identical copy of the primary entries
-/// placed immediately before the backup header.
-pub fn fixup_backup_gpt(dest: &mut File, dest_size: u64) -> Result<()> {
-    let gpt = match read_gpt(dest)? {
-        Some(g) => g,
-        None => {
-            trace!("Skipping backup GPT fixup");
-            return Ok(());
-        }
+/// Returns the trailing partition as it is now, if it was grown, for
+/// [`crate::fs::resize_partition_fs`]. It's left alone when it already ends
+/// within 1 MiB of `LastUsableLBA`. A disk without a GPT is left alone too.
+pub fn fit_to_disk(path: &Path, extend: bool) -> Result<Option<PartitionEntry>> {
+    let mut dest = OpenOptions::new().read(true).write(true).open(path)?;
+    let Some(mut gpt) = read_gpt(&mut dest)? else {
+        trace!("No GPT to fit to the disk");
+        return Ok(None);
     };
 
-    let disk_last_lba = dest_size / 512 - 1;
+    // A block device's metadata has no length, but seeking finds its end
+    let disk_last_lba = dest.seek(SeekFrom::End(0))? / 512 - 1;
+    // The backup header takes the last LBA, and its entries the 32 before it
     let backup_entries_lba = disk_last_lba - 32;
-    // LastUsableLBA = disk_last_lba - 33 (backup header + 32 entry sectors)
     let last_usable_lba = disk_last_lba - 33;
 
-    // Fix the Protective MBR at LBA 0 so partition-table tools that read the
-    // PMBR (fdisk, parted) don't print a size-mismatch warning. The PMBR
-    // contains one MBR entry (offset 446) with type 0xEE covering LBAs 1 to
-    // disk_last_lba; only the sector count field (entry offset +12, 4 bytes,
-    // LE) needs updating to match the actual disk size.
-    fix_protective_mbr(dest, disk_last_lba)?;
-
-    // Update primary header to reflect actual disk geometry.
-    let mut primary_sector = gpt.header.raw_sector;
-    primary_sector[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
-    primary_sector[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    write_gpt_table(
-        dest,
-        gpt.header.my_lba,
-        gpt.header.part_entry_lba,
-        &mut primary_sector,
-        gpt.header.header_size,
-        &gpt.entries_raw,
-    )?;
-
-    // Build the backup header by mutating a copy of the primary.
-    let mut backup_sector = gpt.header.raw_sector;
-    // Swap MyLBA and AlternateLBA
-    backup_sector[24..32].copy_from_slice(&disk_last_lba.to_le_bytes());
-    backup_sector[32..40].copy_from_slice(&gpt.header.my_lba.to_le_bytes());
-    // LastUsableLBA
-    backup_sector[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    // PartitionEntryLBA → backup entries location
-    backup_sector[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
-    write_gpt_table(
-        dest,
-        disk_last_lba,
-        backup_entries_lba,
-        &mut backup_sector,
-        gpt.header.header_size,
-        &gpt.entries_raw,
-    )?;
-
-    debug!(disk_last_lba, backup_entries_lba, "Wrote backup GPT header");
-    Ok(())
-}
-
-/// Describes a partition whose `last_lba` was extended by
-/// [`extend_last_partition`].
-#[derive(Debug, Clone)]
-pub struct ExtendedPartition {
-    pub index: u32,
-    pub first_lba: u64,
-    pub new_last_lba: u64,
-    pub type_guid: Uuid,
-    pub unique_guid: Uuid,
-}
-
-/// Grow the trailing partition (the one with the highest `first_lba`) so its
-/// `last_lba` reaches `last_usable_lba`. Updates the primary GPT in-place;
-/// caller should follow up with [`fixup_backup_gpt`] to mirror to the backup.
-///
-/// Returns `Ok(None)` when there is no GPT, no used partitions, or the
-/// trailing partition is already within 1 MiB of `last_usable_lba` (no
-/// meaningful growth available).
-pub fn extend_last_partition(dest: &mut File, dest_size: u64) -> Result<Option<ExtendedPartition>> {
-    let gpt = match read_gpt(dest)? {
-        Some(g) => g,
-        None => return Ok(None),
-    };
-
-    let disk_last_lba = dest_size / 512 - 1;
-    let target_last_lba = disk_last_lba - 33;
-
-    let Some(target) = gpt.entries.iter().max_by_key(|e| e.first_lba).cloned() else {
-        return Ok(None);
-    };
-
-    // Skip if the partition is already within ~1 MiB (2048 sectors) of the end.
-    if target.last_lba + 2048 >= target_last_lba {
-        info!(
-            partition = target.index,
-            current_last_lba = target.last_lba,
-            target_last_lba,
-            "Skipping partition extension: already at end of disk"
-        );
-        return Ok(None);
+    let mut extended = None;
+    if extend && let Some(last) = gpt.entries.iter().max_by_key(|e| e.first_lba) {
+        if last.last_lba + 2048 >= last_usable_lba {
+            info!(
+                partition = last.index,
+                last_lba = last.last_lba,
+                last_usable_lba,
+                "Skipping partition extension: already at end of disk"
+            );
+        } else {
+            let offset = (last.index as usize - 1) * gpt.header.entry_size;
+            gpt.entries_raw[offset + 40..offset + 48]
+                .copy_from_slice(&last_usable_lba.to_le_bytes());
+            info!(
+                partition = last.index,
+                first_lba = last.first_lba,
+                last_lba = last_usable_lba,
+                "Extended trailing partition to end of disk"
+            );
+            extended = Some(PartitionEntry {
+                last_lba: last_usable_lba,
+                ..last.clone()
+            });
+        }
     }
 
-    // Mutate the entry inside entries_raw.
-    let mut entries_raw = gpt.entries_raw.clone();
-    let entry_offset = (target.index as usize - 1) * gpt.header.entry_size;
-    entries_raw[entry_offset + 40..entry_offset + 48]
-        .copy_from_slice(&target_last_lba.to_le_bytes());
+    fix_protective_mbr(&mut dest, disk_last_lba)?;
 
-    let mut primary_sector = gpt.header.raw_sector;
+    let mut primary = gpt.header.raw_sector;
+    // AlternateLBA and LastUsableLBA
+    primary[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
+    primary[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
     write_gpt_table(
-        dest,
+        &mut dest,
         gpt.header.my_lba,
         gpt.header.part_entry_lba,
-        &mut primary_sector,
+        &mut primary,
         gpt.header.header_size,
-        &entries_raw,
+        &gpt.entries_raw,
     )?;
 
-    info!(
-        partition = target.index,
-        first_lba = target.first_lba,
-        new_last_lba = target_last_lba,
-        "Extended trailing partition to end of disk"
-    );
+    // The backup header is the primary with MyLBA and AlternateLBA swapped,
+    // and PartitionEntryLBA pointing at its own copy of the entries
+    let mut backup = primary;
+    backup[24..32].copy_from_slice(&disk_last_lba.to_le_bytes());
+    backup[32..40].copy_from_slice(&gpt.header.my_lba.to_le_bytes());
+    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+    write_gpt_table(
+        &mut dest,
+        disk_last_lba,
+        backup_entries_lba,
+        &mut backup,
+        gpt.header.header_size,
+        &gpt.entries_raw,
+    )?;
+    debug!(disk_last_lba, backup_entries_lba, "Wrote backup GPT header");
 
-    Ok(Some(ExtendedPartition {
-        index: target.index,
-        first_lba: target.first_lba,
-        new_last_lba: target_last_lba,
-        type_guid: target.type_guid,
-        unique_guid: target.unique_guid,
-    }))
+    // The kernel is asked to re-read the partition table next, and would
+    // read a stale GPT if this hadn't reached the disk
+    dest.sync_all()?;
+    Ok(extended)
 }
 
 /// Update the Protective MBR's sector-count field at LBA 0 to reflect the
@@ -584,6 +529,108 @@ mod tests {
             &buf[disk_last_lba as usize * 512..disk_last_lba as usize * 512 + 8],
             b"EFI PART"
         );
+        Ok(())
+    }
+
+    /// A disk of `disk_size` bytes holding an image of a 16 MiB disk, whose
+    /// trailing partition ends at `last_lba`.
+    fn deployed_disk(last_lba: u64, disk_size: u64) -> Result<tempfile::NamedTempFile> {
+        let image_size: u64 = 16 * 1024 * 1024;
+        let mut entries = test_entries();
+        entries[1].last_lba = last_lba;
+        let mut image = Cursor::new(vec![0u8; image_size as usize]);
+        write_gpt(&mut image, image_size, &entries)?;
+
+        let mut disk = tempfile::NamedTempFile::new()?;
+        disk.write_all(image.get_ref())?;
+        disk.as_file().set_len(disk_size)?;
+        Ok(disk)
+    }
+
+    /// Check that the primary and backup GPT of `disk` are where a disk of
+    /// its size has them, agree, and carry valid checksums. Returns the
+    /// primary.
+    fn check_fitted(disk: &Path) -> Result<Gpt> {
+        let buf = std::fs::read(disk)?;
+        let disk_last_lba = buf.len() as u64 / 512 - 1;
+        let gpt = read_gpt(&mut Cursor::new(&buf))?.expect("no GPT");
+        assert_eq!(gpt.header.alternate_lba, disk_last_lba);
+        assert_eq!(gpt.header.last_usable_lba, disk_last_lba - 33);
+
+        let field =
+            |sector: &[u8], at: usize| u64::from_le_bytes(sector[at..at + 8].try_into().unwrap());
+        let backup = &buf[disk_last_lba as usize * 512..][..512];
+        assert_eq!(&backup[0..8], b"EFI PART");
+        assert_eq!(field(backup, 24), disk_last_lba, "MyLBA");
+        assert_eq!(field(backup, 32), 1, "AlternateLBA");
+        assert_eq!(field(backup, 48), disk_last_lba - 33, "LastUsableLBA");
+        assert_eq!(field(backup, 72), disk_last_lba - 32, "PartitionEntryLBA");
+        let backup_entries = &buf[(disk_last_lba - 32) as usize * 512..][..32 * 512];
+        assert_eq!(backup_entries, gpt.entries_raw);
+
+        for sector in [&gpt.header.raw_sector[..], backup] {
+            let mut header = sector[..gpt.header.header_size].to_vec();
+            let stored = u32::from_le_bytes(header[16..20].try_into().unwrap());
+            header[16..20].fill(0);
+            assert_eq!(crc32(&header), stored, "header CRC");
+            let entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
+            assert_eq!(crc32(&gpt.entries_raw), entries_crc, "entries CRC");
+        }
+
+        // The protective MBR covers the disk
+        let sectors = u32::from_le_bytes(buf[446 + 12..446 + 16].try_into().unwrap());
+        assert_eq!(sectors as u64, disk_last_lba);
+        Ok(gpt)
+    }
+
+    #[test]
+    fn fit_to_disk_moves_the_backup_gpt() -> Result<()> {
+        let disk = deployed_disk(8191, 64 * 1024 * 1024)?;
+        assert!(fit_to_disk(disk.path(), false)?.is_none());
+
+        let gpt = check_fitted(disk.path())?;
+        assert_eq!(gpt.entries[1].last_lba, 8191);
+        Ok(())
+    }
+
+    #[test]
+    fn fit_to_disk_extends_the_trailing_partition() -> Result<()> {
+        let disk_size: u64 = 64 * 1024 * 1024;
+        let last_usable_lba = disk_size / 512 - 34;
+        let disk = deployed_disk(8191, disk_size)?;
+        let extended = fit_to_disk(disk.path(), true)?.expect("nothing was extended");
+        assert_eq!(
+            (extended.index, extended.first_lba, extended.last_lba),
+            (2, 4096, last_usable_lba)
+        );
+
+        let gpt = check_fitted(disk.path())?;
+        assert_eq!(gpt.entries[0].last_lba, 4095);
+        assert_eq!(gpt.entries[1].last_lba, last_usable_lba);
+        assert_eq!(gpt.entries[1].name, "root");
+        Ok(())
+    }
+
+    #[test]
+    fn fit_to_disk_leaves_a_partition_at_the_end_alone() -> Result<()> {
+        // The trailing partition fills the image's disk, and the disk it was
+        // written to is less than 1 MiB larger
+        let last_lba = 16 * 1024 * 1024 / 512 - 34;
+        let disk = deployed_disk(last_lba, 16 * 1024 * 1024 + 512 * 1024)?;
+        assert!(fit_to_disk(disk.path(), true)?.is_none());
+
+        // The backup GPT still moves
+        let gpt = check_fitted(disk.path())?;
+        assert_eq!(gpt.entries[1].last_lba, last_lba);
+        Ok(())
+    }
+
+    #[test]
+    fn fit_to_disk_leaves_a_disk_without_a_gpt_alone() -> Result<()> {
+        let mut disk = tempfile::NamedTempFile::new()?;
+        disk.write_all(&[7u8; 1024 * 1024])?;
+        assert!(fit_to_disk(disk.path(), true)?.is_none());
+        assert!(std::fs::read(disk.path())? == [7u8; 1024 * 1024]);
         Ok(())
     }
 

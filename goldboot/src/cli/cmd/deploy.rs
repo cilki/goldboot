@@ -3,14 +3,14 @@ use byte_unit::{Byte, UnitType};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use goldboot_image::{DigestTable, ImageHandle, PrimaryHeader, ProtectedHeader};
-use std::{fs::OpenOptions, io::IsTerminal, path::Path, process::ExitCode};
+use std::{io::IsTerminal, path::Path, process::ExitCode};
 use tracing::info;
 
 use crate::{
     boot::register_deployed_boot_entry,
     cli::progress::{ClusterPass, cluster_progress},
-    fs::{blkgetsize64, is_block_device, resize_partition_fs},
-    gpt::{extend_last_partition, fixup_backup_gpt},
+    fs::{is_block_device, resize_partition_fs},
+    gpt::fit_to_disk,
 };
 
 use super::registry::RemoteImage;
@@ -149,31 +149,8 @@ pub fn run(
 
     source.write(output).context("Failed to write image")?;
 
-    let mut dest_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(output)
-        .context("Failed to reopen output for GPT fixup")?;
-    // The kernel's size for block devices, the file size otherwise
-    let dest_size = match blkgetsize64(output) {
-        Ok(size) if size > 0 => size,
-        _ => dest_file
-            .metadata()
-            .context("Failed to get output size for GPT fixup")?
-            .len(),
-    };
-    let extended = if extend_fs {
-        extend_last_partition(&mut dest_file, dest_size)
-            .context("Failed to extend trailing partition")?
-    } else {
-        None
-    };
-    fixup_backup_gpt(&mut dest_file, dest_size).context("Failed to fixup backup GPT")?;
-    dest_file
-        .sync_all()
-        .context("Failed to sync output to disk")?;
-    drop(dest_file);
-
+    let extended = fit_to_disk(output, extend_fs)
+        .context("Failed to fit the partition table to the output")?;
     if let Some(ext) = extended {
         resize_partition_fs(output, &ext).context("Failed to resize filesystem")?;
     }

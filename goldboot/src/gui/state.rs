@@ -1,5 +1,5 @@
 use crate::fs::resize_partition_fs;
-use crate::gpt::{extend_last_partition, fixup_backup_gpt};
+use crate::gpt::fit_to_disk;
 use crate::registry::Client;
 use crate::registry::protocol::RegistryImageEntry;
 use goldboot_image::ImageHandle;
@@ -259,29 +259,17 @@ impl Default for AppState {
     }
 }
 
-/// Post-write steps shared by the local and stream write paths: extend the
-/// trailing partition to fill the device, fix up the backup GPT, and resize
-/// the filesystem inside. Boot entries are left to the post-write dialog.
+/// Post-write steps shared by the local and stream write paths: fit the GPT
+/// to the device, extending the trailing partition to fill it, and resize the
+/// filesystem inside. Boot entries are left to the post-write dialog.
 ///
 /// `progress` is used to signal indeterminate-duration steps to the UI
 /// (currently just `expanding_fs` around the filesystem resize).
 fn post_write_hooks(
     device_path: &Path,
-    device_size: u64,
     progress: &Arc<Mutex<WriteProgress>>,
 ) -> anyhow::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(device_path)?;
-    let extended = extend_last_partition(&mut f, device_size)?;
-    fixup_backup_gpt(&mut f, device_size)?;
-    // Force the GPT writes to physical media before asking the kernel to
-    // re-read the partition table; otherwise partprobe can read a stale GPT
-    // and leave the per-partition size cache pointing at the pre-extend size.
-    f.sync_all()?;
-    drop(f);
-
+    let extended = fit_to_disk(device_path, true)?;
     if let Some(ext) = &extended {
         if let Ok(mut p) = progress.lock() {
             p.expanding_fs = true;
@@ -466,8 +454,7 @@ impl AppState {
         if !progress.finished || progress.verify_only {
             return None;
         }
-        let device = self.selected_device.as_ref()?;
-        Some(PathBuf::from(format!("/dev/{}", device.name)))
+        self.selected_device_path().ok()
     }
 
     /// Load the selected image and spawn a background thread that writes it to the selected
@@ -482,7 +469,7 @@ impl AppState {
     }
 
     fn start_local_write(&mut self, image_id: &str) -> Result<(), String> {
-        let device = self.selected_device_target()?;
+        let device = self.selected_device_path()?;
         let image = self.load_local_image(image_id)?;
         let progress = self.new_progress(image_geometry(&image));
         spawn_write(device, progress, move |device_path, record| {
@@ -494,7 +481,7 @@ impl AppState {
     /// Stream an image from the currently-logged-in registry directly to
     /// the selected target device. Used for UKI mode (no local staging).
     fn start_stream_write(&mut self, name: String, tag: String) -> Result<(), String> {
-        let device = self.selected_device_target()?;
+        let device = self.selected_device_path()?;
         let client = self
             .registry_client
             .clone()
@@ -520,7 +507,7 @@ impl AppState {
     /// rely on the per-block hash check already done during write.
     pub fn start_verify(&mut self) -> Result<(), String> {
         let image_id = self.selected_local_id()?;
-        let (device_path, _) = self.selected_device_target()?;
+        let device_path = self.selected_device_path()?;
         let image = self.load_local_image(&image_id)?;
         let progress = self
             .write_progress
@@ -543,7 +530,7 @@ impl AppState {
     /// Spawn a background thread that verifies the device against the image (without writing first).
     pub fn start_verify_only(&mut self) -> Result<(), String> {
         let image_id = self.selected_local_id()?;
-        let (device_path, _) = self.selected_device_target()?;
+        let device_path = self.selected_device_path()?;
         let image = self.load_local_image(&image_id)?;
         let progress = self.new_progress(image_geometry(&image));
         if let Ok(mut p) = progress.lock() {
@@ -565,13 +552,10 @@ impl AppState {
         }
     }
 
-    /// The selected device's path and size in bytes.
-    fn selected_device_target(&self) -> Result<(PathBuf, u64), String> {
+    /// The selected device's path.
+    fn selected_device_path(&self) -> Result<PathBuf, String> {
         let device = self.selected_device.as_ref().ok_or("No device selected")?;
-        Ok((
-            PathBuf::from(format!("/dev/{}", device.name)),
-            device.capacity,
-        ))
+        Ok(PathBuf::from(format!("/dev/{}", device.name)))
     }
 
     /// Open and load the local image with the given id.
@@ -604,14 +588,10 @@ fn image_geometry(image: &ImageHandle) -> (usize, u64) {
         .unwrap_or((0, 0))
 }
 
-/// On a background thread, run `write` to the device at `device_path`
-/// (of `device_size` bytes) and then [`post_write_hooks`], recording each
-/// cluster event in `progress`.
-fn spawn_write<W>(
-    (device_path, device_size): (PathBuf, u64),
-    progress: Arc<Mutex<WriteProgress>>,
-    write: W,
-) where
+/// On a background thread, run `write` to the device at `device_path` and
+/// then [`post_write_hooks`], recording each cluster event in `progress`.
+fn spawn_write<W>(device_path: PathBuf, progress: Arc<Mutex<WriteProgress>>, write: W)
+where
     W: FnOnce(&Path, &dyn Fn(usize, Option<bool>)) -> anyhow::Result<()> + Send + 'static,
 {
     std::thread::spawn(move || {
@@ -620,8 +600,8 @@ fn spawn_write<W>(
                 p.record_cluster(idx, state);
             }
         };
-        let result = write(&device_path, &record)
-            .and_then(|_| post_write_hooks(&device_path, device_size, &progress));
+        let result =
+            write(&device_path, &record).and_then(|_| post_write_hooks(&device_path, &progress));
 
         if let Ok(mut p) = progress.lock() {
             p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
