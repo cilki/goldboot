@@ -8,9 +8,8 @@ fn schema_cache_path() -> PathBuf {
 }
 
 /// Serve the LSP on stdio. The schema describing the OS config types comes
-/// from the registry, which owns those types. The "Encrypt secret" code action
-/// encrypts to `recipients`; the server itself never decrypts.
-pub fn run(registry: &super::RegistryArgs, recipients: Vec<String>) -> Result<ExitCode> {
+/// from the registry, which owns those types.
+pub fn run(registry: &super::RegistryArgs) -> Result<ExitCode> {
     let cache = schema_cache_path();
 
     // Diagnostics go to stderr because stdout carries the LSP protocol
@@ -34,6 +33,6 @@ pub fn run(registry: &super::RegistryArgs, recipients: Vec<String>) -> Result<Ex
     let rust_analyzer: roniker::RustAnalyzer =
         serde_json::from_str(&schema).context("The registry returned an invalid config schema")?;
 
-    tokio::runtime::Runtime::new()?.block_on(roniker::serve(rust_analyzer, true, recipients));
+    tokio::runtime::Runtime::new()?.block_on(roniker::serve(rust_analyzer, true));
     Ok(ExitCode::FAILURE)
 }

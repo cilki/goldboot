@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use std::{path::Path, process::ExitCode, time::Duration};
 use tracing::debug;
 
+// One argument per command-line option
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     path: &str,
     name: Option<String>,
@@ -14,6 +16,7 @@ pub fn run(
     hold: bool,
     clean: bool,
     detach: bool,
+    passphrase: &super::PassphraseArgs,
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
     let config_path = ConfigPath::from_dir(path)
@@ -29,7 +32,23 @@ pub fn run(
     goldboot_image::validate_ref_segment(&name)
         .map_err(|e| anyhow::anyhow!("Invalid image name '{name}': {e}"))?;
 
-    let context = archive_context(&config_path.context_dir())
+    // The registry reads secrets in plaintext, so the config is uploaded
+    // decrypted. The one on disk stays as it is.
+    let config = std::fs::read_to_string(config_path.path())
+        .with_context(|| format!("Failed to read {config_path}"))?;
+    let decrypted = match roniker::secret::has_encrypted(&config) {
+        true => Some(
+            roniker::secret::decrypt(&config, &passphrase.existing()?)
+                .with_context(|| format!("Failed to decrypt {config_path}"))?
+                .into_document(),
+        ),
+        false => None,
+    };
+    let replacement = decrypted
+        .as_ref()
+        .map(|decrypted| (config_path.path(), decrypted.as_bytes()));
+
+    let context = archive_context(&config_path.context_dir(), replacement)
         .context("Failed to archive the context directory")?;
     let client = registry.client().context("Bad registry address")?;
     let build = client
@@ -45,14 +64,21 @@ pub fn run(
 
 /// Pack a context directory into an uncompressed tar archive, skipping
 /// `.git`. Symlinks are followed so the registry receives real files.
-fn archive_context(dir: &Path) -> Result<Vec<u8>> {
+/// `replacement` is a file in the directory and the content archived in place
+/// of its own.
+fn archive_context(dir: &Path, replacement: Option<(&Path, &[u8])>) -> Result<Vec<u8>> {
     let mut archive = tar::Builder::new(Vec::new());
     archive.follow_symlinks(true);
-    append_dir(&mut archive, dir, Path::new(""))?;
+    append_dir(&mut archive, dir, Path::new(""), replacement)?;
     Ok(archive.into_inner()?)
 }
 
-fn append_dir(archive: &mut tar::Builder<Vec<u8>>, dir: &Path, prefix: &Path) -> Result<()> {
+fn append_dir(
+    archive: &mut tar::Builder<Vec<u8>>,
+    dir: &Path,
+    prefix: &Path,
+    replacement: Option<(&Path, &[u8])>,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         if entry.file_name() == ".git" {
@@ -61,7 +87,15 @@ fn append_dir(archive: &mut tar::Builder<Vec<u8>>, dir: &Path, prefix: &Path) ->
         let name = prefix.join(entry.file_name());
         // `is_dir` follows symlinks, so a symlinked directory is included
         if entry.path().is_dir() {
-            append_dir(archive, &entry.path(), &name)?;
+            append_dir(archive, &entry.path(), &name, replacement)?;
+        } else if let Some((_, content)) = replacement.filter(|(path, _)| *path == entry.path()) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, &name, content)
+                .with_context(|| format!("archive {}", entry.path().display()))?;
         } else {
             archive
                 .append_path_with_name(entry.path(), &name)
@@ -151,7 +185,7 @@ mod tests {
         std::fs::create_dir_all(src.path().join(".git"))?;
         std::fs::write(src.path().join(".git/HEAD"), "ref")?;
 
-        let bytes = archive_context(src.path())?;
+        let bytes = archive_context(src.path(), None)?;
 
         let dst = tempfile::tempdir()?;
         tar::Archive::new(bytes.as_slice()).unpack(dst.path())?;
@@ -164,6 +198,30 @@ mod tests {
             "nested"
         );
         assert!(!dst.path().join(".git").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_context_replaces_one_file() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let config = src.path().join("goldboot.ron");
+        std::fs::write(&config, "encrypted")?;
+        std::fs::create_dir_all(src.path().join("nested"))?;
+        std::fs::write(src.path().join("nested/goldboot.ron"), "nested")?;
+
+        let bytes = archive_context(src.path(), Some((&config, b"decrypted")))?;
+
+        let dst = tempfile::tempdir()?;
+        tar::Archive::new(bytes.as_slice()).unpack(dst.path())?;
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("goldboot.ron"))?,
+            "decrypted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("nested/goldboot.ron"))?,
+            "nested"
+        );
+        assert_eq!(std::fs::read_to_string(&config)?, "encrypted");
         Ok(())
     }
 }

@@ -416,16 +416,42 @@ language-servers = ["goldboot-lsp"]
 ### Secrets
 
 A field of type `Secret` (such as `value` in the `secrets` of a `Nix` element)
-holds an [age](https://age-encryption.org)-encrypted, armored value. Start the
-LSP with the public keys to encrypt to, and it offers an *Encrypt secret* fix
-for a plaintext you type there:
+holds a value that stays encrypted in the config file. Type it in as plaintext:
 
-```sh
-goldboot lsp --recipient age1... --recipient "ssh-ed25519 AAAA..."
+```ron
+secrets: [
+    NixSecret(path: "/var/lib/secrets/root", value: Plaintext("$6$...")),
+],
 ```
 
-The registry decrypts secrets when it builds, with the identity (an age
-identity file or an unencrypted SSH private key) given to it in the
-`RONIKER_IDENTITY` (the key itself) or `RONIKER_IDENTITY_FILE` (its path)
-environment variable. The value is a regular age file, so
-`age --decrypt -i key.txt` reads it too.
+Then open the config with `goldboot edit`, which is how secrets are encrypted
+and how encrypted ones are changed:
+
+```sh
+goldboot edit .
+```
+
+It opens the config in `$VISUAL` or `$EDITOR` with every secret in plaintext,
+and when the editor exits, saves it with every secret encrypted with a
+passphrase:
+
+```ron
+secrets: [
+    NixSecret(path: "/var/lib/secrets/root", value: Encrypted("YWdlLWVuY3J5cHRpb24ub3Jn...")),
+],
+```
+
+All of a config's secrets share one passphrase. `goldboot edit` asks for it,
+unless `--passphrase-file` names a file that holds it or `$GOLDBOOT_PASSPHRASE`
+is set, and asks for a new one the first time a config gets a secret. Secrets
+you didn't change keep their ciphertext, so only the ones you edited show up
+in a diff. The LSP warns about a secret that is still in plaintext.
+
+`goldboot build` takes the passphrase the same way, decrypts the config, and
+uploads it to the registry in plaintext: the registry never sees the
+passphrase, and the config on disk stays encrypted. Keep the connection to the
+registry on HTTPS. The registry keeps the uploaded config only for the
+duration of the build.
+
+A secret is a regular [age](https://age-encryption.org) file in base64, so
+`base64 -d | age --decrypt` reads one too.

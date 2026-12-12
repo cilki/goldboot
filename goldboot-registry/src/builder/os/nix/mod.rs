@@ -1,7 +1,7 @@
 use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::{Context, Result, bail};
 use goldboot_image::ImageArch;
-use roniker::secret::Identities;
+use roniker::Secret;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::{
@@ -18,7 +18,6 @@ use crate::{
             arch::Arch, iso::Iso, minimum_size::MinimumSize, partition_layout::PartitionLayout,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
-        secret::{self, Secret},
         steps::{PostStep, PreStep},
     },
     enter, screenshot, wait, wait_text_ocr, wait_text_serial,
@@ -120,12 +119,12 @@ pub struct Nix {
     pub partition_layout: PartitionLayout,
 
     /// Files installed into the image outside the Nix store, readable only by
-    /// root, from age-encrypted values that the registry decrypts. Reference
-    /// them from `configuration.nix` by path through the options that take a
-    /// file (`hashedPasswordFile`, `environmentFile`, ...), so no secret ends
-    /// up in the world-readable store and the same configuration works on a
-    /// machine where the files got there some other way (by hand, agenix,
-    /// sops-nix).
+    /// root, from secret values that `goldboot edit` keeps encrypted in this
+    /// file. Reference them from `configuration.nix` by path through the
+    /// options that take a file (`hashedPasswordFile`, `environmentFile`,
+    /// ...), so no secret ends up in the world-readable store and the same
+    /// configuration works on a machine where the files got there some other
+    /// way (by hand, agenix, sops-nix).
     #[serde(default)]
     pub secrets: Vec<NixSecret>,
 
@@ -168,17 +167,14 @@ impl BuildImage for Nix {
             ("public_key".to_string(), public_key),
         ]);
         let mut install_secrets = Vec::new();
-        if !self.secrets.is_empty() {
-            let identities = secret::identities()?;
-            for (i, nix_secret) in self.secrets.iter().enumerate() {
-                // Numbered names, since FAT can't hold every file name
-                let name = format!("secrets/{i}");
-                files.insert(name.clone(), nix_secret.load(&identities)?);
-                install_secrets.push(format!(
-                    "install -D -m 0400 -o root -g root /goldboot/{name} {}",
-                    shell_quote(&format!("/mnt{}", nix_secret.path.display()))
-                ));
-            }
+        for (i, nix_secret) in self.secrets.iter().enumerate() {
+            // Numbered names, since FAT can't hold every file name
+            let name = format!("secrets/{i}");
+            files.insert(name.clone(), nix_secret.load()?);
+            install_secrets.push(format!(
+                "install -D -m 0400 -o root -g root /goldboot/{name} {}",
+                shell_quote(&format!("/mnt{}", nix_secret.path.display()))
+            ));
         }
         let mut qemu = qemu_builder.drive_files(files)?.start()?;
 
@@ -264,19 +260,20 @@ impl Prompt for ConfigurationPath {
     }
 }
 
-/// A file to install into the image, from an age-encrypted value.
+/// A file to install into the image, from a secret value.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct NixSecret {
     /// Absolute path of the file in the installed system, outside `/nix`
     pub path: PathBuf,
 
-    /// The file's contents, encrypted to the registry's identity
+    /// The file's contents: `Plaintext("...")`, which `goldboot edit` turns
+    /// into `Encrypted("...")`
     pub value: Secret,
 }
 
 impl NixSecret {
-    /// Check the path and decrypt the value.
-    fn load(&self, identities: &Identities) -> Result<Vec<u8>> {
+    /// Check the path and return the file's contents.
+    fn load(&self) -> Result<Vec<u8>> {
         let path = self
             .path
             .to_str()
@@ -288,9 +285,7 @@ impl NixSecret {
         {
             bail!("Secret path {path:?} must be absolute, outside /nix, and without '..'");
         }
-        self.value
-            .decrypt(identities)
-            .with_context(|| format!("Failed to decrypt the secret for {path:?}"))
+        Ok(self.value.expose().clone().into_bytes())
     }
 }
 
@@ -308,28 +303,36 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::secret::tests::{SSH_KEY, encrypt};
 
     fn secret(path: &str, plaintext: &str) -> Result<NixSecret> {
         Ok(ron::from_str(&format!(
-            "NixSecret(path: {path:?}, value: Secret(r\"{}\"))",
-            encrypt(plaintext.as_bytes())
+            "NixSecret(path: {path:?}, value: Plaintext({plaintext:?}))"
         ))?)
     }
 
+    fn config(value: &str) -> Result<crate::builder::os::OsConfig> {
+        crate::builder::os::os_config_from_ron(&format!(
+            r#"Nix(
+                arch: Arch(Amd64),
+                minimum_size: MinimumSize("16G"),
+                configuration: ConfigurationPath("configuration.nix"),
+                partition_layout: Uefi,
+                secrets: [NixSecret(path: "/var/lib/secrets/root", value: {value})],
+            )"#
+        ))
+    }
+
     #[test]
-    fn secret_decrypts() -> Result<()> {
-        let identities = Identities::parse(SSH_KEY)?;
-        let value = secret("/var/lib/secrets/root", "$6$hash")?.load(&identities)?;
+    fn secret_loads() -> Result<()> {
+        let value = secret("/var/lib/secrets/root", "$6$hash")?.load()?;
         assert_eq!(value, b"$6$hash");
         Ok(())
     }
 
     #[test]
     fn secret_paths_are_checked() -> Result<()> {
-        let identities = Identities::parse(SSH_KEY)?;
         for path in ["relative", "/", "/nix/store/x", "/etc/../nix/x"] {
-            assert!(secret(path, "x")?.load(&identities).is_err(), "{path}");
+            assert!(secret(path, "x")?.load().is_err(), "{path}");
         }
         Ok(())
     }
@@ -340,42 +343,30 @@ mod tests {
         assert_eq!(shell_quote("/mnt/it's"), r"'/mnt/it'\''s'");
     }
 
+    /// The registry writes configs out (into the record that decides whether
+    /// checkpoints still apply, and into API responses), and that must never
+    /// take a secret with it.
     #[test]
-    fn secrets_parse_and_serialize_encrypted() -> Result<()> {
-        let config = crate::builder::os::os_config_from_ron(&format!(
-            r#"Nix(
-                arch: Arch(Amd64),
-                minimum_size: MinimumSize("16G"),
-                configuration: ConfigurationPath("configuration.nix"),
-                partition_layout: Uefi,
-                secrets: [
-                    NixSecret(path: "/var/lib/secrets/root", value: Secret(r"{}")),
-                ],
-            )"#,
-            encrypt(b"hunter2")
-        ))?;
+    fn secrets_are_not_serialized() -> Result<()> {
+        let config = config(r#"Plaintext("hunter2")"#)?;
         let ron = config.0.serialize_ron(&ron::ser::PrettyConfig::default())?;
         assert!(ron.contains("/var/lib/secrets/root"), "{ron}");
-        assert!(ron.contains("BEGIN AGE ENCRYPTED FILE"), "{ron}");
         assert!(!ron.contains("hunter2"), "{ron}");
+
+        let json = serde_json::to_string(&config)?;
+        assert!(json.contains("/var/lib/secrets/root"), "{json}");
+        assert!(!json.contains("hunter2"), "{json}");
         Ok(())
     }
 
+    /// The client decrypts a config before it uploads it, so an encrypted
+    /// secret that gets here is one the registry can do nothing with.
     #[test]
-    fn plaintext_secret_is_refused() {
-        let config = |value: &str| {
-            crate::builder::os::os_config_from_ron(&format!(
-                r#"Nix(
-                    arch: Arch(Amd64),
-                    minimum_size: MinimumSize("16G"),
-                    configuration: ConfigurationPath("configuration.nix"),
-                    partition_layout: Uefi,
-                    secrets: [NixSecret(path: "/var/lib/secrets/root", value: {value})],
-                )"#
-            ))
-        };
-        assert!(config(&format!("Secret(r\"{}\")", encrypt(b"hunter2"))).is_ok());
-        let err = config("Secret(\"hunter2\")").unwrap_err();
-        assert!(err.to_string().contains("age-encrypted"), "{err}");
+    fn encrypted_secret_is_refused() {
+        let err = config(r#"Encrypted("YWdlLWVuY3J5cHRpb24ub3JnL3YxCg==")"#).unwrap_err();
+        assert!(err.to_string().contains("secret is encrypted"), "{err}");
+
+        let err = config(r#""hunter2""#).unwrap_err();
+        assert!(!err.to_string().contains("hunter2"), "{err}");
     }
 }

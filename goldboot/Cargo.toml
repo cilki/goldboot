@@ -57,6 +57,7 @@ serde = { workspace = true }
 strum = { workspace = true }
 sysinfo = { version = "0.40.5", optional = true }
 tar = { version = "0.4.46", optional = true }
+tempfile = { version = "3.27.0", optional = true }
 tokio = { version = "1.54.1", features = ["full"], optional = true }
 tracing = { workspace = true }
 tungstenite = { version = "0.30", optional = true, default-features = false, features = [
@@ -97,6 +98,7 @@ cli = [
   "dep:roniker",
   "dep:sysinfo",
   "dep:tar",
+  "dep:tempfile",
   "dep:tokio",
 ]
 

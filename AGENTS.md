@@ -33,6 +33,25 @@ The OS types exist only in the registry crate. `goldboot init` and
 a prompt implemented on an OS or option type must go through the `Prompter` it
 is given (`builder/prompt.rs`) rather than touching the terminal.
 
+## Secrets
+
+A config field that holds a secret is declared as `roniker::Secret` (see
+`NixSecret` in `builder/os/nix`), written `Plaintext("...")` and kept in the
+file as `Encrypted("...")`, encrypted with a passphrase. Encryption only
+happens in the client:
+
+- `goldboot edit` (`goldboot/src/cli/cmd/edit.rs`) opens a config in the
+  user's editor with its secrets decrypted and saves it with all of them
+  encrypted.
+- `goldboot build` decrypts the config and uploads that in place of the file
+  on disk, so the registry only reads `Plaintext` secrets and never has the
+  passphrase.
+
+The passphrase comes from `--passphrase-file`, `$GOLDBOOT_PASSPHRASE` or a
+prompt (`cmd/passphrase.rs`). A `Secret` serializes as a placeholder, so
+secrets stay out of the checkpoint record and API responses, and a change to
+a secret alone doesn't discard checkpoints.
+
 ## Adding a new OS
 
 1. Create `goldboot-registry/src/builder/os/<name>/mod.rs`.

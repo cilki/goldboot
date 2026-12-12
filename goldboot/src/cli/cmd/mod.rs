@@ -3,14 +3,17 @@ use std::{path::PathBuf, process::ExitCode};
 pub mod build;
 pub mod deploy;
 pub mod drift;
+pub mod edit;
 pub mod image;
 pub mod init;
 pub mod install;
 pub mod iso;
 pub mod lsp;
+pub mod passphrase;
 pub mod registry;
 pub mod vm;
 
+pub use passphrase::PassphraseArgs;
 pub use registry::RegistryArgs;
 
 /// Run a command, printing the error that ends it, if any.
@@ -22,8 +25,19 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
             detach,
             tag,
             name,
+            passphrase,
             path,
-        } => build::run(&path, name, tag.as_deref(), hold, clean, detach, registry),
+        } => build::run(
+            &path,
+            name,
+            tag.as_deref(),
+            hold,
+            clean,
+            detach,
+            &passphrase,
+            registry,
+        ),
+        Commands::Edit { path, passphrase } => edit::run(&path, &passphrase),
         Commands::Vm { build, command } => vm::run(build, command, registry),
         Commands::Image { command } => image::run(command, registry),
         Commands::Iso { command } => iso::run(command, registry),
@@ -53,7 +67,7 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
             dryrun,
             takeover,
         } => install::run(&dest, &include, dryrun, takeover, registry),
-        Commands::Lsp { recipients } => lsp::run(registry, recipients),
+        Commands::Lsp => lsp::run(registry),
     };
     result.unwrap_or_else(|e| {
         eprintln!("{e:#}");
@@ -101,9 +115,24 @@ pub enum Commands {
         #[clap(long)]
         name: Option<String>,
 
+        #[clap(flatten)]
+        passphrase: PassphraseArgs,
+
         /// Context directory containing goldboot.ron or <name>.goldboot.ron
         #[clap(index = 1)]
         path: String,
+    },
+
+    /// Edit a config with its secrets decrypted. Opens it in $VISUAL or
+    /// $EDITOR, and saves it with every secret encrypted.
+    Edit {
+        #[clap(flatten)]
+        passphrase: PassphraseArgs,
+
+        /// Config file, or the directory containing goldboot.ron or
+        /// <name>.goldboot.ron
+        #[clap(index = 1, default_value = ".")]
+        path: PathBuf,
     },
 
     /// Inspect and drive the VM of a build
@@ -208,13 +237,7 @@ pub enum Commands {
     },
 
     /// Serve the goldboot LSP
-    Lsp {
-        /// age or SSH public key that the "Encrypt secret" code action
-        /// encrypts a plaintext `Secret` to. Repeat it for more recipients;
-        /// without one, the action isn't offered.
-        #[clap(long = "recipient")]
-        recipients: Vec<String>,
-    },
+    Lsp,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]

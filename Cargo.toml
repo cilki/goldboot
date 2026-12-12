@@ -2,12 +2,7 @@
 strip = true
 
 [workspace]
-members = [
-  "goldboot",
-  "goldboot-image",
-  "goldboot-macros",
-  "goldboot-registry",
-]
+members = ["goldboot", "goldboot-image", "goldboot-macros", "goldboot-registry"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -21,6 +16,4 @@ strum = { version = "0.28.0", features = ["derive"] }
 tracing = "0.1.44"
 zstd = "0.14.5"
 reqwest = "0.13.5"
-# From git until a release has `Secret` (the `secrets` feature) and the
-# recipients argument of `serve`, both on master after 0.5.0
-roniker = { git = "https://git.cilki.net/cilki/roniker.git", rev = "b48b4be7ba84104df20d6ec64b3fa6e75431c43c" }
+roniker = "0.6.0"
