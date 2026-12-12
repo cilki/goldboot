@@ -264,7 +264,7 @@ stdenvNoCC.mkDerivation {
   buildCommand = ''
     mkdir -p $out
     ukify build \
-      --linux=${kernel}/${stdenvNoCC.hostPlatform.linux-kernel.target} \
+      --linux=${kernel}/${kernel.target or stdenvNoCC.hostPlatform.linux-kernel.target} \
       --initrd=${initrd}/initrd \
       --os-release=@${osRelease} \
       --cmdline="quiet loglevel=0 rd.systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0" \
