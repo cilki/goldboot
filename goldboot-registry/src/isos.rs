@@ -11,6 +11,7 @@
 
 use crate::builder::sources::SourceCache;
 use crate::builds::unix_now;
+use crate::storage::{UPLOAD_PREFIX, list_tagged, remove_interrupted_uploads, remove_tagged};
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::{IsoEntry, IsoRef, validate_iso_segment};
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 use tracing::info;
-
-/// Prefix of the temporary files uploads are written to.
-const UPLOAD_PREFIX: &str = ".upload-";
 
 /// What `<tag>.iso.json` holds.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -68,22 +66,13 @@ impl IsoLibrary {
     pub fn new(data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join(".iso");
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        let library = Self { dir };
-
-        // Uploads that were cut off when the previous registry process died
-        for name_dir in library.name_dirs()? {
-            for entry in fs::read_dir(&name_dir)? {
-                let entry = entry?;
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(UPLOAD_PREFIX)
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                remove_interrupted_uploads(&entry.path())?;
             }
         }
-        Ok(library)
+        Ok(Self { dir })
     }
 
     /// The path of an ISO, whether or not it exists.
@@ -97,47 +86,15 @@ impl IsoLibrary {
         iso_path.with_extension("iso.json")
     }
 
-    fn name_dirs(&self) -> Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if entry.file_type()?.is_dir()
-                && name
-                    .to_str()
-                    .is_some_and(|n| validate_iso_segment(n).is_ok())
-            {
-                dirs.push(entry.path());
-            }
-        }
-        Ok(dirs)
-    }
-
     /// Every ISO in the library, without hashing any that have no record.
     pub fn list(&self) -> Result<Vec<IsoEntry>> {
         let mut out = Vec::new();
-        for name_dir in self.name_dirs()? {
-            let name = name_dir.file_name().unwrap().to_string_lossy().to_string();
-            for entry in fs::read_dir(&name_dir)? {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                let Some(tag) = file_name.to_str().and_then(|f| f.strip_suffix(".iso")) else {
-                    continue;
-                };
-                if !entry.file_type()?.is_file() || validate_iso_segment(tag).is_err() {
-                    continue;
-                }
-                let r = IsoRef {
-                    name: name.clone(),
-                    tag: tag.to_string(),
-                };
-                // It may have been deleted since the directory was read
-                if let Some(entry) = self.entry(&r, false)? {
-                    out.push(entry);
-                }
+        for (name, tag) in list_tagged(&self.dir, ".iso", |s| validate_iso_segment(s).is_ok())? {
+            // It may have been deleted since the directory was read
+            if let Some(entry) = self.entry(&IsoRef { name, tag }, false)? {
+                out.push(entry);
             }
         }
-        out.sort_by(|a, b| (&a.name, &a.tag).cmp(&(&b.name, &b.tag)));
         Ok(out)
     }
 
@@ -248,18 +205,7 @@ impl IsoLibrary {
     /// Delete an ISO. Returns false if there was no such ISO.
     pub fn delete(&self, r: &IsoRef) -> Result<bool> {
         let path = self.path(r)?;
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                let _ = fs::remove_file(Self::record_path(&path));
-                // Drop the name directory once its last tag is gone
-                if let Some(parent) = path.parent() {
-                    let _ = fs::remove_dir(parent);
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        remove_tagged(&path, &[Self::record_path(&path)])
     }
 
     /// The path of an ISO a build uses, after checking it against the

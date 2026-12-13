@@ -14,8 +14,76 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Uploads are received into `<data_dir>/<UPLOAD_PREFIX>*`.
-const UPLOAD_PREFIX: &str = ".upload-";
+/// Prefix of the temporary files uploads are received into, in the directory
+/// of the file they end up as.
+pub(crate) const UPLOAD_PREFIX: &str = ".upload-";
+
+/// Remove the uploads in `dir` that were cut off when the previous registry
+/// process died.
+pub(crate) fn remove_interrupted_uploads(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(UPLOAD_PREFIX)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Every `<dir>/<name>/<tag><suffix>` file whose name and tag pass `valid`,
+/// as sorted (name, tag) pairs.
+pub(crate) fn list_tagged(
+    dir: &Path,
+    suffix: &str,
+    valid: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for name_entry in fs::read_dir(dir)? {
+        let name_entry = name_entry?;
+        let name_os = name_entry.file_name();
+        let Some(name) = name_os.to_str().filter(|n| valid(n)) else {
+            continue;
+        };
+        if !name_entry.file_type()?.is_dir() {
+            continue;
+        }
+        for tag_entry in fs::read_dir(name_entry.path())? {
+            let tag_entry = tag_entry?;
+            let file_name = tag_entry.file_name();
+            let Some(tag) = file_name.to_str().and_then(|f| f.strip_suffix(suffix)) else {
+                continue;
+            };
+            if valid(tag) && tag_entry.file_type()?.is_file() {
+                out.push((name.to_string(), tag.to_string()));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Delete the tagged file at `path`, then `extra` files kept beside it, then
+/// its name directory once its last tag is gone. Returns false if there was
+/// no such file.
+pub(crate) fn remove_tagged(path: &Path, extra: &[PathBuf]) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            for extra in extra {
+                let _ = fs::remove_file(extra);
+            }
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -27,18 +95,7 @@ impl Storage {
         let data_dir = data_dir.into();
         fs::create_dir_all(&data_dir)
             .with_context(|| format!("create data_dir {}", data_dir.display()))?;
-
-        // Uploads that were cut off when the previous registry process died
-        for entry in fs::read_dir(&data_dir)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(UPLOAD_PREFIX)
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        remove_interrupted_uploads(&data_dir)?;
         Ok(Self { data_dir })
     }
 
@@ -93,56 +150,14 @@ impl Storage {
 
     /// Delete an image. Returns false if there was no such image.
     pub fn delete(&self, name: &str, tag: &str) -> Result<bool> {
-        let path = self.image_path(name, tag)?;
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                // Drop the name directory once its last tag is gone
-                if let Some(parent) = path.parent() {
-                    let _ = fs::remove_dir(parent);
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        remove_tagged(&self.image_path(name, tag)?, &[])
     }
 
     /// List every (name, tag) pair currently in the data directory.
     pub fn list(&self) -> Result<Vec<(String, String)>> {
-        let mut out = Vec::new();
-        if !self.data_dir.exists() {
-            return Ok(out);
-        }
-        for name_entry in fs::read_dir(&self.data_dir)? {
-            let name_entry = name_entry?;
-            if !name_entry.file_type()?.is_dir() {
-                continue;
-            }
-            let name_os = name_entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-            // Dot directories hold registry state (`.build`, `.iso`, `.pxe`)
-            if name.starts_with('.') || validate_component(name).is_err() {
-                continue;
-            }
-            for tag_entry in fs::read_dir(name_entry.path())? {
-                let tag_entry = tag_entry?;
-                if !tag_entry.file_type()?.is_file() {
-                    continue;
-                }
-                let fname_os = tag_entry.file_name();
-                let Some(fname) = fname_os.to_str() else {
-                    continue;
-                };
-                if let Some(tag) = fname.strip_suffix(".gb") {
-                    if validate_component(tag).is_ok() {
-                        out.push((name.to_string(), tag.to_string()));
-                    }
-                }
-            }
-        }
-        out.sort();
+        let mut out = list_tagged(&self.data_dir, ".gb", |s| validate_component(s).is_ok())?;
+        // Dot directories hold registry state (`.build`, `.iso`, `.pxe`)
+        out.retain(|(name, _)| !name.starts_with('.'));
         Ok(out)
     }
 }
