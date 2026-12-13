@@ -20,7 +20,7 @@ use crate::{
             arch::Arch, context_path::ContextPath, image_name::ImageName, iso::Iso,
             minimum_size::MinimumSize, partition_layout::PartitionLayout,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        qemu::{DriveBus, GuestConnection, OsCategory, QemuBuilder, serial_tty},
         sources::http_get,
         steps::{PostStep, PreStep},
     },
@@ -258,7 +258,7 @@ impl BuildImage for NixOs {
             // post-steps can connect after the VM reboots.
             .forward_ssh(22);
         files.insert("public_key".to_string(), qemu_builder.ssh_public_key()?);
-        let mut qemu = qemu_builder.drive_files(files)?.start()?;
+        let mut qemu = qemu_builder.files_on(DriveBus::Virtio, files)?.start()?;
 
         let mut install = vec![
             "mkdir /goldboot".to_string(),

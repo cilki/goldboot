@@ -990,20 +990,16 @@ impl QemuArgs {
                     .push(format!("usb-storage,bus={usb},drive={id},removable=on"));
             }
             DriveBus::Ide => bail!("QEMU can't attach an IDE hard disk read-only"),
-            DriveBus::Floppy => self.attach_floppy(path, true),
+            DriveBus::Floppy => {
+                // TODO dynamic f0
+                self.device.push("floppy,drive=f0".to_string());
+                self.blockdev.push(format!(
+                    "driver=file,node-name=f0,filename={},read-only=on",
+                    path.display()
+                ));
+            }
         }
         Ok(())
-    }
-
-    /// Put a raw image in the floppy drive.
-    pub fn attach_floppy(&mut self, path: &Path, read_only: bool) {
-        // TODO dynamic f0
-        self.device.push("floppy,drive=f0".to_string());
-        self.blockdev.push(format!(
-            "driver=file,node-name=f0,filename={},read-only={}",
-            path.display(),
-            if read_only { "on" } else { "off" }
-        ));
     }
 
     /// Attach a raw disk image as a USB drive the VM can write to, without
@@ -1217,15 +1213,20 @@ impl QemuBuilder {
         self
     }
 
-    /// Create a temporary FAT filesystem with the given contents and append it
-    /// to the invocation.
-    pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
-        self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
+    /// Attach a read-only FAT drive holding the given files on the given
+    /// bus. Paths may contain `/` to create directories. Every OS can read a
+    /// USB drive without extra drivers, and Windows Setup searches removable
+    /// drives for its answer file (`Autounattend.xml`).
+    pub fn files_on(mut self, bus: DriveBus, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+        let fs_path = match bus {
+            DriveBus::Floppy => self.floppy_image(files)?,
+            _ => self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?,
+        };
+        self.args.attach_read_only(&fs_path, bus)?;
         Ok(self)
     }
 
-    /// [`Self::drive_files`] with a volume label (padded with spaces), for
+    /// [`Self::files_on`] virtio with a volume label (padded with spaces), for
     /// guests that look for a drive by its label.
     pub fn labeled_drive_files(
         mut self,
@@ -1235,17 +1236,6 @@ impl QemuBuilder {
         let options = fatfs::FormatVolumeOptions::new().volume_label(label);
         let fs_path = self.sized_fat_image(files, options)?;
         self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
-        Ok(self)
-    }
-
-    /// Create a temporary FAT filesystem with the given contents and attach
-    /// it as a USB drive. Unlike a virtio drive, every OS can read it without
-    /// extra drivers, and Windows Setup searches removable drives for its
-    /// answer file (`Autounattend.xml`). Paths may contain `/` to create
-    /// directories.
-    pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
-        self.args.attach_read_only(&fs_path, DriveBus::UsbXhci)?;
         Ok(self)
     }
 
@@ -1287,6 +1277,8 @@ impl QemuBuilder {
             let mut file = root_dir.create_file(path)?;
             file.write_all(content)?;
         }
+        drop(root_dir);
+        fs.unmount()?;
 
         Ok(fs_path)
     }
@@ -1316,14 +1308,6 @@ impl QemuBuilder {
                 .fat_type(fatfs::FatType::Fat12)
                 .sectors_per_track(18),
         )
-    }
-
-    /// Create a temporary FAT filesystem with the given contents and append it
-    /// to the invocation.
-    pub fn floppy_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.floppy_image(files)?;
-        self.args.attach_floppy(&fs_path, false);
-        Ok(self)
     }
 
     /// Read the bytes of the SSH public key generated for this build. The
@@ -1387,8 +1371,7 @@ impl QemuBuilder {
             }
             DriveBus::Floppy => {
                 let files = crate::builder::agent::files(self.os_category, self.arch)?;
-                let path = self.floppy_image(files)?;
-                self.args.attach_read_only(&path, bus)?;
+                self = self.files_on(bus, files)?;
             }
             _ => {
                 let path = self.temp.join("agent.img");

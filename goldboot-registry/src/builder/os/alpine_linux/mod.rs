@@ -15,7 +15,7 @@ use crate::{
             luks::Luks, minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
             timezone::Timezone, unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        qemu::{DriveBus, GuestConnection, OsCategory, QemuBuilder, serial_tty},
         sources::http_get,
         ssh::SshConnection,
     },
@@ -269,7 +269,10 @@ impl BuildImage for AlpineLinux {
         // The config drive (/dev/vdb) carries the goldboot public key used
         // to reach the installed system over SSH.
         let mut qemu = qemu_builder
-            .drive_files(HashMap::from([("public_key".to_string(), public_key)]))?
+            .files_on(
+                DriveBus::Virtio,
+                HashMap::from([("public_key".to_string(), public_key)]),
+            )?
             .start()?;
 
         // Send boot command
