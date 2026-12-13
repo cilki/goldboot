@@ -26,8 +26,8 @@ use crate::{
         },
         os::BuildOutput,
         qemu::{
-            AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, WINDOWS_AGENT_READY,
-            WINDOWS_START_AGENT,
+            AGENT_PORT, Accel, DriveBus, GuestConnection, OsCategory, QemuBuilder,
+            WINDOWS_AGENT_READY, WINDOWS_START_AGENT,
         },
         unattend::*,
         vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,
@@ -499,10 +499,10 @@ impl WindowsInstall<'_> {
         }
         let mut qemu = qemu
             .with_iso(self.iso)?
-            .usb_files(HashMap::from([(
-                "Autounattend.xml".to_string(),
-                unattend.into_bytes(),
-            )]))?
+            .files_on(
+                DriveBus::UsbXhci,
+                HashMap::from([("Autounattend.xml".to_string(), unattend.into_bytes())]),
+            )?
             .prepare_agent()?;
         if self.tpm {
             qemu = qemu.enable_tpm()?;
