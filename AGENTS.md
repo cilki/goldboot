@@ -223,7 +223,10 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
 3. **Update the default variant** to the newest stable release.
 4. **Update the default ISO** — find the new ISO filename, URL, and sha256
    checksum from the upstream mirror and update the `#[default(Iso { ... })]` on
-   the `iso` field.
+   the `iso` field, or `default_iso()` where `iso` is optional (e.g. `debian`,
+   `ubuntu`, `alpine_linux`). There, a config that leaves out `iso` gets the
+   pinned ISO for the default release, and any other release's ISO is looked
+   up from upstream when the build starts.
 5. Run `cargo check` to confirm everything compiles.
 
 # TODO

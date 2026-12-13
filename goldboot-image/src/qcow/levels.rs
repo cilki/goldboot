@@ -82,9 +82,7 @@ impl L2Entry {
     /// Whether this entry refers to an allocated cluster with data.
     pub fn is_allocated(&self) -> bool {
         match &self.cluster_descriptor {
-            ClusterDescriptor::Standard(c) => {
-                c.host_cluster_offset != 0 || (c.all_zeroes && self.is_used)
-            }
+            ClusterDescriptor::Standard(c) => c.host_cluster_offset != 0 || c.all_zeroes,
             ClusterDescriptor::Compressed(_) => true,
         }
     }
@@ -99,7 +97,10 @@ impl L2Entry {
         let mut buf = Vec::with_capacity(cluster_size as usize);
         match &self.cluster_descriptor {
             ClusterDescriptor::Standard(cluster) => {
-                if cluster.all_zeroes && self.is_used {
+                // Whatever the host offset and the COPIED flag (`is_used`,
+                // clear when a snapshot shares the cluster): a host offset
+                // here is only a preallocation and holds stale data
+                if cluster.all_zeroes {
                     buf.resize(cluster_size as usize, 0);
                 } else if cluster.host_cluster_offset == 0 {
                     return Ok(None);
@@ -216,5 +217,61 @@ impl ClusterDescriptor {
         } else {
             Self::Standard(StandardClusterDescriptor::from_u64(x))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLUSTER_BITS: u32 = 16;
+    const CLUSTER_SIZE: u64 = 1 << CLUSTER_BITS;
+
+    /// A host file whose second cluster holds stale nonzero data.
+    fn host_file() -> Cursor<Vec<u8>> {
+        let mut file = vec![0u8; 2 * CLUSTER_SIZE as usize];
+        file[CLUSTER_SIZE as usize..].fill(0xaa);
+        Cursor::new(file)
+    }
+
+    #[test]
+    fn zero_clusters_read_as_zeros() -> Result<()> {
+        // Preallocated zero clusters, with and without COPIED: the latter is
+        // how one looks when a snapshot shares it
+        for copied in [0, 0x8000_0000_0000_0000] {
+            let entry = L2Entry::from_u64(copied | CLUSTER_SIZE | 1, CLUSTER_BITS);
+            assert!(entry.is_allocated());
+            let contents =
+                entry.read_contents(&mut host_file(), CLUSTER_SIZE, CompressionType::Zlib)?;
+            assert_eq!(
+                contents,
+                Some(vec![0u8; CLUSTER_SIZE as usize]),
+                "COPIED {copied:#x}"
+            );
+        }
+
+        // Unpreallocated zero cluster without COPIED
+        let entry = L2Entry::from_u64(1, CLUSTER_BITS);
+        assert!(entry.is_allocated());
+        let contents =
+            entry.read_contents(&mut host_file(), CLUSTER_SIZE, CompressionType::Zlib)?;
+        assert_eq!(contents, Some(vec![0u8; CLUSTER_SIZE as usize]));
+        Ok(())
+    }
+
+    #[test]
+    fn data_and_unallocated_clusters() -> Result<()> {
+        let entry = L2Entry::from_u64(CLUSTER_SIZE, CLUSTER_BITS);
+        let contents =
+            entry.read_contents(&mut host_file(), CLUSTER_SIZE, CompressionType::Zlib)?;
+        assert_eq!(contents, Some(vec![0xaa; CLUSTER_SIZE as usize]));
+
+        let entry = L2Entry::from_u64(0, CLUSTER_BITS);
+        assert!(!entry.is_allocated());
+        assert_eq!(
+            entry.read_contents(&mut host_file(), CLUSTER_SIZE, CompressionType::Zlib)?,
+            None
+        );
+        Ok(())
     }
 }

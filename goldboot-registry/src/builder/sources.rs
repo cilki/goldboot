@@ -75,19 +75,30 @@ impl SourceCache {
 
             // Try to download it
             let mut rs = reqwest::blocking::get(&url)?;
-            if rs.status().is_success() {
-                let mut file = File::create(&path)?;
-
-                info!(url, "Downloading install media");
-                let bytes = std::io::copy(&mut rs, &mut file)?;
-                info!(bytes, "Saved install media");
-            } else {
-                bail!("Failed to download");
+            if !rs.status().is_success() {
+                bail!("Failed to download {url}: {}", rs.status());
             }
+
+            // Into a file of its own until it's complete and verified, so an
+            // interrupted download (or another build downloading the same
+            // media) never leaves a partial file where the cache looks
+            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            info!(url, "Downloading install media");
+            let bytes = std::io::copy(&mut rs, &mut file)?;
+            info!(bytes, "Saved install media");
 
             if let Some(checksum) = checksum {
-                Self::verify_checksum(path.to_string_lossy().to_string(), checksum.as_str())?;
+                Self::verify_checksum(file.path().to_string_lossy().to_string(), &checksum)
+                    .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
             }
+            // Temporary files are private, unlike the rest of the cache
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+            file.persist(&path)?;
         }
 
         Ok(path.to_string_lossy().to_string())

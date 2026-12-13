@@ -69,11 +69,83 @@ pub struct AlpineLinux {
     /// LUKS disk encryption
     pub luks: Option<Luks>,
 
-    #[default(Iso {
+    /// Install media. Defaults to the ISO of `edition` from the latest point
+    /// release of `release`.
+    pub iso: Option<Iso>,
+}
+
+/// The ISO of the default edition and release.
+fn default_iso() -> Iso {
+    Iso {
         url: "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-standard-3.23.3-x86_64.iso".parse().unwrap(),
         checksum: Some("sha256:966d6bf4d4c79958d43abde84a3e5bbeb4f8c757c164a49d3ec8432be6d36f16".to_string()),
-    })]
-    pub iso: Iso,
+    }
+}
+
+impl AlpineLinux {
+    /// The install media: the configured ISO, or else the edition's ISO from
+    /// the release, looked up for any but the default.
+    fn iso(&self) -> Result<Iso> {
+        match &self.iso {
+            Some(iso) => Ok(iso.clone()),
+            None if matches!(self.edition, AlpineEdition::Standard)
+                && matches!(self.release, AlpineRelease::V3_23) =>
+            {
+                Ok(default_iso())
+            }
+            None => fetch_alpine_iso(self.release, self.edition),
+        }
+    }
+}
+
+/// Find the ISO of an edition from a release's latest point release.
+fn fetch_alpine_iso(release: AlpineRelease, edition: AlpineEdition) -> Result<Iso> {
+    let branch = match release {
+        AlpineRelease::V3_23 => "v3.23",
+        AlpineRelease::V3_22 => "v3.22",
+        AlpineRelease::V3_21 => "v3.21",
+        AlpineRelease::V3_20 => "v3.20",
+        AlpineRelease::V3_19 => "v3.19",
+        AlpineRelease::Edge => {
+            anyhow::bail!("Alpine edge has no release ISOs; give an `iso` to install it from")
+        }
+    };
+    let flavor = match edition {
+        AlpineEdition::Standard => "alpine-standard",
+        AlpineEdition::Extended => "alpine-extended",
+        AlpineEdition::Xen => "alpine-xen",
+        AlpineEdition::RaspberryPi => {
+            anyhow::bail!("The Raspberry Pi edition of Alpine has no ISO to install it from")
+        }
+    };
+    let directory = format!("https://dl-cdn.alpinelinux.org/alpine/{branch}/releases/x86_64");
+
+    let releases = reqwest::blocking::get(format!("{directory}/latest-releases.yaml"))?
+        .error_for_status()?
+        .text()?;
+    let Some((file, sha256)) = find_release_file(&releases, flavor) else {
+        anyhow::bail!("No {flavor} ISO listed in {directory}/latest-releases.yaml");
+    };
+    tracing::info!(file, "Using the latest Alpine point release");
+    Ok(Iso {
+        url: format!("{directory}/{file}").parse()?,
+        checksum: Some(format!("sha256:{sha256}")),
+    })
+}
+
+/// The file name and SHA256 of a flavor's ISO in `latest-releases.yaml`: a
+/// list of flat mappings, one per file of the release.
+fn find_release_file<'a>(releases: &'a str, flavor: &str) -> Option<(&'a str, &'a str)> {
+    releases.split("\n-").find_map(|entry| {
+        let field = |name: &str| {
+            entry.lines().find_map(|line| {
+                let (key, value) = line.trim().split_once(':')?;
+                (key == name).then(|| value.trim())
+            })
+        };
+        let file = field("file")?;
+        (field("flavor")? == flavor && file.ends_with(".iso")).then_some((file, field("sha256")?))
+    })
 }
 
 impl BuildImage for AlpineLinux {
@@ -86,7 +158,7 @@ impl BuildImage for AlpineLinux {
         }
 
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&self.iso()?)?
             // Forward the host SSH port to the installed system's sshd so
             // the post-install configuration can connect after the reboot.
             .forward_ssh(22);
@@ -249,3 +321,50 @@ pub enum AlpineRelease {
 }
 
 impl Prompt for AlpineRelease {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASES: &str = r#"---
+-
+  title: "Mini root filesystem"
+  desc: |
+    Minimal root filesystem.
+    For use in containers
+  branch: v3.21
+  flavor: alpine-minirootfs
+  file: alpine-minirootfs-3.21.10-x86_64.tar.gz
+  time: 09:27:25
+  sha256: d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
+-
+  title: "Standard"
+  desc: |
+    Alpine as it was intended.
+  branch: v3.21
+  flavor: alpine-standard
+  file: alpine-standard-3.21.10-x86_64.iso
+  time: 09:28:14
+  sha256: cd2b641ceccb5bc8e0d9a564c71a7befa2eb34784caf202a6d17f8c6372efa98
+"#;
+
+    #[test]
+    fn release_file_is_found_by_flavor() {
+        assert_eq!(
+            find_release_file(RELEASES, "alpine-standard"),
+            Some((
+                "alpine-standard-3.21.10-x86_64.iso",
+                "cd2b641ceccb5bc8e0d9a564c71a7befa2eb34784caf202a6d17f8c6372efa98"
+            ))
+        );
+        // Not an ISO
+        assert_eq!(find_release_file(RELEASES, "alpine-minirootfs"), None);
+        assert_eq!(find_release_file(RELEASES, "alpine-extended"), None);
+    }
+
+    #[test]
+    fn default_release_uses_the_pinned_iso() -> Result<()> {
+        assert_eq!(AlpineLinux::default().iso()?.url, default_iso().url);
+        Ok(())
+    }
+}

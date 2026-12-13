@@ -61,6 +61,7 @@ fn default_iso() -> Iso {
 /// Maintainer: cilki
 #[goldboot_macros::Os(architectures(Amd64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct ArchLinux {
     #[serde(default)]
     pub arch: Arch,
@@ -161,7 +162,9 @@ impl BuildImage for ArchLinux {
             .serve();
 
         // Send boot command
-        if !worker.has_checkpoint("boot") {
+        let mut ssh = if worker.has_checkpoint("boot") {
+            qemu.agent()?
+        } else {
             #[rustfmt::skip]
     		qemu.vnc.run(vec![
     			// Initial wait
@@ -171,10 +174,11 @@ impl BuildImage for ArchLinux {
     		])?;
 
             qemu.start_agent()?;
+            // Only once the agent answers, so a resumed build has it
+            let ssh = qemu.agent()?;
             qemu.checkpoint("boot")?;
-        }
-
-        let mut ssh = qemu.agent()?;
+            ssh
+        };
 
         if !worker.has_checkpoint("install") {
             // Run install script
@@ -193,8 +197,8 @@ impl BuildImage for ArchLinux {
             qemu.checkpoint("install")?;
         }
 
-        // Shutdown
-        qemu.shutdown(ssh, "poweroff")?;
+        // The install ran from the live ISO, whose free space isn't the image's
+        qemu.shutdown_live(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }

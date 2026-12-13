@@ -1,8 +1,9 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
+use tracing::info;
 use validator::Validate;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
-    enter, input, spacebar, tab, wait, wait_screen_rect,
+    enter, key, wait, wait_text_ocr,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -27,6 +28,7 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 /// Maintainer: cilki
 #[goldboot_macros::Os(architectures(Amd64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct PopOs {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
@@ -68,97 +70,123 @@ pub struct PopOs {
     #[serde(default)]
     pub ntp: Ntp,
 
-    #[default(Iso {
-        url: "https://iso.pop-os.org/24.04/amd64/generic/23/pop-os_24.04_amd64_generic_23.iso".parse().unwrap(),
-        checksum: Some("sha256:7eb7c1a21674d0bd7d51a95b159bea25df5f97da8f2f7cd32c58dfc17746f70d".to_string()),
-    })]
-    pub iso: Iso,
+    /// Install media. Defaults to the latest ISO of `release` and `edition`.
+    pub iso: Option<Iso>,
+}
+
+/// The latest ISO of the default release and edition.
+fn default_iso() -> Iso {
+    Iso {
+        url: "https://iso.pop-os.org/24.04/amd64/generic/29/pop-os_24.04_amd64_generic_29.iso"
+            .parse()
+            .unwrap(),
+        checksum: Some(
+            "sha256:49567ae95aedbfc0fd238893447df9b2dde3bc6eb7f28653257785a4a067d0b7".to_string(),
+        ),
+    }
+}
+
+impl PopOs {
+    /// The install media: the configured ISO, or else the latest one of the
+    /// release and edition, looked up for any but the default.
+    fn iso(&self) -> Result<Iso> {
+        match (&self.iso, self.release, self.edition) {
+            (Some(iso), _, _) => Ok(iso.clone()),
+            (None, PopOsRelease::V24_04, PopOsEdition::Generic) => Ok(default_iso()),
+            (None, release, edition) => fetch_pop_os_iso(release, edition),
+        }
+    }
+}
+
+/// A build of an ISO, as System76's build API describes it.
+#[derive(Deserialize)]
+struct PopOsBuild {
+    url: String,
+    sha_sum: String,
+}
+
+/// Find the latest ISO of a release and edition through System76's build API.
+fn fetch_pop_os_iso(release: PopOsRelease, edition: PopOsEdition) -> Result<Iso> {
+    let version = match release {
+        PopOsRelease::V24_04 => "24.04",
+        PopOsRelease::V22_04 => "22.04",
+    };
+    // 22.04 has no generic ISO; its "intel" one is for any non-NVIDIA graphics
+    let channel = match (release, edition) {
+        (PopOsRelease::V22_04, PopOsEdition::Generic) => "intel",
+        (_, PopOsEdition::Generic) => "generic",
+        (_, PopOsEdition::Nvidia) => "nvidia",
+    };
+    let build: PopOsBuild = serde_json::from_reader(
+        reqwest::blocking::get(format!(
+            "https://api.pop-os.org/builds/{version}/{channel}?arch=amd64"
+        ))?
+        .error_for_status()?,
+    )?;
+    info!(url = build.url, "Using the latest Pop!_OS ISO");
+    Ok(Iso {
+        url: build.url.parse()?,
+        checksum: Some(format!("sha256:{}", build.sha_sum)),
+    })
 }
 
 impl BuildImage for PopOs {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&self.iso()?)?
             .prepare_agent()?
             .start()?;
 
-        let root_password = self.root_password.plaintext();
-
-        // Send boot command — drives the Pop!_OS graphical installer via VNC
+        // The live session logs in to its desktop by itself. Once it's up
+        // (so it no longer takes over the screen), switch to a text console
+        // and log in as the live user, who needs no password for sudo.
         #[rustfmt::skip]
         qemu.vnc.run(vec![
-            // Wait for live environment to boot
-            wait!(120),
-            // Select language: English
-            enter!(),
-            // Select location: United States
-            enter!(),
-            // Select keyboard layout
-            enter!(),
-            enter!(),
-            // Select clean install
-            spacebar!(),
-            enter!(),
-            // Select disk (/dev/vda)
-            spacebar!(),
-            enter!(),
-            // Configure username
-            enter!(self.user.username),
-            // Configure password
-            input!(self.user.password),
-            tab!(),
-            enter!(self.user.password),
-            // Skip disk encryption
-            enter!(),
-            // Wait for installation
-            wait_screen_rect!("TODO", 100, 0, 1024, 200),
-            // Reboot
-            enter!(),
-            wait!(60),
-            // Login as primary user
-            enter!(self.user.password),
-            wait!(30),
-            // Open terminal and escalate to root
+            wait!(90),
+            key!("ctrl+alt+f3"),
+            wait_text_ocr!("login:"),
+            enter!("pop-os"),
+            wait_text_ocr!("pop-os@pop-os"),
             enter!("sudo -i"),
-            enter!(self.user.password),
-            // Set root password
-            enter!("passwd"),
-            enter!(root_password),
-            enter!(root_password),
-            // Set hostname
-            enter!(format!("hostnamectl set-hostname {}", self.hostname.0)),
-            // Set timezone
-            enter!(format!("timedatectl set-timezone {}", self.timezone.0)),
-            // Enable/disable NTP
-            enter!(format!("timedatectl set-ntp {}", self.ntp.0)),
+            wait_text_ocr!("root@pop-os"),
         ])?;
-
         qemu.start_agent()?;
-        let mut ssh = qemu.agent()?;
+        let mut agent = qemu.agent()?;
 
-        // Install extra packages
-        if let Some(packages) = &self.packages {
-            if !packages.0.is_empty() {
-                ssh.exec(&format!("apt install -y {}", packages.0.join(" ")))?;
-            }
+        let users: Vec<String> = self
+            .users
+            .iter()
+            .flat_map(|users| users.0.iter())
+            .map(|u| format!("{}:{}:{}", u.username, u.password, u8::from(u.sudo)))
+            .collect();
+        let packages = self
+            .packages
+            .as_ref()
+            .map(|p| p.0.join(" "))
+            .unwrap_or_default();
+        let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
+        let code = agent.upload_exec(
+            include_bytes!("install.sh"),
+            vec![
+                ("GB_HOSTNAME", &self.hostname.0),
+                ("GB_KEYBOARD", &self.locale.keyboard),
+                ("GB_LANG", &lang),
+                ("GB_TIMEZONE", &self.timezone.0),
+                ("GB_USERNAME", &self.user.username),
+                ("GB_PASSWORD", &self.user.password),
+                ("GB_ROOT_PASSWORD", &self.root_password.plaintext()),
+                ("GB_USERS", &users.join("\n")),
+                ("GB_PACKAGES", &packages),
+                ("GB_NTP", &self.ntp.0.to_string()),
+            ],
+        )?;
+        if code != 0 {
+            bail!("Installation failed (exit code {code})");
         }
 
-        // Create extra users
-        if let Some(users) = &self.users {
-            for user in &users.0 {
-                ssh.exec(&format!("useradd -m -s /bin/bash {}", user.username))?;
-                ssh.exec(&format!(
-                    "echo '{}:{}' | chpasswd",
-                    user.username, user.password
-                ))?;
-                if user.sudo {
-                    ssh.exec(&format!("usermod -aG sudo {}", user.username))?;
-                }
-            }
-        }
-
-        // Shutdown
-        qemu.shutdown(ssh, "poweroff")?;
+        // The install ran from the live session, whose free space isn't the
+        // image's
+        qemu.shutdown_live(agent, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }

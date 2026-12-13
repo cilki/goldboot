@@ -42,7 +42,8 @@ impl PassphraseArgs {
         }
         Ok(Password::with_theme(&super::init::theme())
             .with_prompt("Passphrase")
-            .interact()?)
+            .interact()
+            .map_err(Self::no_prompt)?)
     }
 
     /// A passphrase for a config that has no encrypted secrets yet. Nothing
@@ -54,6 +55,14 @@ impl PassphraseArgs {
         Ok(Password::with_theme(&super::init::theme())
             .with_prompt("New passphrase")
             .with_confirmation("Confirm passphrase", "Passphrases do not match")
-            .interact()?)
+            .interact()
+            .map_err(Self::no_prompt)?)
+    }
+
+    /// Explain a prompt that couldn't be shown, e.g. without a terminal.
+    fn no_prompt(error: dialoguer::Error) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Couldn't ask for the passphrase ({error}); pass --passphrase-file or set ${PASSPHRASE_VAR}"
+        )
     }
 }

@@ -445,12 +445,14 @@ pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String>
 /// Shell command that mounts the agent's drive at `/tmp/goldboot` on a Linux
 /// guest. The drive's name depends on its bus (`vd*` on virtio, `sd*` on USB
 /// and IDE, `hd*` on IDE with old kernels) and on the other drives, so this
-/// tries each disk and keeps the one with the given binary.
+/// tries each disk and keeps the one with the given binary. It runs in `sh`
+/// whatever the guest's shell is: some (zsh on the Arch ISO) fail the whole
+/// command on a pattern that matches no disk.
 fn mount_agent_drive(binary: &str) -> String {
     format!(
-        "for d in /dev/vd? /dev/sd? /dev/hd?; do \
+        "sh -c 'for d in /dev/vd? /dev/sd? /dev/hd?; do \
          mount -t vfat -o ro $d /tmp/goldboot 2>/dev/null && [ -e /tmp/goldboot/{binary} ] && break; \
-         umount /tmp/goldboot 2>/dev/null; done"
+         umount /tmp/goldboot 2>/dev/null; done'"
     )
 }
 
@@ -544,8 +546,15 @@ impl QemuProcess {
     /// Shut the guest down through the agent or SSH: wipe its free space,
     /// take the final screenshot (unless `screenshot!()` already did), send
     /// the shutdown command, and wait for QEMU to exit.
-    pub fn shutdown(mut self, mut guest: impl GuestConnection, command: &str) -> Result<()> {
+    pub fn shutdown(self, mut guest: impl GuestConnection, command: &str) -> Result<()> {
         guest.wipe_free()?;
+        self.shutdown_live(guest, command)
+    }
+
+    /// [`Self::shutdown`] without wiping free space, for a guest still
+    /// running from its install media: its free space is that of the live
+    /// system (often in RAM), not the image's.
+    pub fn shutdown_live(mut self, guest: impl GuestConnection, command: &str) -> Result<()> {
         self.fallback_screenshot();
         guest.send_shutdown(command)?;
         self.shutdown_wait()
@@ -613,8 +622,11 @@ impl QemuArgs {
                 Some(String::from("nvme,drive=disk0,serial=goldboot")),
             ),
         };
+        // The zeros that wipe free space (and the guest's discards) leave
+        // clusters unallocated or marked as zeros rather than writing them, so
+        // the disk only takes the space of what the guest stores
         let mut drive = vec![format!(
-            "file={},if={disk_interface},cache=writeback,discard=ignore,format=qcow2",
+            "file={},if={disk_interface},cache=writeback,discard=unmap,detect-zeroes=unmap,format=qcow2",
             hardware.disk.display(),
         )];
 

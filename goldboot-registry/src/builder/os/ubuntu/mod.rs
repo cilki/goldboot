@@ -3,8 +3,8 @@ use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use std::io::{BufRead, BufReader};
 use strum::{Display, EnumIter, IntoEnumIterator};
+use tracing::info;
 use validator::Validate;
 
 use crate::{
@@ -16,9 +16,9 @@ use crate::{
             ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
-    input, key, screenshot, wait_text_ocr, wait_text_serial,
+    enter, input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -31,6 +31,7 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 /// Maintainer: cilki
 #[goldboot_macros::Os(architectures(Amd64, Arm64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct Ubuntu {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
@@ -67,11 +68,21 @@ pub struct Ubuntu {
     #[serde(default)]
     pub ntp: Ntp,
 
-    #[default(Iso {
-        url: "https://releases.ubuntu.com/noble/ubuntu-24.04.5-live-server-amd64.iso".parse().unwrap(),
-        checksum: Some("sha256:97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8".to_string()),
-    })]
-    pub iso: Iso,
+    /// Install media. Defaults to the live server ISO of `release` for
+    /// `arch`.
+    pub iso: Option<Iso>,
+}
+
+/// The live server ISO of the default release and architecture.
+fn default_iso() -> Iso {
+    Iso {
+        url: "https://releases.ubuntu.com/resolute/ubuntu-26.04.1-live-server-amd64.iso"
+            .parse()
+            .unwrap(),
+        checksum: Some(
+            "sha256:cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927".to_string(),
+        ),
+    }
 }
 
 /// What the installer writes to the serial console once it's done, right
@@ -79,6 +90,20 @@ pub struct Ubuntu {
 const INSTALL_DONE: &str = "goldboot: ubuntu installed";
 
 impl Ubuntu {
+    /// The install media: the configured ISO, or else the live server ISO of
+    /// the release for the architecture, looked up for any but the default.
+    fn iso(&self) -> Result<Iso> {
+        match &self.iso {
+            Some(iso) => Ok(iso.clone()),
+            None if matches!(self.release, UbuntuRelease::V26_04)
+                && self.arch.0 == ImageArch::Amd64 =>
+            {
+                Ok(default_iso())
+            }
+            None => fetch_ubuntu_iso(self.release, self.arch.0),
+        }
+    }
+
     /// Generate the autoinstall document (cloud-init user-data for the
     /// installer). `public_key` is authorized for root, so the build can
     /// reach the installed system over SSH.
@@ -191,7 +216,7 @@ impl BuildImage for Ubuntu {
         // The installed system's own sshd is reached with the goldboot key,
         // which the autoinstall authorizes for root
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&self.iso()?)?
             .forward_ssh(22);
         let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
         let mut qemu = qemu_builder.start()?;
@@ -208,21 +233,21 @@ impl BuildImage for Ubuntu {
         qemu.vnc.run(vec![
             // The installer's GRUB menu, whose entries OCR reads unreliably
             wait_text_ocr!("GRUB"),
-            // Edit its first entry: the kernel command line is the fourth
-            // line, after `setparams`, a blank line, and `set gfxpayload`.
-            // It ends with the `---` that separates the installer's
-            // arguments from the installed system's.
+            // Edit its first entry: its `linux` command is the fourth line,
+            // after `setparams`, a blank line, and `set gfxpayload`. Rather
+            // than edit that line, whose spacing differs between releases,
+            // add a `linux` command after it, which replaces the kernel it
+            // loads. Arguments after `---` go to the installed system, so
+            // ours go before it.
             input!("e"),
             wait_text_ocr!("setpar"),
             key!("down"),
             key!("down"),
             key!("down"),
             key!("end"),
-            key!("left"),
-            key!("left"),
-            key!("left"),
+            enter!(),
             input!(format!(
-                "autoinstall 'ds=nocloud;s=http://{}:{}/' ",
+                "linux /casper/vmlinuz autoinstall 'ds=nocloud;s=http://{}:{}/' ---",
                 http.address, http.port
             )),
             key!("ctrl+x"),
@@ -231,9 +256,12 @@ impl BuildImage for Ubuntu {
             wait_text_serial!(INSTALL_DONE),
         ])?;
 
-        let ssh = qemu.ssh("root")?;
+        let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
+
+        // The build's key must not stay authorized in the image
+        ssh.run("rm -f /root/.ssh/authorized_keys")?;
         qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
@@ -241,12 +269,15 @@ impl BuildImage for Ubuntu {
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Display, Default)]
 pub enum UbuntuRelease {
+    /// 26.04 LTS (Resolute Raccoon)
+    #[serde(rename = "26.04")]
+    #[default]
+    V26_04,
     /// 25.10 (Questing Quokka) — interim
     #[serde(rename = "25.10")]
     V25_10,
     /// 24.04 LTS (Noble Numbat)
     #[serde(rename = "24.04")]
-    #[default]
     V24_04,
     /// 22.04 LTS (Jammy Jellyfish)
     #[serde(rename = "22.04")]
@@ -256,6 +287,7 @@ pub enum UbuntuRelease {
 impl UbuntuRelease {
     pub fn codename(&self) -> &'static str {
         match self {
+            UbuntuRelease::V26_04 => "resolute",
             UbuntuRelease::V25_10 => "questing",
             UbuntuRelease::V24_04 => "noble",
             UbuntuRelease::V22_04 => "jammy",
@@ -271,40 +303,86 @@ impl Prompt for UbuntuRelease {
     }
 }
 
-/// Fetch live-server ISO info for a given release and arch.
+/// Find the live server ISO of a release's latest point release for an
+/// architecture.
 pub fn fetch_ubuntu_iso(release: UbuntuRelease, arch: ImageArch) -> Result<Iso> {
-    let arch_str = match arch {
-        ImageArch::Amd64 => "amd64",
-        ImageArch::Arm64 => "arm64",
+    let codename = release.codename();
+    // Only amd64 is on the main mirror
+    let (directory, arch_str) = match arch {
+        ImageArch::Amd64 => (format!("https://releases.ubuntu.com/{codename}"), "amd64"),
+        ImageArch::Arm64 => (
+            format!("https://cdimage.ubuntu.com/releases/{codename}/release"),
+            "arm64",
+        ),
         _ => bail!("Unsupported architecture"),
     };
-    let codename = release.codename();
 
-    let rs = reqwest::blocking::get(format!("https://releases.ubuntu.com/{codename}/SHA256SUMS"))?;
-    if rs.status().is_success() {
-        for line in BufReader::new(rs).lines().map_while(Result::ok) {
-            if line.contains("live-server") && line.contains(arch_str) && line.ends_with(".iso") {
-                let split: Vec<&str> = line.split_whitespace().collect();
-                if let [hash, filename] = split[..] {
-                    // SHA256SUMS uses " *filename" format — strip leading '*'
-                    let filename = filename.trim_start_matches('*');
-                    return Ok(Iso {
-                        url: format!("https://releases.ubuntu.com/{codename}/{filename}")
-                            .parse()
-                            .unwrap(),
-                        checksum: Some(format!("sha256:{hash}")),
-                    });
-                }
-            }
+    let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
+        .error_for_status()?
+        .text()?;
+    match find_live_server(&sums, arch_str) {
+        Some((hash, filename)) => {
+            info!(%release, filename, "Using the latest Ubuntu point release");
+            Ok(Iso {
+                url: format!("{directory}/{filename}").parse()?,
+                checksum: Some(format!("sha256:{hash}")),
+            })
         }
+        None => bail!("No live server ISO for {arch_str} listed in {directory}/SHA256SUMS"),
     }
-    bail!("Failed to fetch Ubuntu ISO info for {codename}/{arch_str}");
+}
+
+/// The hash and file name of the newest point release's live server ISO for
+/// an architecture in a `SHA256SUMS`, which lists every point release.
+fn find_live_server<'a>(sums: &'a str, arch: &str) -> Option<(&'a str, &'a str)> {
+    let suffix = format!("-live-server-{arch}.iso");
+    sums.lines()
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .map(|(hash, filename)| (hash, filename.trim().trim_start_matches('*')))
+        .filter(|(_, filename)| filename.ends_with(&suffix))
+        .max_by_key(|(_, filename)| point_release(filename))
+}
+
+/// The version numbers in an ISO's name, e.g. `[24, 4, 5]`.
+fn point_release(filename: &str) -> Vec<u32> {
+    filename
+        .split('-')
+        .nth(1)
+        .unwrap_or_default()
+        .split('.')
+        .filter_map(|n| n.parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::builder::options::unix_users::UnixUser;
+
+    #[test]
+    fn newest_point_release_is_found() {
+        let sums = "\
+c3514bf0056180d09376462a7a1b4f213c1d6e8ea67fae5c25099c6fd3d8274b *ubuntu-24.04.3-live-server-amd64.iso
+dba22b48348731494e4ce3925c1b1f458c62375c3f12419fc5e144542f765756 *ubuntu-24.04.10-live-server-arm64+largemem.iso
+97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8 *ubuntu-24.04.5-live-server-amd64.iso
+2ee2163c9b901ff5926400e80759088ff3b879982a3956c02100495b489fd555 *ubuntu-24.04.10-live-server-arm64.iso
+e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-live-server-amd64.iso
+";
+        assert_eq!(
+            find_live_server(sums, "amd64").map(|(_, f)| f),
+            Some("ubuntu-24.04.5-live-server-amd64.iso")
+        );
+        assert_eq!(
+            find_live_server(sums, "arm64").map(|(_, f)| f),
+            Some("ubuntu-24.04.10-live-server-arm64.iso")
+        );
+    }
+
+    #[test]
+    fn default_release_uses_the_pinned_iso() -> Result<()> {
+        assert_eq!(Ubuntu::default().iso()?.url, default_iso().url);
+        Ok(())
+    }
 
     fn autoinstall(ubuntu: &Ubuntu) -> serde_yaml_ng::Value {
         let document = ubuntu.generate_autoinstall("ssh-ed25519 AAAA key");

@@ -1,8 +1,9 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
+use tracing::warn;
 use validator::Validate;
 
 use crate::{
@@ -14,19 +15,23 @@ use crate::{
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
-    enter, wait, wait_screen_rect,
+    enter, key, wait_text_ocr,
 };
 
 use super::{BuildImage, BuildOutput};
 use crate::builder::prompt::{Prompt, Prompter, select_from};
 
-/// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images.
+/// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images: a frugal
+/// install, which loads the system into RAM at every boot along with the
+/// extensions in its `tce` directory.
 ///
-/// Uses the `CorePure64` edition by default (headless, ~26 MB ISO).
-/// Installation is performed via `tc-install` over VNC.
+/// Both editions install from the TinyCorePure64 ISO, the only one that boots
+/// on UEFI firmware. The `CorePure64` edition leaves out its X/GUI extensions.
 #[goldboot_macros::Os(architectures(Amd64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct TinyCore {
+    #[default(MinimumSize("2G".to_string()))]
     pub minimum_size: MinimumSize,
 
     /// Virtual CPUs of the VM that builds the image
@@ -50,90 +55,111 @@ pub struct TinyCore {
     /// Packages (tce extensions) to install
     pub packages: Option<Packages>,
 
-    #[default(Iso {
-        url: "http://www.tinycorelinux.net/17.x/x86_64/release/CorePure64-17.0.iso".parse().unwrap(),
-        checksum: None,
-    })]
-    pub iso: Iso,
+    /// Install media: a TinyCorePure64 ISO. Defaults to the one of `release`.
+    pub iso: Option<Iso>,
+}
+
+/// The ISO of the default release.
+fn default_iso() -> Iso {
+    Iso {
+        url: "http://www.tinycorelinux.net/17.x/x86_64/release/TinyCorePure64-17.1.iso"
+            .parse()
+            .unwrap(),
+        checksum: Some(
+            "sha256:5efd0a01e7014e4986738ea4e73348e3f5a71848079dbdad1c9b95c1ac3a3114".to_string(),
+        ),
+    }
+}
+
+impl TinyCore {
+    /// The install media: the configured ISO, or else the release's.
+    fn iso(&self) -> Result<Iso> {
+        let version = match (&self.iso, self.release) {
+            (Some(iso), _) => return Ok(iso.clone()),
+            (None, TinyCoreRelease::V17_1) => return Ok(default_iso()),
+            (None, TinyCoreRelease::V17_0) => "17.0",
+        };
+        // Superseded releases move to the archive, which only has MD5 sums
+        warn!(
+            version,
+            "Tiny Core publishes no SHA checksum for this release's ISO"
+        );
+        Ok(Iso {
+            url: format!(
+                "http://www.tinycorelinux.net/17.x/x86_64/archive/{version}/TinyCorePure64-{version}.iso"
+            )
+            .parse()?,
+            checksum: None,
+        })
+    }
 }
 
 impl BuildImage for TinyCore {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&self.iso()?)?
             .prepare_agent()?
             .start()?;
 
-        // tc-install arguments:
-        //   -f : frugal install (recommended for disk installs)
-        //   -z : install to whole disk (no separate boot partition prompt)
-        //   -d /dev/vda : target disk
-        //   -s <size>   : swap size in MB (0 = no swap)
-        //   -b          : install bootloader
-        //   -r          : remaster (copy current running extensions)
         #[rustfmt::skip]
         qemu.vnc.run(vec![
-            // Wait for boot to complete
-            wait!(30),
-            // Run tc-install for a frugal sys install onto /dev/vda
-            enter!("sudo tc-install -f -z -d /dev/vda -s 0 -b"),
-            // tc-install prompts: confirm install
-            wait_screen_rect!("tc_install_confirm", 0, 0, 1024, 768),
-            enter!("y"),
-            // Wait for install to finish and reboot prompt
-            wait_screen_rect!("tc_install_done", 0, 0, 1024, 768),
-            enter!("sudo reboot"),
+            // The ISO's GRUB menu (tc, tcw, core, corew) waits for a choice.
+            // The install needs no GUI, so boot the command line one. OCR
+            // misreads the entries, but not the help below them
+            wait_text_ocr!("highlighted"),
+            key!("down"),
+            key!("down"),
+            enter!(),
+            // The live system logs in as tc
+            wait_text_ocr!("tc.box"),
+            enter!("sudo -s"),
         ])?;
 
-        // TODO start the agent (as root) once the installed system is up;
-        // nothing starts it yet
-        let mut ssh = qemu.agent()?;
+        qemu.start_agent()?;
+        let mut agent = qemu.agent()?;
 
-        // Set root password
-        ssh.exec(&format!(
-            "echo 'root:{}' | sudo chpasswd",
-            self.root_password.plaintext()
-        ))?;
-
-        // Set hostname
-        ssh.exec(&format!(
-            "echo '{}' | sudo tee /etc/hostname",
-            self.hostname.0
-        ))?;
-
-        // Install tce extensions
-        if let Some(packages) = &self.packages {
-            for pkg in &packages.0 {
-                ssh.exec(&format!("tce-load -wi {pkg}"))?;
-            }
+        let users: Vec<String> = self
+            .users
+            .iter()
+            .flat_map(|users| users.0.iter())
+            .map(|u| format!("{}:{}:{}", u.username, u.password, u8::from(u.sudo)))
+            .collect();
+        let packages = self
+            .packages
+            .as_ref()
+            .map(|p| p.0.join(" "))
+            .unwrap_or_default();
+        let gui = match self.edition {
+            TinyCoreEdition::CorePure64 => "0",
+            TinyCoreEdition::TinyCorePure64 => "1",
+        };
+        let code = agent.upload_exec(
+            include_bytes!("install.sh"),
+            vec![
+                ("GB_HOSTNAME", &self.hostname.0),
+                ("GB_ROOT_PASSWORD", &self.root_password.plaintext()),
+                ("GB_GUI", gui),
+                ("GB_PACKAGES", &packages),
+                ("GB_USERS", &users.join("\n")),
+            ],
+        )?;
+        if code != 0 {
+            bail!("Installation failed (exit code {code})");
         }
 
-        // Create extra users
-        if let Some(users) = &self.users {
-            for user in &users.0 {
-                ssh.exec(&format!("sudo adduser -D {}", user.username))?;
-                ssh.exec(&format!(
-                    "echo '{}:{}' | sudo chpasswd",
-                    user.username, user.password
-                ))?;
-                if user.sudo {
-                    ssh.exec(&format!("sudo addgroup {} wheel", user.username))?;
-                }
-            }
-        }
-
-        // Shutdown
-        qemu.shutdown(ssh, "sudo poweroff")?;
+        // The install ran from the live system, whose free space isn't the
+        // image's
+        qemu.shutdown_live(agent, "poweroff")?;
         Ok(BuildOutput::default())
     }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Display, Default)]
 pub enum TinyCoreEdition {
-    /// Minimal 64-bit edition (~26 MB), command-line only
+    /// Command line only
     #[default]
     CorePure64,
-    /// 64-bit edition with FLTK/FLWM desktop (~43 MB)
+    /// With the FLTK/FLWM desktop
     TinyCorePure64,
 }
 
@@ -148,6 +174,8 @@ impl Prompt for TinyCoreEdition {
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Default)]
 pub enum TinyCoreRelease {
     #[default]
+    #[serde(rename = "17.1")]
+    V17_1,
     #[serde(rename = "17.0")]
     V17_0,
 }

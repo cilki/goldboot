@@ -92,6 +92,7 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
 /// Maintainer: cilki
 #[goldboot_macros::Os(architectures(Amd64, Arm64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct Nix {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
@@ -224,8 +225,19 @@ impl BuildImage for Nix {
             return Ok(BuildOutput::default());
         }
 
-        // Post-steps run against the installed system, so boot into it
-        qemu.vnc.run(vec![enter!("reboot")])?;
+        // Post-steps run against the installed system, so boot into it. The
+        // install only registers a boot entry if the configuration sets
+        // `boot.loader.efi.canTouchEfiVariables`, and the firmware would
+        // otherwise go back to the ISO, so boot the removable-media loader
+        // next
+        let loader = match self.arch.0 {
+            ImageArch::Arm64 => "BOOTAA64.EFI",
+            _ => "BOOTX64.EFI",
+        };
+        qemu.vnc.run(vec![enter!(format!(
+            "efibootmgr -n $(efibootmgr -c -d /dev/vda -p 1 -L goldboot -l '\\EFI\\BOOT\\{loader}' \
+             | awk '/ goldboot/{{print substr($1,5,4)}}'); reboot"
+        ))])?;
 
         let mut ssh = qemu.ssh("root")?;
         for step in &self.post_steps {

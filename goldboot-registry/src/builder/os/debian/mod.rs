@@ -3,8 +3,8 @@ use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use std::io::{BufRead, BufReader};
 use strum::{Display, EnumIter, IntoEnumIterator};
+use tracing::info;
 use validator::Validate;
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
             ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
     input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -32,6 +32,7 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 /// Maintainer: cilki
 #[goldboot_macros::Os(architectures(Amd64, Arm64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
 pub struct Debian {
     pub arch: Arch,
     pub minimum_size: MinimumSize,
@@ -68,11 +69,16 @@ pub struct Debian {
     #[serde(default)]
     pub ntp: Ntp,
 
-    #[default(Iso {
+    /// Install media. Defaults to the netinst ISO of `edition` for `arch`.
+    pub iso: Option<Iso>,
+}
+
+/// The netinst ISO of the default edition and architecture.
+fn default_iso() -> Iso {
+    Iso {
         url: "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso".parse().unwrap(),
         checksum: Some("sha256:3770c7a54890f7574a68a8b402e553806a81d6bccfb379554caad3a9a857931e".to_string()),
-    })]
-    pub iso: Iso,
+    }
 }
 
 /// What the installer writes to the serial console once it's done, right
@@ -80,6 +86,20 @@ pub struct Debian {
 const INSTALL_DONE: &str = "goldboot: debian installed";
 
 impl Debian {
+    /// The install media: the configured ISO, or else the netinst ISO of the
+    /// edition for the architecture, looked up for any but the default.
+    fn iso(&self) -> Result<Iso> {
+        match &self.iso {
+            Some(iso) => Ok(iso.clone()),
+            None if matches!(self.edition, DebianEdition::Trixie)
+                && self.arch.0 == ImageArch::Amd64 =>
+            {
+                Ok(default_iso())
+            }
+            None => fetch_debian_iso(self.edition, self.arch.0),
+        }
+    }
+
     /// The preseed answering the installer's questions. `public_key` is
     /// authorized for root, so the build can reach the installed system over
     /// SSH.
@@ -206,7 +226,7 @@ impl BuildImage for Debian {
         // The installed system's own sshd is reached with the goldboot key,
         // which the preseed authorizes for root
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
+            .with_iso(&self.iso()?)?
             .forward_ssh(22);
         let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
         let mut qemu = qemu_builder.start()?;
@@ -244,9 +264,12 @@ impl BuildImage for Debian {
             wait_text_serial!(INSTALL_DONE),
         ])?;
 
-        let ssh = qemu.ssh("root")?;
+        let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
+
+        // The build's key must not stay authorized in the image
+        ssh.run("rm -f /root/.ssh/authorized_keys")?;
         qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
     }
@@ -275,7 +298,8 @@ impl Prompt for DebianEdition {
     }
 }
 
-/// Fetch the netinst ISO info for a given edition and arch.
+/// Find the netinst ISO of an edition's latest point release for an
+/// architecture.
 pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> {
     let arch_str = match arch {
         ImageArch::Amd64 => "amd64",
@@ -284,31 +308,67 @@ pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> 
         _ => bail!("Unsupported architecture"),
     };
     let version_path = match edition {
-        DebianEdition::Bullseye => "archive/11.11.0",
-        DebianEdition::Bookworm => "archive/12.11.0",
+        DebianEdition::Bullseye => "archive/latest-oldoldstable",
+        DebianEdition::Bookworm => "archive/latest-oldstable",
         DebianEdition::Trixie => "release/current",
-        _ => bail!("No stable ISO for this edition"),
+        _ => bail!(
+            "Debian has no install media of its own for {edition}; give an `iso` to install it from"
+        ),
     };
+    let directory = format!("https://cdimage.debian.org/cdimage/{version_path}/{arch_str}/iso-cd");
 
-    let rs = reqwest::blocking::get(format!(
-        "https://cdimage.debian.org/cdimage/{version_path}/{arch_str}/iso-cd/SHA256SUMS"
-    ))?;
-    if rs.status().is_success() {
-        for line in BufReader::new(rs).lines().map_while(Result::ok) {
-            if line.ends_with("netinst.iso") {
-                let split: Vec<&str> = line.split_whitespace().collect();
-                if let [hash, filename] = split[..] {
-                    return Ok(Iso {
-                        url: format!(
-                            "https://cdimage.debian.org/cdimage/{version_path}/{arch_str}/iso-cd/{filename}"
-                        )
-                        .parse()
-                        .unwrap(),
-                        checksum: Some(format!("sha256:{hash}")),
-                    });
-                }
-            }
+    let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
+        .error_for_status()?
+        .text()?;
+    match find_netinst(&sums) {
+        Some((hash, filename)) => {
+            info!(%edition, filename, "Using the latest Debian point release");
+            Ok(Iso {
+                url: format!("{directory}/{filename}").parse()?,
+                checksum: Some(format!("sha256:{hash}")),
+            })
         }
+        None => bail!("No netinst ISO listed in {directory}/SHA256SUMS"),
     }
-    bail!("Failed to fetch Debian ISO info");
+}
+
+/// The hash and file name of the netinst ISO in a `SHA256SUMS`, which also
+/// lists variants of it (`debian-edu-`, `debian-mac-`).
+fn find_netinst(sums: &str) -> Option<(&str, &str)> {
+    sums.lines()
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .map(|(hash, filename)| (hash, filename.trim().trim_start_matches('*')))
+        .find(|(_, filename)| {
+            filename.ends_with("-netinst.iso")
+                && filename
+                    .strip_prefix("debian-")
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netinst_is_found_among_its_variants() {
+        let sums = "\
+cd4462c06aa8892e692c0c4b9c17802f38c8ab8690e85cbfb5ccaa5956e9af17  debian-edu-12.15.0-amd64-netinst.iso
+f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262  debian-12.15.0-amd64-netinst.iso
+47a85c1cecb0fd1f8b2a93eaa5b0eb851a7aaf8688fe496fac6eb433c44e5b88  debian-mac-12.15.0-amd64-netinst.iso
+";
+        assert_eq!(
+            find_netinst(sums),
+            Some((
+                "f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262",
+                "debian-12.15.0-amd64-netinst.iso"
+            ))
+        );
+    }
+
+    #[test]
+    fn default_edition_uses_the_pinned_iso() -> Result<()> {
+        assert_eq!(Debian::default().iso()?.url, default_iso().url);
+        Ok(())
+    }
 }

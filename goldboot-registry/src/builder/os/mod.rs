@@ -126,3 +126,27 @@ impl Serialize for OsConfig {
 
 // OsConfig deserialization is handled via os_config_from_ron() in ConfigPath::load,
 // not via the serde Deserialize trait, because ron::Value loses struct-name information.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every field of these OSes has a default, including install media that
+    /// can be downloaded, so a config can leave out whatever it doesn't change.
+    #[test]
+    fn empty_configs_take_the_defaults() {
+        for name in [
+            "AlpineLinux",
+            "ArchLinux",
+            "Debian",
+            "Nix",
+            "PopOs",
+            "TinyCore",
+            "Ubuntu",
+        ] {
+            if let Err(e) = os_config_from_ron(&format!("{name}()")) {
+                panic!("{name}(): {e:#}");
+            }
+        }
+    }
+}
