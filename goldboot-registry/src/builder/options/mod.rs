@@ -9,7 +9,6 @@ pub mod ntp;
 pub mod packages;
 pub mod partition_layout;
 pub mod product_key;
-pub mod root_password;
 pub mod timezone;
 pub mod unix_users;
 pub mod vm;

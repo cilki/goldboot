@@ -71,10 +71,15 @@ fn impl_prompt(ast: &syn::DeriveInput) -> TokenStream {
 }
 
 fn is_option_type(ty: &syn::Type) -> bool {
-    if let syn::Type::Path(type_path) = ty {
-        if let Some(segment) = type_path.path.segments.last() {
-            return segment.ident == "Option";
-        }
+    type_name_is(ty, "Option")
+}
+
+/// Whether the last segment of a type's path is `name`.
+fn type_name_is(ty: &syn::Type, name: &str) -> bool {
+    if let syn::Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+    {
+        return segment.ident == name;
     }
     false
 }
@@ -146,6 +151,20 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
     let has_memory_field = has_named_field("memory");
     let has_pre_steps_field = has_named_field("pre_steps");
     let has_post_steps_field = has_named_field("post_steps");
+
+    // Fields holding user accounts, whose passwords are secrets
+    let unix_users_fields: Vec<syn::Ident> = match &input.data {
+        syn::Data::Struct(syn::DataStruct {
+            fields: syn::Fields::Named(fields),
+            ..
+        }) => fields
+            .named
+            .iter()
+            .filter(|f| type_name_is(&f.ty, "UnixUsers"))
+            .filter_map(|f| f.ident.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let arch_impls: Vec<TokenStream2> = os_args
         .architectures
@@ -232,6 +251,18 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! {}
     };
 
+    let os_secrets_impl = if unix_users_fields.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            fn os_secrets(&self) -> Vec<&str> {
+                let mut secrets = Vec::new();
+                #(secrets.extend(self.#unix_users_fields.secrets());)*
+                secrets
+            }
+        }
+    };
+
     let expanded = quote! {
         #input
 
@@ -239,6 +270,13 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             fn os_name(&self) -> &'static str {
                 #name_str
             }
+
+            fn os_validate(&self) -> anyhow::Result<()> {
+                validator::Validate::validate(self)
+                    .map_err(|errors| anyhow::anyhow!("{errors}"))
+            }
+
+            #os_secrets_impl
 
             fn os_architectures(&self) -> &'static [goldboot_image::ImageArch] {
                 &[#(#arch_impls),*]

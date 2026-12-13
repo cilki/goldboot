@@ -69,8 +69,32 @@ fn configure(
         .struct_names(true)
         .enumerate_arrays(false)
         .compact_arrays(false);
-    let ron = os.serialize_ron(&ron_config)?;
+    let ron = reveal_secrets(&os.serialize_ron(&ron_config)?, &os.os_secrets())?;
     Ok(OsConfigResponse::Config { ron })
+}
+
+/// What a `roniker::Secret` serializes as, whatever its value.
+const REDACTED_SECRET: &str = r#"Encrypted("<redacted>")"#;
+
+/// Write the secrets of a serialized config back in plaintext, in the order
+/// they appear, so the config `goldboot init` writes holds the passwords that
+/// were answered (or defaulted) rather than placeholders.
+fn reveal_secrets(ron: &str, secrets: &[&str]) -> anyhow::Result<String> {
+    let mut pieces = ron.split(REDACTED_SECRET);
+    if pieces.clone().count() != secrets.len() + 1 {
+        anyhow::bail!(
+            "the configuration holds {} secrets, but {} values were found for them",
+            pieces.count() - 1,
+            secrets.len()
+        );
+    }
+
+    let mut revealed = pieces.next().unwrap_or_default().to_string();
+    for (secret, piece) in secrets.iter().zip(pieces) {
+        revealed.push_str(&format!("Plaintext({})", ron::to_string(secret)?));
+        revealed.push_str(piece);
+    }
+    Ok(revealed)
 }
 
 /// `POST /v1/os/:name/config`
@@ -119,7 +143,67 @@ mod tests {
             panic!("expected a config");
         };
         assert!(ron.starts_with("AlpineLinux("));
-        crate::builder::os::os_config_from_ron(&ron).unwrap();
+        assert!(ron.contains(r#"password: Plaintext("root")"#), "{ron}");
+        let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
+        config.0.os_validate().unwrap();
+    }
+
+    /// Answer every question: the passwords in turn, one extra user, and the
+    /// default for everything else.
+    fn prompted_config(name: &str, passwords: &[&str]) -> String {
+        let mut answers = Vec::new();
+        let mut passwords = passwords.iter();
+        let mut users_added = 0;
+        loop {
+            let request = OsConfigRequest {
+                prompt: true,
+                answers: answers.clone(),
+            };
+            let question = match configure(descriptor(name), request)
+                .map_err(|e| e.1)
+                .unwrap()
+            {
+                OsConfigResponse::Config { ron } => return ron,
+                OsConfigResponse::Question { question, .. } => question,
+            };
+            answers.push(match question {
+                PromptQuestion::Password { .. } => {
+                    PromptAnswer::Text(passwords.next().expect("too few passwords").to_string())
+                }
+                PromptQuestion::Confirm { prompt, .. } if prompt == "Add a user account?" => {
+                    users_added += 1;
+                    PromptAnswer::Bool(users_added == 1)
+                }
+                PromptQuestion::Confirm { default, .. } => PromptAnswer::Bool(default),
+                PromptQuestion::Input { default, .. } => {
+                    PromptAnswer::Text(default.unwrap_or_else(|| "alice".into()))
+                }
+                PromptQuestion::Select { default, .. } => PromptAnswer::Index(default),
+            });
+        }
+    }
+
+    #[test]
+    fn prompted_passwords_are_written_in_plaintext() {
+        let ron = prompted_config("AlpineLinux", &[r#"r"o)o]t"#, "it's"]);
+        assert!(!ron.contains("<redacted>"), "{ron}");
+        let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
+        config.0.os_validate().unwrap();
+        assert_eq!(config.0.os_secrets(), [r#"r"o)o]t"#, "it's"]);
+    }
+
+    #[test]
+    fn secrets_must_match_their_placeholders() {
+        assert_eq!(
+            reveal_secrets(
+                r#"(a: Encrypted("<redacted>"), b: Encrypted("<redacted>"))"#,
+                &["x", "\"y"]
+            )
+            .unwrap(),
+            r#"(a: Plaintext("x"), b: Plaintext("\"y"))"#
+        );
+        assert!(reveal_secrets(r#"(a: Encrypted("<redacted>"))"#, &[]).is_err());
+        assert!(reveal_secrets("()", &["x"]).is_err());
     }
 
     #[test]

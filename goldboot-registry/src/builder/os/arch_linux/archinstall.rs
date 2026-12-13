@@ -9,22 +9,23 @@ use uuid::Uuid;
 
 /// What archinstall takes apart from its config (`--creds`): the passwords.
 pub fn credentials(os: &ArchLinux) -> Value {
-    let mut credentials = json!({ "!root-password": os.root_password.plaintext() });
+    let mut credentials = json!({ "!root-password": os.users.root_password() });
     if let PartitionLayout::UefiLuks { passphrase } = &os.partition_layout {
         credentials["encryption_password"] = json!(passphrase);
     }
-    if let Some(users) = &os.users {
-        credentials["!users"] = users
-            .0
-            .iter()
-            .map(|user| {
-                json!({
-                    "username": user.username,
-                    "!password": user.password,
-                    "sudo": user.sudo,
-                })
+    let users: Vec<Value> = os
+        .users
+        .others()
+        .map(|user| {
+            json!({
+                "username": user.username,
+                "!password": user.password.expose(),
+                "sudo": user.sudo,
             })
-            .collect();
+        })
+        .collect();
+    if !users.is_empty() {
+        credentials["!users"] = users.into();
     }
     credentials
 }
@@ -161,6 +162,7 @@ pub fn config(os: &ArchLinux) -> Value {
 mod tests {
     use super::*;
     use crate::builder::options::unix_users::{UnixUser, UnixUsers};
+    use roniker::Secret;
 
     #[test]
     fn credentials_carry_the_passphrase_and_users() {
@@ -173,17 +175,24 @@ mod tests {
             partition_layout: PartitionLayout::UefiLuks {
                 passphrase: "secret".to_string(),
             },
-            users: Some(UnixUsers(vec![UnixUser {
-                username: "alice".to_string(),
-                password: "hunter2".to_string(),
-                sudo: true,
-            }])),
+            users: UnixUsers(vec![
+                UnixUser {
+                    username: "alice".to_string(),
+                    password: Secret::new("hunter2".to_string()),
+                    sudo: true,
+                },
+                UnixUser {
+                    username: "root".to_string(),
+                    password: Secret::new("toor".to_string()),
+                    sudo: false,
+                },
+            ]),
             ..Default::default()
         };
         assert_eq!(
             credentials(&os),
             json!({
-                "!root-password": "root",
+                "!root-password": "toor",
                 "encryption_password": "secret",
                 "!users": [{ "username": "alice", "!password": "hunter2", "sudo": true }],
             })

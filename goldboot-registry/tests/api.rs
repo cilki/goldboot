@@ -160,7 +160,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
         false,
         context(
             "image.goldboot.ron",
-            r#"AlpineLinux(iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
+            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
         )?,
     )?;
     assert_eq!(build.name, "image");
@@ -337,7 +337,7 @@ fn builds_look_up_registry_isos() -> Result<()> {
         false,
         context(
             "image.goldboot.ron",
-            r#"AlpineLinux(iso: Iso(url: "registry:alpine:missing", checksum: None))"#,
+            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "registry:alpine:missing", checksum: None))"#,
         )?,
     )?;
     let status = finished_build(&client, &build.id)?;
@@ -355,7 +355,7 @@ fn builds_look_up_registry_isos() -> Result<()> {
         false,
         context(
             "image.goldboot.ron",
-            r#"AlpineLinux(iso: Iso(url: "registry:alpine:v1", checksum: Some("sha256:00")))"#,
+            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "registry:alpine:v1", checksum: Some("sha256:00")))"#,
         )?,
     )?;
     let status = finished_build(&client, &build.id)?;

@@ -13,8 +13,7 @@ use crate::{
         http::HttpServer,
         options::{
             arch::Arch, hostname::Hostname, iso::Iso, locale::Locale, minimum_size::MinimumSize,
-            ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
-            unix_users::UnixUsers,
+            ntp::Ntp, packages::Packages, timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -48,11 +47,11 @@ pub struct Debian {
     pub edition: DebianEdition,
     #[serde(default)]
     pub hostname: Hostname,
+    /// User accounts: `root`, whose password is set, and any others to create
     #[serde(default)]
-    pub root_password: RootPassword,
-
-    /// Additional user accounts to create
-    pub users: Option<UnixUsers>,
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Packages to install
     pub packages: Option<Packages>,
@@ -104,7 +103,7 @@ impl Debian {
     /// authorized for root, so the build can reach the installed system over
     /// SSH.
     fn generate_preseed(&self, public_key: &str) -> String {
-        let root_password = self.root_password.plaintext();
+        let root_password = self.users.root_password();
 
         let extra_packages = {
             let mut pkgs = vec!["openssh-server".to_string()];
@@ -200,19 +199,18 @@ d-i preseed/late_command string {late_command}
             "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
         ];
 
-        if let Some(users) = &self.users {
-            for user in &users.0 {
-                cmds.push(format!(
-                    "in-target useradd -m -s /bin/bash {}",
-                    user.username
-                ));
-                cmds.push(format!(
-                    "in-target sh -c \"echo '{}:{}' | chpasswd\"",
-                    user.username, user.password
-                ));
-                if user.sudo {
-                    cmds.push(format!("in-target usermod -aG sudo {}", user.username));
-                }
+        for user in self.users.others() {
+            cmds.push(format!(
+                "in-target useradd -m -s /bin/bash {}",
+                user.username
+            ));
+            cmds.push(format!(
+                "in-target sh -c \"echo '{}:{}' | chpasswd\"",
+                user.username,
+                user.password.expose()
+            ));
+            if user.sudo {
+                cmds.push(format!("in-target usermod -aG sudo {}", user.username));
             }
         }
 

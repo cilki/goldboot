@@ -11,8 +11,8 @@ use crate::{
         Builder,
         options::{
             hostname::Hostname, iso::Iso, locale::Locale, luks::Luks, minimum_size::MinimumSize,
-            netboot::Netboot, ntp::Ntp, packages::Packages, root_password::RootPassword,
-            timezone::Timezone, unix_users::UnixUsers,
+            netboot::Netboot, ntp::Ntp, packages::Packages, timezone::Timezone,
+            unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -41,11 +41,12 @@ pub struct AlpineLinux {
     #[serde(default)]
     pub hostname: Hostname,
     pub release: AlpineRelease,
-    #[serde(default)]
-    pub root_password: RootPassword,
 
-    /// Additional user accounts to create
-    pub users: Option<UnixUsers>,
+    /// User accounts: `root`, whose password is set, and any others to create
+    #[serde(default)]
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Packages to install
     pub packages: Option<Packages>,
@@ -170,7 +171,7 @@ impl BuildImage for AlpineLinux {
             .drive_files(HashMap::from([("public_key".to_string(), public_key)]))?
             .start()?;
 
-        let root_password = self.root_password.plaintext();
+        let root_password = self.users.root_password();
 
         // Send boot command
         #[rustfmt::skip]
@@ -255,19 +256,16 @@ grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.ef
         }
 
         // Create extra users
-        if let Some(users) = &self.users {
-            for user in &users.0 {
-                ssh.run(&format!("adduser -D {}", user.username))?;
-                ssh.run(&format!(
-                    "echo '{}:{}' | chpasswd",
-                    user.username, user.password
-                ))?;
-                if user.sudo {
-                    ssh.run(
-                        "apk add sudo && echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel",
-                    )?;
-                    ssh.run(&format!("addgroup {} wheel", user.username))?;
-                }
+        for user in self.users.others() {
+            ssh.run(&format!("adduser -D {}", user.username))?;
+            ssh.run(&format!(
+                "echo '{}:{}' | chpasswd",
+                user.username,
+                user.password.expose()
+            ))?;
+            if user.sudo {
+                ssh.run("apk add sudo && echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel")?;
+                ssh.run(&format!("addgroup {} wheel", user.username))?;
             }
         }
 

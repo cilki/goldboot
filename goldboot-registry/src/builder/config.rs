@@ -49,7 +49,7 @@ mod tests {
     AlpineLinux(
         minimum_size: MinimumSize("8G"),
         hostname: Hostname("alpine-two"),
-        root_password: plaintext("a)b]c"),
+        users: UnixUsers([UnixUser(username: "root", password: Plaintext("a)b]c"))]),
     ),
 ]"#,
         )?;
@@ -64,6 +64,10 @@ mod tests {
             assert!(element.0.os_alloy());
             assert_eq!(element.0.os_minimum_size(), 8_000_000_000);
         }
+        // Only the second element lists its users, and so has a root password
+        assert!(elements[0].0.os_validate().is_err());
+        assert_eq!(elements[1].0.os_secrets(), ["a)b]c"]);
+        elements[1].0.os_validate()?;
         Ok(())
     }
 }

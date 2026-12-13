@@ -11,7 +11,7 @@ use crate::{
         Builder,
         options::{
             hostname::Hostname, iso::Iso, minimum_size::MinimumSize, packages::Packages,
-            root_password::RootPassword, unix_users::UnixUsers,
+            unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -46,11 +46,12 @@ pub struct TinyCore {
     pub release: TinyCoreRelease,
     #[serde(default)]
     pub hostname: Hostname,
-    #[serde(default)]
-    pub root_password: RootPassword,
 
-    /// Additional user accounts to create
-    pub users: Option<UnixUsers>,
+    /// User accounts: `root`, whose password is set, and any others to create
+    #[serde(default)]
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Packages (tce extensions) to install
     pub packages: Option<Packages>,
@@ -120,9 +121,15 @@ impl BuildImage for TinyCore {
 
         let users: Vec<String> = self
             .users
-            .iter()
-            .flat_map(|users| users.0.iter())
-            .map(|u| format!("{}:{}:{}", u.username, u.password, u8::from(u.sudo)))
+            .others()
+            .map(|u| {
+                format!(
+                    "{}:{}:{}",
+                    u.username,
+                    u.password.expose(),
+                    u8::from(u.sudo)
+                )
+            })
             .collect();
         let packages = self
             .packages
@@ -137,7 +144,7 @@ impl BuildImage for TinyCore {
             include_bytes!("install.sh"),
             vec![
                 ("GB_HOSTNAME", &self.hostname.0),
-                ("GB_ROOT_PASSWORD", &self.root_password.plaintext()),
+                ("GB_ROOT_PASSWORD", self.users.root_password()),
                 ("GB_GUI", gui),
                 ("GB_PACKAGES", &packages),
                 ("GB_USERS", &users.join("\n")),

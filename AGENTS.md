@@ -59,7 +59,9 @@ a secret alone doesn't discard checkpoints.
    derive
    `Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt`.
 3. Use shared option types from `builder::options` where applicable (hostname,
-   locale, timezone, ntp, packages, unix_users, root_password, iso, size, arch).
+   locale, timezone, ntp, packages, unix_users, iso, size, arch). The root
+   password is that of the `root` entry of `UnixUsers`, which validation
+   requires; create accounts from `UnixUsers::others()`.
    Give it `cpus: Cpus` and `memory: Memory` (`options::vm`) for the size of
    its build VM; the registry reduces them to what its machine can spare
    (`builder::resources`).

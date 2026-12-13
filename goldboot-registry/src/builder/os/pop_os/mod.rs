@@ -11,8 +11,7 @@ use crate::{
         Builder,
         options::{
             arch::Arch, hostname::Hostname, iso::Iso, locale::Locale, minimum_size::MinimumSize,
-            ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
-            unix_users::UnixUsers,
+            ntp::Ntp, packages::Packages, timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -45,15 +44,16 @@ pub struct PopOs {
     pub edition: PopOsEdition,
     #[serde(default)]
     pub hostname: Hostname,
-    #[serde(default)]
-    pub root_password: RootPassword,
 
     /// Primary user account (required by the Pop!_OS installer)
     #[serde(default)]
     pub user: PopOsUser,
 
-    /// Additional user accounts to create post-install
-    pub users: Option<UnixUsers>,
+    /// User accounts: `root`, whose password is set, and any others to create
+    #[serde(default)]
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Packages to install
     pub packages: Option<Packages>,
@@ -155,9 +155,15 @@ impl BuildImage for PopOs {
 
         let users: Vec<String> = self
             .users
-            .iter()
-            .flat_map(|users| users.0.iter())
-            .map(|u| format!("{}:{}:{}", u.username, u.password, u8::from(u.sudo)))
+            .others()
+            .map(|u| {
+                format!(
+                    "{}:{}:{}",
+                    u.username,
+                    u.password.expose(),
+                    u8::from(u.sudo)
+                )
+            })
             .collect();
         let packages = self
             .packages
@@ -174,7 +180,7 @@ impl BuildImage for PopOs {
                 ("GB_TIMEZONE", &self.timezone.0),
                 ("GB_USERNAME", &self.user.username),
                 ("GB_PASSWORD", &self.user.password),
-                ("GB_ROOT_PASSWORD", &self.root_password.plaintext()),
+                ("GB_ROOT_PASSWORD", self.users.root_password()),
                 ("GB_USERS", &users.join("\n")),
                 ("GB_PACKAGES", &packages),
                 ("GB_NTP", &self.ntp.0.to_string()),

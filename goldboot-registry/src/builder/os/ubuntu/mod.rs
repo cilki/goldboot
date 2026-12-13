@@ -13,8 +13,7 @@ use crate::{
         http::HttpServer,
         options::{
             arch::Arch, hostname::Hostname, iso::Iso, locale::Locale, minimum_size::MinimumSize,
-            ntp::Ntp, packages::Packages, root_password::RootPassword, timezone::Timezone,
-            unix_users::UnixUsers,
+            ntp::Ntp, packages::Packages, timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -47,11 +46,11 @@ pub struct Ubuntu {
     pub release: UbuntuRelease,
     #[serde(default)]
     pub hostname: Hostname,
+    /// User accounts: `root`, whose password is set, and any others to create
     #[serde(default)]
-    pub root_password: RootPassword,
-
-    /// Additional user accounts to create
-    pub users: Option<UnixUsers>,
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Packages to install
     pub packages: Option<Packages>,
@@ -134,14 +133,13 @@ impl Ubuntu {
         let users = list(
             "      ",
             self.users
-                .iter()
-                .flat_map(|users| users.0.iter())
+                .others()
                 .map(|u| {
                     let groups = if u.sudo { "\n        groups: [sudo]" } else { "" };
                     format!(
                         "name: {}\n        plain_text_passwd: {}\n        lock_passwd: false\n        shell: /bin/bash{groups}",
                         quote(&u.username),
-                        quote(&u.password),
+                        quote(u.password.expose()),
                     )
                 })
                 .collect(),
@@ -206,7 +204,7 @@ autoinstall:
             timezone = quote(&self.timezone.0),
             hostname = quote(&self.hostname.0),
             ntp = self.ntp.0,
-            root_password = quote(&self.root_password.plaintext()),
+            root_password = quote(self.users.root_password()),
         )
     }
 }
@@ -358,6 +356,7 @@ fn point_release(filename: &str) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::builder::options::unix_users::UnixUser;
+    use roniker::Secret;
 
     #[test]
     fn newest_point_release_is_found() {
@@ -422,15 +421,27 @@ e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-l
     fn users_and_packages_are_listed() {
         let ubuntu = Ubuntu {
             packages: Some(Packages(vec!["vim".into(), "htop".into()])),
-            users: Some(UnixUsers(vec![UnixUser {
-                username: "alice".into(),
-                password: "it's: \"quoted\"".into(),
-                sudo: true,
-            }])),
+            users: UnixUsers(vec![
+                UnixUser {
+                    username: "root".into(),
+                    password: Secret::new("t'oor".into()),
+                    sudo: false,
+                },
+                UnixUser {
+                    username: "alice".into(),
+                    password: Secret::new("it's: \"quoted\"".into()),
+                    sudo: true,
+                },
+            ]),
             ..Default::default()
         };
         let config = autoinstall(&ubuntu);
         assert_eq!(config["packages"][1], "htop");
+        let root = &config["user-data"]["chpasswd"]["users"][0];
+        assert_eq!(root["name"], "root");
+        assert_eq!(root["password"], "t'oor");
+        // Root is only given its password, not created
+        assert_eq!(config["user-data"]["users"].as_sequence().unwrap().len(), 1);
         let alice = &config["user-data"]["users"][0];
         assert_eq!(alice["name"], "alice");
         assert_eq!(alice["plain_text_passwd"], "it's: \"quoted\"");

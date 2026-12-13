@@ -316,6 +316,12 @@ impl BuildManager {
         if elements.is_empty() {
             return Err(invalid("the config contains no image elements".into()));
         }
+        for element in &elements {
+            element
+                .0
+                .os_validate()
+                .map_err(|e| invalid(format!("invalid {} config: {e:#}", element.0.os_name())))?;
+        }
 
         let expected_duration = std::fs::read_to_string(self.duration_path(&name))
             .ok()
@@ -591,6 +597,21 @@ mod tests {
             Err(StartError::Invalid(_))
         ));
 
+        // No root user
+        write_context(
+            &manager,
+            "e",
+            "image.goldboot.ron",
+            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "alice", password: Plaintext("pw"))]))"#,
+        );
+        match manager.start("e".into(), BuildRequest::default()) {
+            Err(StartError::Invalid(message)) => assert!(message.contains("'root'"), "{message}"),
+            other => panic!(
+                "expected an invalid config, got {:?}",
+                other.map(|b| b.id.clone())
+            ),
+        }
+
         // A bad tag
         write_context(&manager, "d", "image.goldboot.ron", "AlpineLinux()");
         assert!(matches!(
@@ -617,7 +638,10 @@ mod tests {
             &manager,
             "a",
             "image.goldboot.ron",
-            r#"AlpineLinux(iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
+            r#"AlpineLinux(
+                users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]),
+                iso: Iso(url: "file:///nonexistent.iso", checksum: None),
+            )"#,
         );
         let build = manager
             .start("a".into(), BuildRequest::default())

@@ -8,7 +8,6 @@ use crate::builder::options::minimum_size::MinimumSize;
 use crate::builder::options::ntp::Ntp;
 use crate::builder::options::packages::Packages;
 use crate::builder::options::partition_layout::PartitionLayout;
-use crate::builder::options::root_password::RootPassword;
 use crate::builder::options::timezone::Timezone;
 use crate::builder::options::unix_users::UnixUsers;
 use crate::builder::options::vm::{Cpus, Memory};
@@ -77,11 +76,12 @@ pub struct ArchLinux {
     pub hostname: Hostname,
     pub mirrorlist: Option<ArchLinuxMirrorlist>,
     pub packages: Option<Packages>,
-    #[serde(default)]
-    pub root_password: RootPassword,
 
-    /// Additional user accounts to create
-    pub users: Option<UnixUsers>,
+    /// User accounts: `root`, whose password is set, and any others to create
+    #[serde(default)]
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
 
     /// Kernel packages to install (e.g. "linux", "linux-lts", "linux-zen")
     #[serde(default)]
