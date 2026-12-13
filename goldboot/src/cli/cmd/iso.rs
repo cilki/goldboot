@@ -1,7 +1,7 @@
 use std::{path::Path, process::ExitCode};
 
 use crate::{
-    cli::progress::{ProgressReader, show_progress, upload_bar},
+    cli::progress::upload_bar,
     registry::protocol::{IsoEntry, IsoRef},
 };
 use anyhow::{Result, bail};
@@ -79,14 +79,10 @@ fn push(file: &Path, reference: &str, replace: bool, registry: &RegistryArgs) ->
         .map_err(|e| anyhow::anyhow!("failed to open {}: {e}", file.display()))?;
     let len = handle.metadata()?.len();
 
-    let entry = if show_progress() {
-        let bar = upload_bar(len);
-        let entry = client.push_iso(&iso, ProgressReader::new(handle, bar.clone()), len, replace);
-        bar.finish_and_clear();
-        entry?
-    } else {
-        client.push_iso(&iso, handle, len, replace)?
-    };
+    let bar = upload_bar(len);
+    let entry = client.push_iso(&iso, bar.wrap_read(handle), len, replace);
+    bar.finish_and_clear();
+    let entry = entry?;
 
     println!("Pushed {} ({})", entry.iso_ref(), BinaryBytes(entry.size));
     println!("Reference it with: {}", config_line(&entry));

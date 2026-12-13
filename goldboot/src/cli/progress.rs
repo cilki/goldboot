@@ -1,13 +1,17 @@
 use indicatif::BinaryBytes;
 use std::{
     collections::VecDeque,
-    io::{IsTerminal, Read, Write},
+    io::{IsTerminal, Write},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-/// A progress bar for an upload of `len` bytes, for use with `ProgressReader`.
+/// A progress bar for an upload of `len` bytes, hidden unless stdout is a
+/// terminal outside CI. Wrap the upload's reader with `wrap_read`.
 pub fn upload_bar(len: u64) -> indicatif::ProgressBar {
+    if !std::io::stdout().is_terminal() || std::env::var("CI").is_ok() {
+        return indicatif::ProgressBar::hidden();
+    }
     let progress = indicatif::ProgressBar::new(len);
     progress.set_style(
         indicatif::ProgressStyle::default_bar()
@@ -136,32 +140,4 @@ pub fn cluster_progress(
             let _ = std::io::stderr().flush();
         }
     }
-}
-
-/// A `Read` wrapper that advances an indicatif progress bar as bytes are read.
-/// Used to show upload progress when streaming a file to `reqwest`.
-pub struct ProgressReader<R: Read> {
-    inner: R,
-    progress: indicatif::ProgressBar,
-}
-
-impl<R: Read> ProgressReader<R> {
-    pub fn new(inner: R, bar: indicatif::ProgressBar) -> Self {
-        Self {
-            inner,
-            progress: bar,
-        }
-    }
-}
-
-impl<R: Read> Read for ProgressReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.progress.inc(n as u64);
-        Ok(n)
-    }
-}
-
-pub fn show_progress() -> bool {
-    std::io::stdout().is_terminal() && std::env::var("CI").is_err()
 }
