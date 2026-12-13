@@ -22,10 +22,7 @@ use crate::registry::protocol::{
     TestVmListResponse, TestVmStatus, TextResponse,
 };
 use anyhow::{Context, Result, bail};
-use goldboot_image::{
-    DigestTable, Directory, ImageHandle, ManifestBlob, PrimaryHeader, ProtectedHeader,
-    parse_manifest,
-};
+use goldboot_image::{ImageHandle, Manifest, ManifestBlob, parse_manifest};
 use reqwest::{
     Method,
     blocking::{Client as HttpClient, ClientBuilder, RequestBuilder, Response},
@@ -209,14 +206,8 @@ impl Client {
         Ok(self.get_json::<ImageListResponse>("images")?.images)
     }
 
-    /// Fetch and parse the manifest for an image. Returns the parsed
-    /// headers + the cluster region start offset so callers can pass it
-    /// straight to `stream_write`.
-    pub fn fetch_manifest(
-        &self,
-        name: &str,
-        tag: &str,
-    ) -> Result<(PrimaryHeader, ProtectedHeader, Directory, DigestTable, u64)> {
+    /// Fetch and parse the manifest for an image.
+    pub fn fetch_manifest(&self, name: &str, tag: &str) -> Result<Manifest> {
         let blob = self.manifest_blob(name, tag)?;
         if blob.headers_encrypted {
             bail!(
@@ -592,28 +583,25 @@ impl Client {
         Ok(())
     }
 
-    /// Stream an image directly to a target device or file by consuming
-    /// each cluster as it arrives. Used by the UKI mode where no local
-    /// staging is allowed.
-    pub fn stream_write_to_dest<F: Fn(usize, Option<bool>)>(
+    /// Write an image straight to a device or file as its clusters arrive,
+    /// with no local copy. `manifest` is the image's, from `fetch_manifest`.
+    pub fn stream_write<F: Fn(usize, Option<bool>)>(
         &self,
         name: &str,
         tag: &str,
+        manifest: &Manifest,
         dest: &std::path::Path,
         progress: F,
-    ) -> Result<(PrimaryHeader, ProtectedHeader, DigestTable)> {
-        let (primary, protected, _dir, digest, cluster_start) = self.fetch_manifest(name, tag)?;
-        let response = self.stream_clusters(name, tag, None)?;
+    ) -> Result<()> {
         ImageHandle::stream_write(
-            &primary,
-            &protected,
-            &digest,
-            response,
-            cluster_start,
+            &manifest.primary_header,
+            &manifest.protected_header,
+            &manifest.digest_table,
+            self.stream_clusters(name, tag, None)?,
+            manifest.cluster_start,
             dest,
             progress,
-        )?;
-        Ok((primary, protected, digest))
+        )
     }
 }
 

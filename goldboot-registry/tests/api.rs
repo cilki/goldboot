@@ -236,9 +236,10 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     // Deploy the image to a file by streaming it, then check for drift using
     // only the manifest
     let deployed = dir.path().join("disk.raw");
-    let (_primary, protected, digest) =
-        client.stream_write_to_dest("img", "v1", &deployed, |_, _| {})?;
+    let manifest = client.fetch_manifest("img", "v1")?;
+    client.stream_write("img", "v1", &manifest, &deployed, |_, _| {})?;
     assert_eq!(std::fs::read(&deployed)?, blocks.concat());
+    let (protected, digest) = (manifest.protected_header, manifest.digest_table);
 
     let mismatches = std::cell::Cell::new(0);
     let count = |_, matched: Option<bool>| {

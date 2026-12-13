@@ -489,15 +489,15 @@ impl AppState {
 
         // Fetch the manifest synchronously so we can build the progress
         // tracker before kicking off the streaming download.
-        let (_p, protected, _d, digest, _start) = client
+        let manifest = client
             .fetch_manifest(&name, &tag)
             .map_err(|e| e.to_string())?;
-        let progress =
-            self.new_progress((digest.digest_count as usize, protected.block_size as u64));
+        let progress = self.new_progress((
+            manifest.digest_table.digest_count as usize,
+            manifest.protected_header.block_size as u64,
+        ));
         spawn_write(device, progress, move |device_path, record| {
-            client
-                .stream_write_to_dest(&name, &tag, device_path, record)
-                .map(|_| ())
+            client.stream_write(&name, &tag, &manifest, device_path, record)
         });
         Ok(())
     }

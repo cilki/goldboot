@@ -16,9 +16,8 @@ pub fn run(image: &str, device: &str, registry: &super::RegistryArgs) -> Result<
         })
     } else {
         super::registry::RemoteImage::resolve(image, registry).and_then(|remote| {
-            let (_primary, protected, _directory, digest, _start) =
-                remote.client.fetch_manifest(&remote.name, &remote.tag)?;
-            Ok((protected, digest))
+            let manifest = remote.client.fetch_manifest(&remote.name, &remote.tag)?;
+            Ok((manifest.protected_header, manifest.digest_table))
         })
     };
     let (protected_header, digest_table) =

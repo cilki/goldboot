@@ -56,7 +56,10 @@ fn list(registry: &RegistryArgs) -> Result<()> {
 
 fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
     let image = RemoteImage::resolve(reference, registry)?;
-    let (primary_header, ..) = image.client.fetch_manifest(&image.name, &image.tag)?;
+    let primary_header = image
+        .client
+        .fetch_manifest(&image.name, &image.tag)?
+        .primary_header;
 
     println!(
         "Reference:   {}",

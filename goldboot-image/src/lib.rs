@@ -900,13 +900,21 @@ fn read_region(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Parse a manifest blob into the four typed metadata structures, decrypting
-/// each section if the source image is encrypted. Returns the cluster region
-/// start offset (= end of protected header bytes in the original `.gb` file).
-pub fn parse_manifest(
-    blob: &ManifestBlob,
-    password: Option<String>,
-) -> Result<(PrimaryHeader, ProtectedHeader, Directory, DigestTable, u64)> {
+/// What an image's manifest tells: everything needed to write or verify the
+/// image without its cluster region.
+#[derive(Debug)]
+pub struct Manifest {
+    pub primary_header: PrimaryHeader,
+    pub protected_header: ProtectedHeader,
+    pub digest_table: DigestTable,
+    /// Offset of the cluster region in the original `.gb` file (the end of the
+    /// protected header), as `ImageHandle::stream_write` wants it.
+    pub cluster_start: u64,
+}
+
+/// Parse a manifest blob, decrypting each section if the source image is
+/// encrypted.
+pub fn parse_manifest(blob: &ManifestBlob, password: Option<String>) -> Result<Manifest> {
     let primary: PrimaryHeader = Cursor::new(&blob.primary_bytes).read_be()?;
 
     let cipher = new_key(password.unwrap_or_default());
@@ -936,8 +944,12 @@ pub fn parse_manifest(
         "digest_table",
     )?;
 
-    let cluster_region_start = blob.primary_bytes.len() as u64 + blob.protected_bytes.len() as u64;
-    Ok((primary, protected, directory, digest, cluster_region_start))
+    Ok(Manifest {
+        primary_header: primary,
+        protected_header: protected,
+        digest_table: digest,
+        cluster_start: blob.primary_bytes.len() as u64 + blob.protected_bytes.len() as u64,
+    })
 }
 
 /// Hash the cluster region of an image file (between the protected header

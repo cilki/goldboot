@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use byte_unit::{Byte, UnitType};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
-use goldboot_image::{DigestTable, ImageHandle, PrimaryHeader, ProtectedHeader};
+use goldboot_image::{ImageHandle, Manifest};
 use std::{io::IsTerminal, path::Path, process::ExitCode};
 use tracing::info;
 
@@ -22,10 +22,7 @@ enum Source {
     /// An image streamed from the registry
     Registry {
         image: RemoteImage,
-        primary_header: PrimaryHeader,
-        protected_header: ProtectedHeader,
-        digest_table: DigestTable,
-        cluster_start: u64,
+        manifest: Manifest,
     },
 }
 
@@ -38,22 +35,15 @@ impl Source {
         }
 
         let image = RemoteImage::resolve(image, registry)?;
-        let (primary_header, protected_header, _directory, digest_table, cluster_start) =
-            image.client.fetch_manifest(&image.name, &image.tag)?;
-        Ok(Source::Registry {
-            image,
-            primary_header,
-            protected_header,
-            digest_table,
-            cluster_start,
-        })
+        let manifest = image.client.fetch_manifest(&image.name, &image.tag)?;
+        Ok(Source::Registry { image, manifest })
     }
 
     /// The decompressed size of the image in bytes.
     fn size(&self) -> u64 {
         match self {
             Source::File(handle) => handle.primary_header.size,
-            Source::Registry { primary_header, .. } => primary_header.size,
+            Source::Registry { manifest, .. } => manifest.primary_header.size,
         }
     }
 
@@ -71,30 +61,17 @@ impl Source {
                     cluster_progress(ClusterPass::Write, total, block_size),
                 )
             }
-            Source::Registry {
-                image,
-                primary_header,
-                protected_header,
-                digest_table,
-                cluster_start,
-            } => {
-                let clusters = image
-                    .client
-                    .stream_clusters(&image.name, &image.tag, None)?;
-                ImageHandle::stream_write(
-                    primary_header,
-                    protected_header,
-                    digest_table,
-                    clusters,
-                    *cluster_start,
-                    dest,
-                    cluster_progress(
-                        ClusterPass::Write,
-                        digest_table.digest_count as usize,
-                        protected_header.block_size as u64,
-                    ),
-                )
-            }
+            Source::Registry { image, manifest } => image.client.stream_write(
+                &image.name,
+                &image.tag,
+                manifest,
+                dest,
+                cluster_progress(
+                    ClusterPass::Write,
+                    manifest.digest_table.digest_count as usize,
+                    manifest.protected_header.block_size as u64,
+                ),
+            ),
         }
     }
 }
