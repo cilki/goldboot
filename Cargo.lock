@@ -2726,6 +2726,7 @@ dependencies = [
  "cilki",
  "clap",
  "console",
+ "crc32fast",
  "dialoguer",
  "efivar",
  "fatfs",

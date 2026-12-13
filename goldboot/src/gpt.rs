@@ -14,37 +14,6 @@ pub const ESP_TYPE_GUID: Uuid = Uuid::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C9
 /// (alloy) disks.
 pub const GOLDBOOT_ESP_NAME: &str = "goldboot-esp";
 
-/// Lookup table for the IEEE CRC32 polynomial, built once at compile time
-/// rather than rebuilt on every `crc32` call.
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0u32;
-    while i < 256 {
-        let mut c = i;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xedb88320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i as usize] = c;
-        i += 1;
-    }
-    table
-};
-
-/// Compute a CRC32 checksum using the IEEE polynomial (same as used by GPT).
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffffffff;
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xffffffff
-}
-
 /// Parsed primary GPT header fields plus the raw 512-byte sector.
 #[derive(Clone)]
 pub struct GptHeader {
@@ -203,11 +172,11 @@ fn write_gpt_headers<D: Write + Seek>(
     backup[32..40].copy_from_slice(&my_lba.to_le_bytes());
     backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
 
-    let entries_crc = crc32(entries_raw).to_le_bytes();
+    let entries_crc = crc32fast::hash(entries_raw).to_le_bytes();
     for hdr in [&mut primary, &mut backup] {
         hdr[88..92].copy_from_slice(&entries_crc);
         hdr[16..20].fill(0);
-        let header_crc = crc32(&hdr[..header_size]);
+        let header_crc = crc32fast::hash(&hdr[..header_size]);
         hdr[16..20].copy_from_slice(&header_crc.to_le_bytes());
 
         dest.seek(SeekFrom::Start(field(hdr, 72) * 512))?;
@@ -527,9 +496,9 @@ mod tests {
             let mut header = sector[..gpt.header.header_size].to_vec();
             let stored = u32::from_le_bytes(header[16..20].try_into().unwrap());
             header[16..20].fill(0);
-            assert_eq!(crc32(&header), stored, "header CRC");
+            assert_eq!(crc32fast::hash(&header), stored, "header CRC");
             let entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
-            assert_eq!(crc32(&gpt.entries_raw), entries_crc, "entries CRC");
+            assert_eq!(crc32fast::hash(&gpt.entries_raw), entries_crc, "entries CRC");
         }
 
         // The protective MBR covers the disk
