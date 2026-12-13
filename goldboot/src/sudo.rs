@@ -17,6 +17,12 @@ const PRESERVED_ENV: &[&str] = &[
     "RUST_LOG",
 ];
 
+/// Whether this process runs as root.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail
+    unsafe { libc::geteuid() == 0 }
+}
+
 /// Run this program again, with the same arguments, as root through sudo.
 pub fn reinvoke() -> std::io::Result<ExitStatus> {
     let mut args = std::env::args_os();

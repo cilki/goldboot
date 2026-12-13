@@ -1,3 +1,4 @@
+use indicatif::BinaryBytes;
 use std::{
     collections::VecDeque,
     io::{IsTerminal, Read, Write},
@@ -105,21 +106,21 @@ pub fn cluster_progress(
                 "deploy",
                 format!(
                     "Read: {}/s  Write: {}/s  Written: {}",
-                    fmt_bytes(read_speed),
-                    fmt_bytes(window_speed),
-                    fmt_bytes_precise(s.write_bytes as f64),
+                    BinaryBytes(read_speed as u64),
+                    BinaryBytes(window_speed as u64),
+                    BinaryBytes(s.write_bytes),
                 ),
             ),
             ClusterPass::Verify => (
                 "drift",
                 format!(
                     "Read: {}/s  Read total: {}  Mismatches: {}",
-                    fmt_bytes(if window_speed > 0.0 {
+                    BinaryBytes(if window_speed > 0.0 {
                         window_speed
                     } else {
                         read_speed
-                    }),
-                    fmt_bytes_precise(s.read_bytes as f64),
+                    } as u64),
+                    BinaryBytes(s.read_bytes),
                     s.mismatches,
                 ),
             ),
@@ -163,16 +164,4 @@ impl<R: Read> Read for ProgressReader<R> {
 
 pub fn show_progress() -> bool {
     std::io::stdout().is_terminal() && std::env::var("CI").is_err()
-}
-
-fn fmt_bytes(bytes: f64) -> String {
-    use byte_unit::{Byte, UnitType};
-    let unit = Byte::from_u64(bytes as u64).get_appropriate_unit(UnitType::Binary);
-    format!("{:>4.0} {}", unit.get_value(), unit.get_unit())
-}
-
-fn fmt_bytes_precise(bytes: f64) -> String {
-    use byte_unit::{Byte, UnitType};
-    let unit = Byte::from_u64(bytes as u64).get_appropriate_unit(UnitType::Binary);
-    format!("{:.2} {}", unit.get_value(), unit.get_unit())
 }

@@ -58,7 +58,7 @@ pub fn run(
     let theme = super::init::theme();
 
     // If we're not root, ask for confirmation and re-invoke with sudo
-    if !dryrun && !whoami::username().map(|u| u == "root").unwrap_or(false) {
+    if !dryrun && !crate::sudo::is_root() {
         if !Confirm::with_theme(&theme)
             .with_prompt("Root privileges are required. Re-invoke with sudo?")
             .interact()?

@@ -5,7 +5,7 @@ use crate::{
     registry::protocol::{IsoEntry, IsoRef},
 };
 use anyhow::{Result, bail};
-use ubyte::ToByteUnit;
+use indicatif::BinaryBytes;
 
 use super::RegistryArgs;
 
@@ -43,7 +43,7 @@ fn list(registry: &RegistryArgs) -> Result<()> {
         println!(
             "{:50} {:12} {:31} {}",
             entry.iso_ref().to_string(),
-            entry.size.bytes().to_string(),
+            BinaryBytes(entry.size).to_string(),
             date(entry.timestamp),
             &sha256[..sha256.len().min(12)],
         );
@@ -56,7 +56,7 @@ fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
     let entry = registry.client()?.iso_info(&iso)?;
 
     println!("Reference:  {}", entry.iso_ref());
-    println!("Size:       {}", entry.size.bytes());
+    println!("Size:       {}", BinaryBytes(entry.size));
     println!("Added:      {}", date(entry.timestamp));
     println!(
         "SHA256:     {}",
@@ -88,7 +88,7 @@ fn push(file: &Path, reference: &str, replace: bool, registry: &RegistryArgs) ->
         client.push_iso(&iso, handle, len, replace)?
     };
 
-    println!("Pushed {} ({})", entry.iso_ref(), entry.size.bytes());
+    println!("Pushed {} ({})", entry.iso_ref(), BinaryBytes(entry.size));
     println!("Reference it with: {}", config_line(&entry));
     Ok(())
 }

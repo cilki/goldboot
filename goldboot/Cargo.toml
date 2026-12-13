@@ -16,7 +16,6 @@ anyhow = { workspace = true }
 base64 = { version = "0.23", optional = true }
 # TODO replace with sysinfo once it can get unmounted block devices
 block-utils = { version = "0.11.1", optional = true }
-byte-unit = "5.2.6"
 chrono = "0.4.45"
 cilki = { version = "0.2.2", optional = true, features = [
   "project-goldboot",
@@ -65,10 +64,8 @@ tungstenite = { version = "0.30", optional = true, default-features = false, fea
   "rustls-tls-webpki-roots",
 ] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-ubyte = "0.10.4"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4"] }
-whoami = "2.1.3"
 efivar = "2.0.0"
 
 [build-dependencies]

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
-use byte_unit::{Byte, UnitType};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use goldboot_image::{ImageHandle, Manifest};
+use indicatif::BinaryBytes;
 use std::{io::IsTerminal, path::Path, process::ExitCode};
 use tracing::info;
 
@@ -147,11 +147,6 @@ fn describe_target(output: &Path, block_device: bool, image_size: u64) {
     let bold = Style::new().bold();
     let dim = Style::new().dim();
     let warn = Style::new().yellow().bold();
-    let human = |bytes: u64| {
-        Byte::from_u64(bytes)
-            .get_appropriate_unit(UnitType::Binary)
-            .to_string()
-    };
 
     eprintln!();
     eprintln!(
@@ -165,7 +160,11 @@ fn describe_target(output: &Path, block_device: bool, image_size: u64) {
             eprintln!("  {} {:?}", dim.apply_to("type:    "), dev.device_type);
             eprintln!("  {} {:?}", dim.apply_to("media:   "), dev.media_type);
             eprintln!("  {} {:?}", dim.apply_to("fs:      "), dev.fs_type);
-            eprintln!("  {} {}", dim.apply_to("capacity:"), human(dev.capacity));
+            eprintln!(
+                "  {} {}",
+                dim.apply_to("capacity:"),
+                BinaryBytes(dev.capacity)
+            );
             if let Some(serial) = &dev.serial_number {
                 eprintln!("  {} {}", dim.apply_to("serial:  "), serial);
             }
@@ -179,7 +178,11 @@ fn describe_target(output: &Path, block_device: bool, image_size: u64) {
             dim.apply_to("type:    "),
             if meta.is_file() { "file" } else { "other" }
         );
-        eprintln!("  {} {}", dim.apply_to("size:    "), human(meta.len()));
+        eprintln!(
+            "  {} {}",
+            dim.apply_to("size:    "),
+            BinaryBytes(meta.len())
+        );
         if let Some(secs) = meta
             .modified()
             .ok()
@@ -196,6 +199,10 @@ fn describe_target(output: &Path, block_device: bool, image_size: u64) {
         }
     }
 
-    eprintln!("  {} {}", dim.apply_to("writes:  "), human(image_size));
+    eprintln!(
+        "  {} {}",
+        dim.apply_to("writes:  "),
+        BinaryBytes(image_size)
+    );
     eprintln!();
 }

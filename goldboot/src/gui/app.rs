@@ -503,7 +503,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         countdown: (page == Page::BootTargets).then(|| Instant::now() + BOOT_COUNTDOWN),
         page,
         state,
-        is_root: whoami::username().map(|u| u == "root").unwrap_or(false),
+        is_root: crate::sudo::is_root(),
         address: options.registry.clone(),
         auth: options.auth.clone(),
         connecting: false,

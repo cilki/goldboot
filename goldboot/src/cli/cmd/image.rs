@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use crate::registry::{ImageRef, host_without_scheme};
 use anyhow::{Context, Result};
-use ubyte::ToByteUnit;
+use indicatif::BinaryBytes;
 
 use super::{RegistryArgs, registry::RemoteImage};
 
@@ -43,8 +43,8 @@ fn list(registry: &RegistryArgs) -> Result<()> {
         println!(
             "{:50} {:12} {:12} {:31} {}",
             render_ref(Some(host_display), &entry.name, &entry.tag),
-            entry.size.bytes().to_string(),
-            entry.file_size.bytes().to_string(),
+            BinaryBytes(entry.size).to_string(),
+            BinaryBytes(entry.file_size).to_string(),
             chrono::DateTime::from_timestamp(entry.timestamp as i64, 0)
                 .unwrap_or_default()
                 .to_rfc2822(),
@@ -66,7 +66,7 @@ fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
         render_ref(None, &primary_header.name_str(), &primary_header.tag_str(),)
     );
     println!("Content ID:  {}", primary_header.content_id_hex());
-    println!("Size:        {}", primary_header.size.bytes());
+    println!("Size:        {}", BinaryBytes(primary_header.size));
     println!(
         "Date:        {}",
         chrono::DateTime::from_timestamp(primary_header.timestamp as i64, 0)
@@ -78,7 +78,7 @@ fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
     println!(
         "Netboot:     {}",
         match primary_header.netboot_region() {
-            Some((_, size)) => format!("yes ({})", size.bytes()),
+            Some((_, size)) => format!("yes ({})", BinaryBytes(size)),
             None => "no".to_string(),
         }
     );
