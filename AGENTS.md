@@ -189,7 +189,7 @@ a pattern that never matches fails instead of hanging.
 
 Windows has no virtio drivers, so `OsCategory::Windows` VMs get an e1000e NIC
 and an NVMe disk, and files reach the guest on USB drives
-(`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
+(`QemuBuilder::files_on` with `DriveBus::UsbXhci`), where Setup also looks for `Autounattend.xml`.
 `prepare_agent()` attaches the agent's drive (with `goldboot-agent.cmd`) over
 USB; run `WINDOWS_START_AGENT` at the first logon (see `builder/windows`) and
 wait for `WINDOWS_AGENT_READY` on the serial console before connecting.

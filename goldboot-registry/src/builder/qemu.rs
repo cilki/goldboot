@@ -594,7 +594,6 @@ impl QemuProcess {
 pub struct QemuArgs {
     pub bios: Option<String>,
     pub loadvm: Option<String>,
-    pub blockdev: Vec<String>,
     /// None on machines that don't take a boot order from QEMU
     pub boot: Option<String>,
     pub chardev: Vec<String>,
@@ -708,7 +707,6 @@ impl QemuArgs {
         QemuArgs {
             bios,
             loadvm: None,
-            blockdev: vec![],
             chardev: vec![format!(
                 "socket,id=qmp,path={},server=on,wait=off",
                 hardware.qmp_socket.display()
@@ -867,7 +865,6 @@ impl From<QemuArgs> for Vec<String> {
         push("drive", val.drive);
         push("netdev", val.netdev);
         push("vnc", val.vnc);
-        push("blockdev", val.blockdev);
         push("chardev", val.chardev);
         push("serial", val.serial);
         push("mon", val.mon);
@@ -983,58 +980,41 @@ impl QemuBuilder {
         Ok(self)
     }
 
-    /// Update -vga
-    pub fn vga(mut self, arg: &str) -> Self {
-        self.args.vga = arg.to_string();
-        self
-    }
-
     /// Update -cpu
     pub fn cpu(mut self, arg: &str) -> Self {
         self.args.cpu = Some(arg.to_string());
         self
     }
 
-    /// Create a temporary FAT filesystem with the given contents and append it
-    /// to the invocation.
-    pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
-        self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
-        Ok(self)
+    /// Attach a read-only FAT drive holding the given files on the given
+    /// bus. Paths may contain `/` to create directories. Every OS can read a
+    /// USB drive without extra drivers, and Windows Setup searches removable
+    /// drives for its answer file (`Autounattend.xml`).
+    pub fn files_on(self, bus: DriveBus, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+        self.attach_files(bus, files, fatfs::FormatVolumeOptions::new())
     }
 
-    /// [`Self::drive_files`] with a volume label (padded with spaces), for
+    /// [`Self::files_on`] virtio with a volume label (padded with spaces), for
     /// guests that look for a drive by its label.
     pub fn labeled_drive_files(
-        mut self,
+        self,
         label: [u8; 11],
         files: HashMap<String, Vec<u8>>,
     ) -> Result<Self> {
         let options = fatfs::FormatVolumeOptions::new().volume_label(label);
-        let fs_path = self.sized_fat_image(files, options)?;
-        self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
-        Ok(self)
+        self.attach_files(DriveBus::Virtio, files, options)
     }
 
-    /// Create a temporary FAT filesystem with the given contents and attach
-    /// it as a USB drive. Unlike a virtio drive, every OS can read it without
-    /// extra drivers, and Windows Setup searches removable drives for its
-    /// answer file (`Autounattend.xml`). Paths may contain `/` to create
-    /// directories.
-    pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
-        self.args.attach_read_only(&fs_path, DriveBus::UsbXhci)?;
-        Ok(self)
-    }
-
-    /// Format a FAT filesystem image of the given size holding the given
-    /// files. Paths may contain `/` to create directories.
-    fn fat_image(
-        &self,
+    fn attach_files(
+        mut self,
+        bus: DriveBus,
         files: HashMap<String, Vec<u8>>,
-        fs_size: u64,
         options: fatfs::FormatVolumeOptions,
-    ) -> Result<PathBuf> {
+    ) -> Result<Self> {
+        // Room for the filesystem's own structures
+        let size: u64 = files.values().map(|c| c.len() as u64).sum();
+        let fs_size = size + size / 8 + 1024 * 1024;
+
         let fs_path = self.temp.join(super::random_name());
         debug!(fs_path = ?fs_path, fs_size, "Formatting FAT filesystem");
 
@@ -1065,43 +1045,10 @@ impl QemuBuilder {
             let mut file = root_dir.create_file(path)?;
             file.write_all(content)?;
         }
+        drop(root_dir);
+        fs.unmount()?;
 
-        Ok(fs_path)
-    }
-
-    /// Format a FAT filesystem sized for the given files, with a buffer of
-    /// extra space for the filesystem's own structures.
-    fn sized_fat_image(
-        &self,
-        files: HashMap<String, Vec<u8>>,
-        options: fatfs::FormatVolumeOptions,
-    ) -> Result<PathBuf> {
-        let size: u64 = files.values().map(|c| c.len() as u64).sum();
-        self.fat_image(files, size + size / 8 + 1024 * 1024, options)
-    }
-
-    /// Create a temporary FAT filesystem with the given contents and append it
-    /// to the invocation.
-    pub fn floppy_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        const FLOPPY_SIZE: u64 = 1474560;
-
-        if files.values().map(|c| c.len() as u64).sum::<u64>() > FLOPPY_SIZE {
-            bail!("Too large for floppy drive");
-        }
-        let fs_path = self.fat_image(
-            files,
-            FLOPPY_SIZE,
-            fatfs::FormatVolumeOptions::new()
-                .fat_type(fatfs::FatType::Fat12)
-                .sectors_per_track(18),
-        )?;
-
-        // TODO dynamic f0
-        self.args.device.push("floppy,drive=f0".to_string());
-        self.args.blockdev.push(format!(
-            "driver=file,node-name=f0,filename={}",
-            fs_path.display()
-        ));
+        self.args.attach_read_only(&fs_path, bus)?;
         Ok(self)
     }
 

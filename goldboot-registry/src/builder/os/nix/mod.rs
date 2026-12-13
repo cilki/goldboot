@@ -18,7 +18,7 @@ use crate::{
             arch::Arch, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
             partition_layout::PartitionLayout,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        qemu::{DriveBus, GuestConnection, OsCategory, QemuBuilder, serial_tty},
         steps::{PostStep, PreStep},
     },
     enter, screenshot, wait, wait_text_ocr, wait_text_serial,
@@ -261,7 +261,7 @@ impl BuildImage for NixOs {
                 shell_quote(&format!("/mnt{}", nix_secret.path.display()))
             ));
         }
-        let mut qemu = qemu_builder.drive_files(files)?.start()?;
+        let mut qemu = qemu_builder.files_on(DriveBus::Virtio, files)?.start()?;
 
         let mut install = vec![
             "mkdir /goldboot".to_string(),
