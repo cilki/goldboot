@@ -88,31 +88,11 @@ pub struct Gpt {
     pub entries_raw: Vec<u8>,
 }
 
-/// GPT type GUIDs are stored on disk in mixed-endian form (first three fields
-/// little-endian, last two big-endian). Convert to a `Uuid`.
-fn guid_from_disk(buf: &[u8; 16]) -> Uuid {
-    let d1 = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    let d2 = u16::from_le_bytes(buf[4..6].try_into().unwrap());
-    let d3 = u16::from_le_bytes(buf[6..8].try_into().unwrap());
-    let mut tail = [0u8; 8];
-    tail.copy_from_slice(&buf[8..16]);
-    Uuid::from_fields(d1, d2, d3, &tail)
-}
-
-/// Inverse of `guid_from_disk`.
-fn guid_to_disk(uuid: &Uuid) -> [u8; 16] {
-    let (d1, d2, d3, tail) = uuid.as_fields();
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&d1.to_le_bytes());
-    out[4..6].copy_from_slice(&d2.to_le_bytes());
-    out[6..8].copy_from_slice(&d3.to_le_bytes());
-    out[8..16].copy_from_slice(tail);
-    out
-}
-
+/// GUIDs are stored on disk in mixed-endian form (first three fields
+/// little-endian, last two big-endian), which is `Uuid`'s `_le` byte order.
 fn parse_entry(index: u32, raw: &[u8]) -> PartitionEntry {
-    let type_guid = guid_from_disk(raw[0..16].try_into().unwrap());
-    let unique_guid = guid_from_disk(raw[16..32].try_into().unwrap());
+    let type_guid = Uuid::from_bytes_le(raw[0..16].try_into().unwrap());
+    let unique_guid = Uuid::from_bytes_le(raw[16..32].try_into().unwrap());
     let first_lba = u64::from_le_bytes(raw[32..40].try_into().unwrap());
     let last_lba = u64::from_le_bytes(raw[40..48].try_into().unwrap());
     let attributes = u64::from_le_bytes(raw[48..56].try_into().unwrap());
@@ -199,29 +179,42 @@ pub fn read_gpt<D: Read + Seek>(dest: &mut D) -> Result<Option<Gpt>> {
     }))
 }
 
-/// Write the partition entries blob at `entries_lba` and update the GPT header
-/// at `header_lba` so its PartitionEntriesCRC32 and HeaderCRC32 fields reflect
-/// `entries_raw`. Other header fields are left as-is in `hdr_sector` and the
-/// caller is responsible for setting them before calling this.
-fn write_gpt_table<D: Write + Seek>(
+/// Write `entries_raw` and the GPT header `primary` where its MyLBA and
+/// PartitionEntryLBA fields say, then the backup copies of both at the end of
+/// the disk: the backup header at the primary's AlternateLBA and the entries
+/// just before it. The backup header is the primary with MyLBA and
+/// AlternateLBA swapped and PartitionEntryLBA pointing at its own copy of the
+/// entries. Both headers get their CRCs recomputed; every other field is the
+/// caller's to set.
+fn write_gpt_headers<D: Write + Seek>(
     dest: &mut D,
-    header_lba: u64,
-    entries_lba: u64,
-    hdr_sector: &mut [u8; 512],
+    mut primary: [u8; 512],
     header_size: usize,
     entries_raw: &[u8],
 ) -> Result<()> {
-    // Update the entries CRC and zero the header CRC before recomputing it.
-    let entries_crc = crc32(entries_raw);
-    hdr_sector[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    hdr_sector[16..20].copy_from_slice(&[0u8; 4]);
-    let header_crc = crc32(&hdr_sector[..header_size]);
-    hdr_sector[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    let field =
+        |hdr: &[u8; 512], at: usize| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
+    let my_lba = field(&primary, 24);
+    let alternate_lba = field(&primary, 32);
+    let backup_entries_lba = alternate_lba - entries_raw.len().div_ceil(512) as u64;
 
-    dest.seek(SeekFrom::Start(entries_lba * 512))?;
-    dest.write_all(entries_raw)?;
-    dest.seek(SeekFrom::Start(header_lba * 512))?;
-    dest.write_all(hdr_sector)?;
+    let mut backup = primary;
+    backup[24..32].copy_from_slice(&alternate_lba.to_le_bytes());
+    backup[32..40].copy_from_slice(&my_lba.to_le_bytes());
+    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+
+    let entries_crc = crc32(entries_raw).to_le_bytes();
+    for hdr in [&mut primary, &mut backup] {
+        hdr[88..92].copy_from_slice(&entries_crc);
+        hdr[16..20].fill(0);
+        let header_crc = crc32(&hdr[..header_size]);
+        hdr[16..20].copy_from_slice(&header_crc.to_le_bytes());
+
+        dest.seek(SeekFrom::Start(field(hdr, 72) * 512))?;
+        dest.write_all(entries_raw)?;
+        dest.seek(SeekFrom::Start(field(hdr, 24) * 512))?;
+        dest.write_all(&hdr[..])?;
+    }
     Ok(())
 }
 
@@ -229,8 +222,8 @@ fn write_gpt_table<D: Write + Seek>(
 /// The name is truncated to 36 UTF-16 code units.
 fn entry_to_disk(entry: &PartitionEntry, entry_size: usize) -> Vec<u8> {
     let mut raw = vec![0u8; entry_size];
-    raw[0..16].copy_from_slice(&guid_to_disk(&entry.type_guid));
-    raw[16..32].copy_from_slice(&guid_to_disk(&entry.unique_guid));
+    raw[0..16].copy_from_slice(&entry.type_guid.to_bytes_le());
+    raw[16..32].copy_from_slice(&entry.unique_guid.to_bytes_le());
     raw[32..40].copy_from_slice(&entry.first_lba.to_le_bytes());
     raw[40..48].copy_from_slice(&entry.last_lba.to_le_bytes());
     raw[48..56].copy_from_slice(&entry.attributes.to_le_bytes());
@@ -259,7 +252,6 @@ pub fn write_gpt<D: Write + Seek>(
     let entry_sectors = NUM_ENTRIES as u64 * ENTRY_SIZE as u64 / 512;
     let first_usable_lba = 2 + entry_sectors;
     let last_usable_lba = disk_last_lba - 1 - entry_sectors;
-    let backup_entries_lba = disk_last_lba - entry_sectors;
 
     if entries.len() > NUM_ENTRIES as usize {
         anyhow::bail!("Too many partitions: {}", entries.len());
@@ -296,35 +288,21 @@ pub fn write_gpt<D: Write + Seek>(
     dest.seek(SeekFrom::Start(0))?;
     dest.write_all(&mbr)?;
 
-    // Header template shared by primary and backup.
+    // The primary header; `write_gpt_headers` derives the backup from it
     let mut hdr = [0u8; 512];
     hdr[0..8].copy_from_slice(b"EFI PART");
     hdr[8..12].copy_from_slice(&[0x00, 0x00, 0x01, 0x00]);
     hdr[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
     hdr[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
     hdr[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    hdr[56..72].copy_from_slice(&guid_to_disk(&Uuid::new_v4()));
+    hdr[56..72].copy_from_slice(&Uuid::new_v4().to_bytes_le());
     hdr[80..84].copy_from_slice(&NUM_ENTRIES.to_le_bytes());
     hdr[84..88].copy_from_slice(&(ENTRY_SIZE as u32).to_le_bytes());
 
-    let mut primary = hdr;
-    primary[24..32].copy_from_slice(&1u64.to_le_bytes());
-    primary[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
-    primary[72..80].copy_from_slice(&2u64.to_le_bytes());
-    write_gpt_table(dest, 1, 2, &mut primary, HEADER_SIZE, &entries_raw)?;
-
-    let mut backup = hdr;
-    backup[24..32].copy_from_slice(&disk_last_lba.to_le_bytes());
-    backup[32..40].copy_from_slice(&1u64.to_le_bytes());
-    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
-    write_gpt_table(
-        dest,
-        disk_last_lba,
-        backup_entries_lba,
-        &mut backup,
-        HEADER_SIZE,
-        &entries_raw,
-    )?;
+    hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+    hdr[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
+    hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+    write_gpt_headers(dest, hdr, HEADER_SIZE, &entries_raw)?;
 
     debug!(disk_size, partitions = entries.len(), "Wrote fresh GPT");
     Ok(())
@@ -353,9 +331,8 @@ pub fn fit_to_disk(path: &Path, extend: bool) -> Result<Option<PartitionEntry>> 
 
     // A block device's metadata has no length, but seeking finds its end
     let disk_last_lba = dest.seek(SeekFrom::End(0))? / 512 - 1;
-    // The backup header takes the last LBA, and its entries the 32 before it
-    let backup_entries_lba = disk_last_lba - 32;
-    let last_usable_lba = disk_last_lba - 33;
+    // The backup header takes the last LBA, and its entries the ones before it
+    let last_usable_lba = disk_last_lba - 1 - gpt.entries_raw.len().div_ceil(512) as u64;
 
     let mut extended = None;
     if extend && let Some(last) = gpt.entries.iter().max_by_key(|e| e.first_lba) {
@@ -389,30 +366,8 @@ pub fn fit_to_disk(path: &Path, extend: bool) -> Result<Option<PartitionEntry>> 
     // AlternateLBA and LastUsableLBA
     primary[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
     primary[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    write_gpt_table(
-        &mut dest,
-        gpt.header.my_lba,
-        gpt.header.part_entry_lba,
-        &mut primary,
-        gpt.header.header_size,
-        &gpt.entries_raw,
-    )?;
-
-    // The backup header is the primary with MyLBA and AlternateLBA swapped,
-    // and PartitionEntryLBA pointing at its own copy of the entries
-    let mut backup = primary;
-    backup[24..32].copy_from_slice(&disk_last_lba.to_le_bytes());
-    backup[32..40].copy_from_slice(&gpt.header.my_lba.to_le_bytes());
-    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
-    write_gpt_table(
-        &mut dest,
-        disk_last_lba,
-        backup_entries_lba,
-        &mut backup,
-        gpt.header.header_size,
-        &gpt.entries_raw,
-    )?;
-    debug!(disk_last_lba, backup_entries_lba, "Wrote backup GPT header");
+    write_gpt_headers(&mut dest, primary, gpt.header.header_size, &gpt.entries_raw)?;
+    debug!(disk_last_lba, "Moved the backup GPT to the end of the disk");
 
     // The kernel is asked to re-read the partition table next, and would
     // read a stale GPT if this hadn't reached the disk
