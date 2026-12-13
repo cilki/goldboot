@@ -416,6 +416,29 @@ impl VncConnection {
         Ok(())
     }
 
+    /// Poll the screen until `matches` accepts it, failing once `deadline`
+    /// passes.
+    fn wait_for_screen(
+        &mut self,
+        deadline: Instant,
+        what: &str,
+        mut matches: impl FnMut(&VncScreenshot) -> Result<bool>,
+    ) -> Result<()> {
+        let mut polls = 0u64;
+        loop {
+            self.check_wait(deadline, what)?;
+            polls += 1;
+            std::thread::sleep(Duration::from_millis(rand::rng().random_range(500..1000)));
+
+            if matches(&self.screenshot()?)? {
+                debug!(polls, "Finished waiting for {what}");
+                // Don't continue immediately
+                std::thread::sleep(Duration::from_secs(1));
+                return Ok(());
+            }
+        }
+    }
+
     /// Run the given sequence of VNC commands.
     ///
     /// When the build allows holds, a `hold!()` marker or a failing command
@@ -555,78 +578,32 @@ impl VncConnection {
             }
             VncCmd::WaitScreen(hash) => {
                 debug!("Waiting for screen hash to equal: {}", hash);
-
-                // Track the screen hash over time because we should
-                // exit if nothing happens for a really long time.
-                let mut running_hash = String::new();
-                let mut running_count = 0;
-                let mut total_count = 0;
-
-                loop {
-                    self.check_wait(deadline, "the screen to match a hash")?;
-                    total_count += 1;
-                    running_count += 1;
-
-                    std::thread::sleep(Duration::from_millis(rand::rng().random_range(500..1000)));
-
-                    let screenshot = self.screenshot()?;
-                    if &screenshot.hash() == hash {
-                        debug!(total_count, "Finished screen wait");
-
-                        // Don't continue immediately
-                        std::thread::sleep(Duration::from_secs(1));
-                        break;
-                    } else if screenshot.hash() == running_hash {
-                        // TODO configurable
-                        if running_count > 600 {
-                            bail!("Screen has not changed in 600 sec");
-                        }
-                    } else {
-                        running_hash = screenshot.hash();
-                        running_count = 0;
-                    }
-                }
+                self.wait_for_screen(deadline, "the screen to match a hash", |screen| {
+                    Ok(&screen.hash() == hash)
+                })?;
             }
             VncCmd::WaitScreenRect(hash, top, left, width, height) => {
                 debug!("Waiting for screen hash to equal: {}", hash);
-                loop {
-                    self.check_wait(deadline, "part of the screen to match a hash")?;
-                    std::thread::sleep(Duration::from_secs(1));
-
+                let rect = vnc::Rect {
+                    top: *top,
+                    left: *left,
+                    width: *width,
+                    height: *height,
+                };
+                self.wait_for_screen(deadline, "part of the screen to match a hash", |screen| {
                     // If the trim fails, the screen may not be the right size yet
-                    if let Ok(screenshot) = self.screenshot()?.trim(vnc::Rect {
-                        top: *top,
-                        left: *left,
-                        width: *width,
-                        height: *height,
-                    }) {
-                        if &screenshot.hash() == hash {
-                            // Wait a few before continuing
-                            std::thread::sleep(Duration::from_secs(1));
-                            break;
-                        }
-                    }
-                }
+                    Ok(screen.trim(rect).is_ok_and(|part| &part.hash() == hash))
+                })?;
             }
             VncCmd::WaitTextOcr(pattern) => {
                 let re = regex::Regex::new(pattern)?;
                 debug!("Waiting for text matching: {}", pattern);
-
-                let mut total_count = 0u64;
-                loop {
-                    self.check_wait(deadline, &format!("on-screen text matching '{pattern}'"))?;
-                    total_count += 1;
-                    std::thread::sleep(Duration::from_millis(rand::rng().random_range(500..1000)));
-
-                    let text = self.screenshot()?.ocr_text()?;
+                let what = format!("on-screen text matching '{pattern}'");
+                self.wait_for_screen(deadline, &what, |screen| {
+                    let text = screen.ocr_text()?;
                     trace!("OCR text: {}", &text);
-
-                    if re.is_match(&text) {
-                        debug!(total_count, "Finished text wait");
-                        std::thread::sleep(Duration::from_secs(1));
-                        break;
-                    }
-                }
+                    Ok(re.is_match(&text))
+                })?;
             }
             VncCmd::WaitTextSerial(pattern) => {
                 let Some(serial) = &self.serial else {
