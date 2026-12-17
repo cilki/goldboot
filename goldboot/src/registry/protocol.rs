@@ -228,6 +228,9 @@ pub enum PromptAnswer {
 /// resends every answer so far and gets back the next question.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct OsConfigRequest {
+    /// The name of the image the element is built into, which becomes its
+    /// `name`.
+    pub name: String,
     /// When false, the default configuration is returned without prompting.
     pub prompt: bool,
     #[serde(default)]

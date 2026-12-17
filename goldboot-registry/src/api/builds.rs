@@ -61,11 +61,13 @@ pub struct CreateParams {
 }
 
 /// `POST /v1/builds` — the body is a tar archive of the context directory.
+/// Starts a build of each image its config defines, or only of the one called
+/// `name`.
 pub async fn create(
     manager: Extension<Arc<BuildManager>>,
     Query(params): Query<CreateParams>,
     req: Request,
-) -> Result<(StatusCode, Json<BuildStatus>), ApiError> {
+) -> Result<(StatusCode, Json<BuildListResponse>), ApiError> {
     let manager = manager.0.clone();
     let body = tokio_util::io::StreamReader::new(
         req.into_body()
@@ -73,7 +75,7 @@ pub async fn create(
             .map_err(std::io::Error::other),
     );
 
-    let build = blocking(move || {
+    let builds = blocking(move || {
         let id = BuildManager::new_id();
         let context_dir = manager.context_dir(&id);
 
@@ -106,8 +108,15 @@ pub async fn create(
     })
     .await?;
 
-    info!(event = "build.start", build = %build.id, image = %build.name, tag = %build.tag);
-    Ok((StatusCode::CREATED, Json(build.status())))
+    for build in &builds {
+        info!(event = "build.start", build = %build.id, image = %build.name, tag = %build.tag);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(BuildListResponse {
+            builds: builds.iter().map(|b| b.status()).collect(),
+        }),
+    ))
 }
 
 /// `GET /v1/builds`

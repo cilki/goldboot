@@ -64,6 +64,13 @@ fn start_registry_with_url() -> Result<(TempDir, tokio::runtime::Runtime, Client
     Ok((dir, rt, client, url))
 }
 
+/// The config of an Alpine image with the given install media.
+fn alpine(name: &str, iso: &str) -> String {
+    format!(
+        r#"AlpineLinux(name: ImageName("{name}"), users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: {iso})"#
+    )
+}
+
 /// Archive a context directory holding a single config file.
 fn context(file: &str, content: &str) -> Result<Vec<u8>> {
     let mut archive = tar::Builder::new(Vec::new());
@@ -87,23 +94,29 @@ fn os_types_configure_over_http() -> Result<()> {
     assert!(alpine.alloy);
     assert!(!alpine.architectures.is_empty());
 
-    // The default config needs no answers
+    // The default config needs no answers, only the name of its image
+    let named = |prompt: bool, answers: Vec<PromptAnswer>| OsConfigRequest {
+        name: "image".into(),
+        prompt,
+        answers,
+    };
     let OsConfigResponse::Config { ron } =
-        client.os_config("AlpineLinux", &OsConfigRequest::default())?
+        client.os_config("AlpineLinux", &named(false, vec![]))?
     else {
         panic!("expected a config");
     };
     assert!(ron.starts_with("AlpineLinux("));
+    assert!(ron.contains(r#"name: ImageName("image")"#), "{ron}");
+    assert!(
+        client
+            .os_config("AlpineLinux", &OsConfigRequest::default())
+            .is_err()
+    );
 
     // Prompting hands back one question at a time
     let mut answers = Vec::new();
-    let OsConfigResponse::Question { question, .. } = client.os_config(
-        "AlpineLinux",
-        &OsConfigRequest {
-            prompt: true,
-            answers: answers.clone(),
-        },
-    )?
+    let OsConfigResponse::Question { question, .. } =
+        client.os_config("AlpineLinux", &named(true, answers.clone()))?
     else {
         panic!("expected a question");
     };
@@ -111,13 +124,8 @@ fn os_types_configure_over_http() -> Result<()> {
 
     // ... and the next request, carrying the answer, moves on to another
     answers.push(PromptAnswer::Text("32G".into()));
-    let OsConfigResponse::Question { question: next, .. } = client.os_config(
-        "AlpineLinux",
-        &OsConfigRequest {
-            prompt: true,
-            answers,
-        },
-    )?
+    let OsConfigResponse::Question { question: next, .. } =
+        client.os_config("AlpineLinux", &named(true, answers))?
     else {
         panic!("expected a second question");
     };
@@ -152,17 +160,48 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     );
     assert!(client.list_builds()?.is_empty());
 
-    // This build fails before it gets as far as a VM: the ISO is unreachable
-    let build = client.start_build(
-        None,
+    // A config named after its image is no longer one
+    let unreachable = r#"Iso(url: "file:///nonexistent.iso", checksum: None)"#;
+    let image = alpine("image", unreachable);
+    let error = client
+        .start_build(
+            None,
+            None,
+            false,
+            false,
+            context("image.goldboot.ron", &image)?,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no goldboot.ron"), "{error}");
+
+    // Nor is there a build for an image the config doesn't define
+    let config = format!("[{image}, {}]", alpine("other", unreachable));
+    let error = client
+        .start_build(
+            Some("missing"),
+            None,
+            false,
+            false,
+            context("goldboot.ron", &config)?,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("it defines: image, other"), "{error}");
+    assert!(client.list_builds()?.is_empty());
+
+    // These builds fail before they get as far as a VM: the ISO is
+    // unreachable. Only the image asked for is built.
+    let builds = client.start_build(
+        Some("image"),
         Some("v1"),
         true,
         false,
-        context(
-            "image.goldboot.ron",
-            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
-        )?,
+        context("goldboot.ron", &config)?,
     )?;
+    let [build] = builds.as_slice() else {
+        panic!("expected one build, got {}", builds.len());
+    };
     assert_eq!(build.name, "image");
     assert_eq!(build.tag, "v1");
 
@@ -205,6 +244,26 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
 
     assert_eq!(client.list_builds()?.len(), 1);
     assert!(client.build_status("missing").is_err());
+
+    // Without a name, every image of the config gets a build
+    let builds = client.start_build(
+        None,
+        Some("v2"),
+        false,
+        false,
+        context("goldboot.ron", &config)?,
+    )?;
+    let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["image", "other"]);
+    assert_ne!(builds[0].id, builds[1].id);
+    for build in &builds {
+        assert_eq!(build.tag, "v2");
+        assert_eq!(
+            finished_build(&client, &build.id)?.state,
+            BuildState::Failed
+        );
+    }
+    assert_eq!(client.list_builds()?.len(), 3);
 
     // Nothing was stored, and the build's scratch files are gone
     assert!(client.list_images()?.is_empty());
@@ -330,17 +389,20 @@ fn builds_look_up_registry_isos() -> Result<()> {
     let (_dir, _rt, client) = start_registry()?;
 
     // A missing ISO fails the build with a hint on how to provide it
-    let build = client.start_build(
+    let builds = client.start_build(
         None,
         Some("v1"),
         false,
         false,
         context(
-            "image.goldboot.ron",
-            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "registry:alpine:missing", checksum: None))"#,
+            "goldboot.ron",
+            &alpine(
+                "image",
+                r#"Iso(url: "registry:alpine:missing", checksum: None)"#,
+            ),
         )?,
     )?;
-    let status = finished_build(&client, &build.id)?;
+    let status = finished_build(&client, &builds[0].id)?;
     assert_eq!(status.state, BuildState::Failed);
     let error = status.error.unwrap_or_default();
     assert!(error.contains("goldboot iso push"), "{error}");
@@ -348,17 +410,20 @@ fn builds_look_up_registry_isos() -> Result<()> {
     // So does a checksum that doesn't match what was uploaded
     let iso = IsoRef::parse("alpine:v1")?;
     client.push_iso(&iso, std::io::Cursor::new(b"media".to_vec()), 5, false)?;
-    let build = client.start_build(
+    let builds = client.start_build(
         None,
         Some("v2"),
         false,
         false,
         context(
-            "image.goldboot.ron",
-            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: Iso(url: "registry:alpine:v1", checksum: Some("sha256:00")))"#,
+            "goldboot.ron",
+            &alpine(
+                "image",
+                r#"Iso(url: "registry:alpine:v1", checksum: Some("sha256:00"))"#,
+            ),
         )?,
     )?;
-    let status = finished_build(&client, &build.id)?;
+    let status = finished_build(&client, &builds[0].id)?;
     assert_eq!(status.state, BuildState::Failed);
     let error = status.error.unwrap_or_default();
     assert!(error.contains("Hash mismatch for ISO alpine:v1"), "{error}");

@@ -58,7 +58,9 @@ a secret alone doesn't discard checkpoints.
 2. Annotate the struct with `#[goldboot_macros::Os(architectures(...))]` and
    derive
    `Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt`.
-3. Use shared option types from `builder::options` where applicable (hostname,
+3. Give it a `name: ImageName` field (`options::image_name`), which every OS
+   needs: it names the image the element is built into, and `#[Os]` reads it.
+   Use shared option types from `builder::options` where applicable (hostname,
    locale, timezone, ntp, packages, unix_users, iso, size, arch). The root
    password is that of the `root` entry of `UnixUsers`, which validation
    requires; create accounts from `UnixUsers::others()`.
@@ -120,7 +122,7 @@ Then loop:
    restarted after every change to a builder, because the builders are
    compiled into it. Give it a `TMPDIR` that outlives the shell you start it
    from.
-2. In a directory holding a `<name>.goldboot.ron` for the new OS, run
+2. In a directory holding a `goldboot.ron` for the new OS, run
    `goldboot build --hold .`. It returns once the build is held at the
    `hold!()` (or at a command that failed).
 3. Look at the VM: `goldboot vm screenshot` writes a PNG to read,

@@ -64,8 +64,8 @@ easily deployable package.
 Like Docker, `goldboot` is split into a client and a daemon. The daemon
 (`goldboot-registry`) builds images in virtual machines and stores them; the
 `goldboot` command talks to it over HTTP to start builds, manage images, and
-pull them onto real hardware. Every command that involves images needs a
-running registry.
+pull them onto real hardware. Every command that involves images needs a running
+registry.
 
 ## Installation
 
@@ -176,10 +176,10 @@ steps:
 ## Registry
 
 `goldboot-registry` is the daemon that builds, stores, and serves `goldboot`
-images. It intentionally does **not** terminate TLS and does **not** perform
-any authentication of its own — both jobs belong to a reverse proxy like
-nginx, which is already battle-tested and far more flexible (LDAP, mTLS,
-oauth2-proxy, IP allowlists, etc.).
+images. It intentionally does **not** terminate TLS and does **not** perform any
+authentication of its own — both jobs belong to a reverse proxy like nginx,
+which is already battle-tested and far more flexible (LDAP, mTLS, oauth2-proxy,
+IP allowlists, etc.).
 
 ### Running the server
 
@@ -190,14 +190,13 @@ goldboot-registry \
 ```
 
 Builds run on the registry's host, so it needs QEMU (`qemu-system-*` and
-`qemu-img`), UEFI firmware for each architecture it builds (usually shipped
-with QEMU or in the distribution's `ovmf`/`edk2-ovmf` and `aavmf`/`edk2-aarch64`
+`qemu-img`), UEFI firmware for each architecture it builds (usually shipped with
+QEMU or in the distribution's `ovmf`/`edk2-ovmf` and `aavmf`/`edk2-aarch64`
 packages), and, for reasonable build times, access to `/dev/kvm`.
 
-> [!WARNING]
-> Anyone who can reach the registry's API can run virtual machines on its
-> host and, through build pre-steps, arbitrary commands. It binds to loopback
-> by default; only expose it through a proxy that authenticates.
+> [!WARNING] Anyone who can reach the registry's API can run virtual machines on
+> its host and, through build pre-steps, arbitrary commands. It binds to
+> loopback by default; only expose it through a proxy that authenticates.
 
 ### Pointing the client at it
 
@@ -211,8 +210,8 @@ goldboot --registry registry.example.com image list
 export GOLDBOOT_REGISTRY=registry.example.com
 ```
 
-An image reference that names a host (`registry.example.com/archlinux:v1`)
-uses that registry instead.
+An image reference that names a host (`registry.example.com/archlinux:v1`) uses
+that registry instead.
 
 ### nginx in front of it
 
@@ -257,9 +256,8 @@ htpasswd -B -c /etc/nginx/goldboot.htpasswd alice
 
 ### Authentication
 
-The `goldboot` client speaks HTTPS by default (type `http://` explicitly to
-opt out) and can send HTTP Basic Auth credentials when the proxy requires
-them:
+The `goldboot` client speaks HTTPS by default (type `http://` explicitly to opt
+out) and can send HTTP Basic Auth credentials when the proxy requires them:
 
 ```sh
 goldboot image list --registry registry.example.com \
@@ -277,23 +275,22 @@ goldboot image list
 
 ### Moving images between registries
 
-Images are built directly into the registry. To copy one elsewhere, pull it
-into a `.gb` file and push that file to the other registry:
+Images are built directly into the registry. To copy one elsewhere, pull it into
+a `.gb` file and push that file to the other registry:
 
 ```sh
 goldboot image pull archlinux:v1 --output archlinux.gb
 goldboot image push archlinux.gb --registry registry.example.com
 ```
 
-If your proxy uses a self-signed TLS certificate (homelab, internal CA),
-drop the CA bundle at `~/.config/goldboot/registry-cas.pem` and the client
-will trust it without disabling certificate verification.
+If your proxy uses a self-signed TLS certificate (homelab, internal CA), drop
+the CA bundle at `~/.config/goldboot/registry-cas.pem` and the client will trust
+it without disabling certificate verification.
 
 ### Install media that can't be downloaded
 
-Some install media (Windows, for example) has no stable download link. Upload
-it to the registry's ISO library and reference it from a config by name and
-tag:
+Some install media (Windows, for example) has no stable download link. Upload it
+to the registry's ISO library and reference it from a config by name and tag:
 
 ```sh
 goldboot iso push Win11_24H2_English_x64.iso windows-11:24h2-amd64
@@ -308,12 +305,12 @@ iso: Iso(url: "registry:windows-11:24h2-amd64", checksum: Some("sha256:...")),
 
 ### PXE netboot
 
-The registry can netboot machines directly: build an image with
-`netboot: true` in its OS config, map the machine's MAC address to the
-image, and the registry serves a bootable UKI (kernel + initrd + cmdline in
-a single EFI binary) over TFTP. See the
-[goldboot-registry README](goldboot-registry/README.md#pxe-netboot) for
-setup details and a dnsmasq example.
+The registry can netboot machines directly: build an image with `netboot: true`
+in its OS config, map the machine's MAC address to the image, and the registry
+serves a bootable UKI (kernel + initrd + cmdline in a single EFI binary) over
+TFTP. See the
+[goldboot-registry README](goldboot-registry/README.md#pxe-netboot) for setup
+details and a dnsmasq example.
 
 ## Examples
 
@@ -322,12 +319,12 @@ contains example configurations of all supported OS types and system
 architectures. They are built on a weekly schedule against the latest version of
 `goldboot`.
 
-| Linux                                                                                     | Windows                                                                                           | macos                                                                                     |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Linux                                                                                             | Windows                                                                                           | macos                                                                                    |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | Alpine ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)        | Windows 10 ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | macOS ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| Arch Linux ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                   |                                                                                           |
-| Debian ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)        |                                                                                                   |                                                                                           |
-| Ubuntu ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)        |                                                                                                   |                                                                                           |
+| Arch Linux ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                   |                                                                                          |
+| Debian ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)        |                                                                                                   |                                                                                          |
+| Ubuntu ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)        |                                                                                                   |                                                                                          |
 
 ## Example walkthrough
 
@@ -340,8 +337,8 @@ in version control):
 mkdir Test && cd Test
 ```
 
-Make sure a registry is running (see [Registry](#registry)), then initialize
-the directory and choose `ArchLinux` to start with:
+Make sure a registry is running (see [Registry](#registry)), then initialize the
+directory and choose `ArchLinux` to start with:
 
 ```sh
 goldboot init \
@@ -349,13 +346,14 @@ goldboot init \
   --os ArchLinux
 ```
 
-This will create `Test.goldboot.ron` which contains configuration options that
-can be tweaked to suit your needs. For example:
+This will create `goldboot.ron` which contains configuration options that can be
+tweaked to suit your needs. For example:
 
 ```ron
 ArchLinux(
+    name: "Test",
     arch: Arch(Amd64),
-    minimum_size: MinimumSize("20 GiB"),
+    minimum_size: "20 GiB",
     iso: (
         url: "http://mirrors.edge.kernel.org/archlinux/iso/latest/archlinux-2026.03.01-x86_64.iso",
         checksum: None,
@@ -368,6 +366,11 @@ There are many ways to customize the image, but for now just build it:
 ```sh
 goldboot build .
 ```
+
+A `goldboot.ron` can define more than one image: write a list of elements, each
+with the `name` of the image it's built into. `goldboot build .` builds all of
+them, and `goldboot build --name Test .` only the one called `Test`. Elements
+that share a name are combined into a single multiboot image.
 
 The registry runs the build and stores the resulting image, which shows up in
 `goldboot image list`. To deploy the image to the local machine, install
@@ -444,14 +447,14 @@ secrets: [
 All of a config's secrets share one passphrase. `goldboot edit` asks for it,
 unless `--passphrase-file` names a file that holds it or `$GOLDBOOT_PASSPHRASE`
 is set, and asks for a new one the first time a config gets a secret. Secrets
-you didn't change keep their ciphertext, so only the ones you edited show up
-in a diff. The LSP warns about a secret that is still in plaintext.
+you didn't change keep their ciphertext, so only the ones you edited show up in
+a diff. The LSP warns about a secret that is still in plaintext.
 
 `goldboot build` takes the passphrase the same way, decrypts the config, and
-uploads it to the registry in plaintext: the registry never sees the
-passphrase, and the config on disk stays encrypted. Keep the connection to the
-registry on HTTPS. The registry keeps the uploaded config only for the
-duration of the build.
+uploads it to the registry in plaintext: the registry never sees the passphrase,
+and the config on disk stays encrypted. Keep the connection to the registry on
+HTTPS. The registry keeps the uploaded config only for the duration of the
+build.
 
 A secret is a regular [age](https://age-encryption.org) file in base64, so
 `base64 -d | age --decrypt` reads one too.

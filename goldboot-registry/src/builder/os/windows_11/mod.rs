@@ -8,6 +8,7 @@ use crate::builder::{
     options::{
         arch::Arch,
         hostname::Hostname,
+        image_name::ImageName,
         iso::Iso,
         locale::Locale,
         minimum_size::MinimumSize,
@@ -33,6 +34,11 @@ use super::{BuildImage, BuildOutput};
 #[goldboot_macros::Os(architectures(Amd64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 pub struct Windows11 {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    #[serde(default)]
+    pub name: ImageName,
+
     #[serde(default)]
     pub arch: Arch,
 

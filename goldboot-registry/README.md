@@ -31,6 +31,12 @@ goldboot-registry \
 `goldboot.ron`) and the registry builds it in a QEMU virtual machine on its
 own host. The finished image goes straight into the registry's storage.
 
+Every element of a `goldboot.ron` has the `name` of the image it's built
+into, and elements that share a name make one multiboot image. Each image is
+a build of its own, with its own VM and its own copy of the context, and the
+builds of a config all start at once. `goldboot build --name <name>` (`name`
+on `POST /v1/builds`) builds only that image.
+
 Requirements on the registry host:
 
 - `qemu-system-x86_64` / `qemu-system-aarch64` and `qemu-img`.

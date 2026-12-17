@@ -10,8 +10,8 @@ use crate::{
     builder::{
         Builder,
         options::{
-            hostname::Hostname, iso::Iso, minimum_size::MinimumSize, packages::Packages,
-            unix_users::UnixUsers,
+            hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
+            packages::Packages, unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -31,6 +31,10 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
 pub struct TinyCore {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    pub name: ImageName,
+
     #[default(MinimumSize("2G".to_string()))]
     pub minimum_size: MinimumSize,
 

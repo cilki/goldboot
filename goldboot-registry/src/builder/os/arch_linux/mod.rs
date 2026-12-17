@@ -2,6 +2,7 @@ use super::{BuildImage, BuildOutput};
 use crate::builder::http::HttpServer;
 use crate::builder::options::arch::Arch;
 use crate::builder::options::hostname::Hostname;
+use crate::builder::options::image_name::ImageName;
 use crate::builder::options::iso::Iso;
 use crate::builder::options::locale::Locale;
 use crate::builder::options::minimum_size::MinimumSize;
@@ -60,6 +61,10 @@ fn default_iso() -> Iso {
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
 pub struct ArchLinux {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    pub name: ImageName,
+
     #[serde(default)]
     pub arch: Arch,
     pub minimum_size: MinimumSize,

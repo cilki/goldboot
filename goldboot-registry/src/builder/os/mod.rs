@@ -34,6 +34,9 @@ pub trait BuildImage {
 /// Combined trait for OS types that can be used as image elements.
 pub trait OsTrait: BuildImage + Prompt + Send + Sync {
     fn os_name(&self) -> &'static str;
+    /// The name of the image the element is built into (its `name`)
+    fn os_image_name(&self) -> &str;
+    fn os_set_image_name(&mut self, name: String);
     fn os_architectures(&self) -> &'static [ImageArch];
     fn os_alloy(&self) -> bool {
         false
@@ -99,6 +102,18 @@ pub fn os_config_from_ron(s: &str) -> anyhow::Result<OsConfig> {
         .ok_or_else(|| anyhow::anyhow!("unknown OS type: {name}"))?;
 
     let inner = (descriptor.deserialize_ron)(s)?;
+
+    // Most OS types take a default for every field they're not given, so a
+    // missing name has to be caught here
+    let image_name = inner.os_image_name();
+    if image_name.is_empty() {
+        anyhow::bail!(
+            "{name} has no `name`: give it the name of its image, e.g. `name: ImageName(\"my-image\")`"
+        );
+    }
+    goldboot_image::validate_ref_segment(image_name)
+        .map_err(|e| anyhow::anyhow!("invalid image name '{image_name}' of {name}: {e}"))?;
+
     Ok(OsConfig(inner))
 }
 
@@ -138,10 +153,11 @@ impl Serialize for OsConfig {
 mod tests {
     use super::*;
 
-    /// Every field of these OSes has a default, including install media that
-    /// can be downloaded, so a config can leave out whatever it doesn't change.
+    /// Every field of these OSes but the image name has a default, including
+    /// install media that can be downloaded, so a config can leave out
+    /// whatever it doesn't change.
     #[test]
-    fn empty_configs_take_the_defaults() {
+    fn configs_with_only_a_name_take_the_defaults() {
         for name in [
             "AlpineLinux",
             "ArchLinux",
@@ -151,9 +167,19 @@ mod tests {
             "TinyCore",
             "Ubuntu",
         ] {
-            if let Err(e) = os_config_from_ron(&format!("{name}()")) {
-                panic!("{name}(): {e:#}");
+            match os_config_from_ron(&format!(r#"{name}(name: ImageName("image"))"#)) {
+                Ok(config) => assert_eq!(config.0.os_image_name(), "image"),
+                Err(e) => panic!("{name}: {e:#}"),
             }
         }
+    }
+
+    #[test]
+    fn configs_need_a_valid_image_name() {
+        let e = os_config_from_ron("AlpineLinux()").unwrap_err();
+        assert!(e.to_string().contains("has no `name`"), "{e:#}");
+
+        let e = os_config_from_ron(r#"AlpineLinux(name: ImageName("a/b"))"#).unwrap_err();
+        assert!(e.to_string().contains("invalid image name"), "{e:#}");
     }
 }

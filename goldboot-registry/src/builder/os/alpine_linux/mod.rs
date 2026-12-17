@@ -10,9 +10,9 @@ use crate::{
     builder::{
         Builder,
         options::{
-            hostname::Hostname, iso::Iso, locale::Locale, luks::Luks, minimum_size::MinimumSize,
-            netboot::Netboot, ntp::Ntp, packages::Packages, timezone::Timezone,
-            unix_users::UnixUsers,
+            hostname::Hostname, image_name::ImageName, iso::Iso, locale::Locale, luks::Luks,
+            minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
+            timezone::Timezone, unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
     },
@@ -27,6 +27,10 @@ use crate::builder::prompt::{Prompt, Prompter, select_from};
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
 pub struct AlpineLinux {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    pub name: ImageName,
+
     pub minimum_size: MinimumSize,
 
     /// Virtual CPUs of the VM that builds the image

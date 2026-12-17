@@ -1,104 +1,31 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::{
     fmt::Display,
     path::{Path, PathBuf},
 };
 
+/// The name of the configuration file in a context directory. The images it
+/// defines are named by their elements, not by the file.
+pub const CONFIG_FILE_NAME: &str = "goldboot.ron";
+
 /// Represents a builder configuration file path.
-///
-/// Two filename conventions are supported in the project directory:
-///
-/// - `goldboot.ron` — name-less. The image name must be supplied by the
-///   caller (`--name` on `goldboot build`).
-/// - `<name>.goldboot.ron` — name baked into the filename. The image
-///   name is inferred and `--name` becomes optional.
 #[derive(Clone, Debug)]
 pub struct ConfigPath {
     path: PathBuf,
-    /// Image name parsed out of the filename, if it was of the form
-    /// `<name>.goldboot.ron`.
-    inferred_name: Option<String>,
-}
-
-impl Default for ConfigPath {
-    fn default() -> Self {
-        ConfigPath {
-            path: PathBuf::from("./goldboot.ron"),
-            inferred_name: None,
-        }
-    }
 }
 
 impl ConfigPath {
-    /// Locate a builder configuration file in the given directory.
-    ///
-    /// Accepts either `<dir>/goldboot.ron` or `<dir>/<name>.goldboot.ron`.
-    /// If both forms are present in the same directory, returns an error:
-    /// the user must pick one. If only the named form is present, the
-    /// name is exposed via [`Self::inferred_name`].
-    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Option<ConfigPath>> {
-        let dir = dir.as_ref();
-        let read = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
-
-        let mut bare: Option<PathBuf> = None;
-        let mut named: Vec<(PathBuf, String)> = Vec::new();
-        for entry in read.flatten() {
-            let path = entry.path();
-            let filename_owned = match path.file_name().and_then(|n| n.to_str()) {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            if filename_owned == "goldboot.ron" {
-                bare = Some(path);
-            } else if let Some(stem) = filename_owned.strip_suffix(".goldboot.ron") {
-                if !stem.is_empty() && stem != "." {
-                    named.push((path, stem.to_string()));
-                }
-            }
-        }
-
-        if named.len() > 1 {
-            let names: Vec<String> = named.iter().map(|(p, _)| p.display().to_string()).collect();
-            bail!(
-                "multiple `<name>.goldboot.ron` files in {}: {}. Keep only one.",
-                dir.display(),
-                names.join(", "),
-            );
-        }
-        match (named.pop(), bare) {
-            (Some((p, name)), None) => Ok(Some(ConfigPath {
-                path: p,
-                inferred_name: Some(name),
-            })),
-            (None, Some(p)) => Ok(Some(ConfigPath {
-                path: p,
-                inferred_name: None,
-            })),
-            (Some(_), Some(_)) => bail!(
-                "both `goldboot.ron` and `<name>.goldboot.ron` exist in {}; keep only one",
-                dir.display()
-            ),
-            (None, None) => Ok(None),
+    /// The configuration file of the given directory, whether or not it
+    /// exists yet.
+    pub fn in_dir(dir: impl AsRef<Path>) -> ConfigPath {
+        ConfigPath {
+            path: dir.as_ref().join(CONFIG_FILE_NAME),
         }
     }
 
-    /// Build a `ConfigPath` for an explicit file path (used by `init`).
-    /// The inferred name is taken from the filename when it ends in
-    /// `.goldboot.ron`.
-    pub fn with_path(path: PathBuf) -> Self {
-        let inferred_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|s| s.strip_suffix(".goldboot.ron"))
-            .filter(|s| !s.is_empty() && *s != ".")
-            .map(|s| s.to_string());
-        ConfigPath {
-            path,
-            inferred_name,
-        }
+    /// Locate the configuration file in the given directory.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Option<ConfigPath> {
+        Some(Self::in_dir(dir)).filter(|config| config.path.is_file())
     }
 
     /// Return the directory containing this config file.
@@ -107,11 +34,6 @@ impl ConfigPath {
             .parent()
             .expect("config path has no parent")
             .to_path_buf()
-    }
-
-    /// The image name parsed from a `<name>.goldboot.ron` filename, if any.
-    pub fn inferred_name(&self) -> Option<&str> {
-        self.inferred_name.as_deref()
     }
 
     /// The path of the configuration file itself.
@@ -145,35 +67,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn infers_name_from_filename() -> Result<()> {
+    fn only_goldboot_ron_is_a_config() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("alpine.goldboot.ron"), "AlpineLinux()")?;
+        assert!(ConfigPath::from_dir(dir.path()).is_none());
 
-        let config = ConfigPath::from_dir(dir.path())?.expect("config not found");
-        assert_eq!(config.inferred_name(), Some("alpine"));
+        // The file name no longer carries the image name
+        std::fs::write(dir.path().join("alpine.goldboot.ron"), "AlpineLinux()")?;
+        assert!(ConfigPath::from_dir(dir.path()).is_none());
+
+        std::fs::write(dir.path().join("goldboot.ron"), "AlpineLinux()")?;
+        let config = ConfigPath::from_dir(dir.path()).expect("config not found");
+        assert_eq!(config.path(), dir.path().join("goldboot.ron"));
         assert_eq!(config.context_dir(), dir.path());
         Ok(())
     }
 
     #[test]
-    fn rejects_ambiguous_configs() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("goldboot.ron"), "AlpineLinux()")?;
-        std::fs::write(dir.path().join("alpine.goldboot.ron"), "AlpineLinux()")?;
-
-        assert!(ConfigPath::from_dir(dir.path()).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn writes_single_and_multiple_elements() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-
-        let single = ConfigPath::with_path(dir.path().join("one.goldboot.ron"));
+        let one = tempfile::tempdir()?;
+        let single = ConfigPath::in_dir(one.path());
         single.write(&["AlpineLinux()".to_string()])?;
         assert_eq!(std::fs::read_to_string(single.path())?, "AlpineLinux()");
 
-        let multiple = ConfigPath::with_path(dir.path().join("two.goldboot.ron"));
+        let two = tempfile::tempdir()?;
+        let multiple = ConfigPath::in_dir(two.path());
         multiple.write(&["AlpineLinux()".to_string(), "Debian()".to_string()])?;
         assert_eq!(
             std::fs::read_to_string(multiple.path())?,

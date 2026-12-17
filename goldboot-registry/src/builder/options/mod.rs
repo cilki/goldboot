@@ -1,5 +1,6 @@
 pub mod arch;
 pub mod hostname;
+pub mod image_name;
 pub mod iso;
 pub mod locale;
 pub mod luks;

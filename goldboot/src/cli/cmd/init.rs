@@ -2,7 +2,6 @@ use anyhow::{Context, Result, bail};
 use console::Style;
 use dialoguer::{Confirm, Input, Password, Select, theme::ColorfulTheme};
 use goldboot_image::{ImageArch, validate_ref_segment};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use strum::IntoEnumIterator;
 use tracing::info;
@@ -76,10 +75,11 @@ fn ask(question: &PromptQuestion, theme: &ColorfulTheme) -> Result<PromptAnswer>
 /// Walk the user through the registry's prompts for an OS and return the
 /// resulting configuration. The registry replays every answer so far on each
 /// request, so nothing is kept server-side between questions.
-fn configure(client: &Client, os: &str, theme: &ColorfulTheme) -> Result<String> {
+fn configure(client: &Client, os: &str, name: &str, theme: &ColorfulTheme) -> Result<String> {
     let mut answers = Vec::new();
     loop {
         let request = OsConfigRequest {
+            name: name.to_string(),
             prompt: true,
             answers: answers.clone(),
         };
@@ -102,8 +102,12 @@ fn configure(client: &Client, os: &str, theme: &ColorfulTheme) -> Result<String>
     }
 }
 
-fn default_config(client: &Client, os: &str) -> Result<String> {
-    match client.os_config(os, &OsConfigRequest::default())? {
+fn default_config(client: &Client, os: &str, name: &str) -> Result<String> {
+    let request = OsConfigRequest {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    match client.os_config(os, &request)? {
         OsConfigResponse::Config { ron } => Ok(ron),
         OsConfigResponse::Question { .. } => {
             anyhow::bail!("registry asked a question for a default configuration")
@@ -116,7 +120,15 @@ pub fn run(
     os: Option<Vec<String>>,
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
-    let cwd = std::env::current_dir()?;
+    // Refuse to overwrite an existing config.
+    let config_path = ConfigPath::in_dir(std::env::current_dir()?);
+    if config_path.path().exists() {
+        bail!("Refusing to overwrite existing config at {config_path}");
+    }
+    if let Some(name) = &name {
+        validate_ref_segment(name)
+            .map_err(|e| anyhow::anyhow!("Invalid image name '{name}': {e}"))?;
+    }
 
     // The registry owns the OS definitions, so it supplies the list of types,
     // their defaults, and their prompts.
@@ -125,16 +137,21 @@ pub fn run(
         .and_then(|c| Ok((c.list_os()?, c)))
         .context("Failed to query the registry for supported operating systems")?;
 
-    let mut image_name = name.clone().unwrap_or_else(|| "image".to_string());
-    let mut name_provided = name.is_some();
+    // Every element takes the name of the image, so more than one makes it a
+    // multiboot image
+    let mut image_name = name.unwrap_or_else(|| "image".to_string());
     let mut elements: Vec<String> = Vec::new();
 
-    for os_name in os.unwrap_or_default() {
-        if !os_list.iter().any(|d| d.name == os_name) {
+    let os = os.unwrap_or_default();
+    for os_name in &os {
+        let Some(descriptor) = os_list.iter().find(|d| d.name == *os_name) else {
             bail!("The registry does not support an OS named '{os_name}'");
+        };
+        if os.len() > 1 && !descriptor.alloy {
+            bail!("{os_name} can't be part of a multiboot image; give it a config of its own");
         }
         elements.push(
-            default_config(&client, &os_name)
+            default_config(&client, os_name, &image_name)
                 .with_context(|| format!("Failed to get the default {os_name} configuration"))?,
         );
     }
@@ -159,7 +176,6 @@ pub fn run(
             }
             break candidate;
         };
-        name_provided = true;
 
         let arch = {
             let architectures: Vec<ImageArch> = ImageArch::iter().collect();
@@ -197,9 +213,9 @@ pub fn run(
                 .with_prompt("Edit OS configuration?")
                 .interact()?
             {
-                configure(&client, &descriptor.name, &theme)
+                configure(&client, &descriptor.name, &image_name, &theme)
             } else {
-                default_config(&client, &descriptor.name)
+                default_config(&client, &descriptor.name, &image_name)
             };
             elements
                 .push(config.with_context(|| format!("Failed to configure {}", descriptor.name))?);
@@ -214,22 +230,6 @@ pub fn run(
         }
     }
 
-    // Pick filename based on whether a name was provided/chosen.
-    let target_path: PathBuf = if name_provided {
-        cwd.join(format!("{image_name}.goldboot.ron"))
-    } else {
-        cwd.join("goldboot.ron")
-    };
-
-    // Refuse to overwrite an existing config.
-    if target_path.exists() {
-        bail!(
-            "Refusing to overwrite existing config at {}",
-            target_path.display()
-        );
-    }
-
-    let config_path = ConfigPath::with_path(target_path);
     config_path
         .write(&elements)
         .context("Failed to write config file")?;

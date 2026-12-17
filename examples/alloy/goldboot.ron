@@ -1,0 +1,12 @@
+[
+    AlpineLinux(
+        name: "alpine-alloy",
+        minimum_size: "8G",
+        hostname: "alpine-one",
+    ),
+    AlpineLinux(
+        name: "alpine-alloy",
+        minimum_size: "8G",
+        hostname: "alpine-two",
+    ),
+]

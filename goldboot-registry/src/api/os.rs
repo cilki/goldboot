@@ -45,7 +45,11 @@ fn configure(
     descriptor: &OsDescriptor,
     request: OsConfigRequest,
 ) -> Result<OsConfigResponse, ApiError> {
+    goldboot_image::validate_ref_segment(&request.name)
+        .map_err(|e| ApiError::bad_request(format!("invalid image name: {e}")))?;
+
     let mut os = (descriptor.default)();
+    os.os_set_image_name(request.name);
 
     if request.prompt {
         let mut prompter = ReplayPrompter::new(request.answers);
@@ -134,18 +138,41 @@ mod tests {
         os_iter().find(|d| d.name == name).unwrap()
     }
 
+    /// A request to configure an element of the image `image`.
+    fn request(prompt: bool, answers: Vec<PromptAnswer>) -> OsConfigRequest {
+        OsConfigRequest {
+            name: "image".into(),
+            prompt,
+            answers,
+        }
+    }
+
     #[test]
     fn default_config_round_trips() {
-        let response = configure(descriptor("AlpineLinux"), OsConfigRequest::default())
+        let response = configure(descriptor("AlpineLinux"), request(false, vec![]))
             .map_err(|e| e.1)
             .unwrap();
         let OsConfigResponse::Config { ron } = response else {
             panic!("expected a config");
         };
         assert!(ron.starts_with("AlpineLinux("));
+        assert!(ron.contains(r#"name: ImageName("image")"#), "{ron}");
         assert!(ron.contains(r#"password: Plaintext("root")"#), "{ron}");
         let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
+        assert_eq!(config.0.os_image_name(), "image");
         config.0.os_validate().unwrap();
+    }
+
+    #[test]
+    fn configs_need_an_image_name() {
+        for name in ["", "a/b"] {
+            let request = OsConfigRequest {
+                name: name.into(),
+                ..Default::default()
+            };
+            let ApiError(status, _) = configure(descriptor("AlpineLinux"), request).unwrap_err();
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{name:?}");
+        }
     }
 
     /// Answer every question: the passwords in turn, one extra user, and the
@@ -155,11 +182,7 @@ mod tests {
         let mut passwords = passwords.iter();
         let mut users_added = 0;
         loop {
-            let request = OsConfigRequest {
-                prompt: true,
-                answers: answers.clone(),
-            };
-            let question = match configure(descriptor(name), request)
+            let question = match configure(descriptor(name), request(true, answers.clone()))
                 .map_err(|e| e.1)
                 .unwrap()
             {
@@ -209,15 +232,9 @@ mod tests {
     #[test]
     fn prompting_asks_until_answers_suffice() {
         // The first question for Alpine is the minimum disk size
-        let response = configure(
-            descriptor("AlpineLinux"),
-            OsConfigRequest {
-                prompt: true,
-                answers: vec![],
-            },
-        )
-        .map_err(|e| e.1)
-        .unwrap();
+        let response = configure(descriptor("AlpineLinux"), request(true, vec![]))
+            .map_err(|e| e.1)
+            .unwrap();
         let OsConfigResponse::Question { question, notice } = response else {
             panic!("expected a question");
         };
@@ -227,10 +244,7 @@ mod tests {
         // An invalid answer comes back as the same question with a notice
         let response = configure(
             descriptor("AlpineLinux"),
-            OsConfigRequest {
-                prompt: true,
-                answers: vec![PromptAnswer::Text("bogus".into())],
-            },
+            request(true, vec![PromptAnswer::Text("bogus".into())]),
         )
         .map_err(|e| e.1)
         .unwrap();

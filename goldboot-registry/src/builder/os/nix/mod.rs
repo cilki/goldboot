@@ -15,7 +15,8 @@ use crate::{
     builder::{
         Builder,
         options::{
-            arch::Arch, iso::Iso, minimum_size::MinimumSize, partition_layout::PartitionLayout,
+            arch::Arch, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
+            partition_layout::PartitionLayout,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder},
         steps::{PostStep, PreStep},
@@ -94,6 +95,10 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
 pub struct Nix {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    pub name: ImageName,
+
     pub arch: Arch,
     pub minimum_size: MinimumSize,
 
@@ -325,6 +330,7 @@ mod tests {
     fn config(value: &str) -> Result<crate::builder::os::OsConfig> {
         crate::builder::os::os_config_from_ron(&format!(
             r#"Nix(
+                name: ImageName("nix"),
                 arch: Arch(Amd64),
                 minimum_size: MinimumSize("16G"),
                 configuration: ConfigurationPath("configuration.nix"),

@@ -1,5 +1,5 @@
 use super::passphrase::PassphraseArgs;
-use crate::config::ConfigPath;
+use crate::config::{CONFIG_FILE_NAME, ConfigPath};
 use anyhow::{Context, Result, bail};
 use dialoguer::Confirm;
 use roniker::secret::{self, Decrypted};
@@ -36,13 +36,7 @@ fn config_file(path: &Path) -> Result<PathBuf> {
         return Ok(path.to_path_buf());
     }
     Ok(ConfigPath::from_dir(path)
-        .context("Failed to locate config file")?
-        .with_context(|| {
-            format!(
-                "No goldboot.ron or <name>.goldboot.ron found in {}",
-                path.display()
-            )
-        })?
+        .with_context(|| format!("No {CONFIG_FILE_NAME} found in {}", path.display()))?
         .path()
         .to_path_buf())
 }
@@ -208,7 +202,7 @@ mod tests {
     #[test]
     fn edit_shows_plaintext_and_saves_ciphertext() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("nix.goldboot.ron");
+        let path = dir.path().join("goldboot.ron");
         let right = passphrase(dir.path(), "right", "correct horse");
         std::fs::write(
             &path,

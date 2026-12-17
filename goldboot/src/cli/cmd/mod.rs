@@ -110,15 +110,15 @@ pub enum Commands {
         #[clap(long)]
         tag: Option<String>,
 
-        /// Image name. Required when the config file is `goldboot.ron`;
-        /// inferred from the filename when it is `<name>.goldboot.ron`.
+        /// Build only the image with this name. Defaults to every image in
+        /// the config.
         #[clap(long)]
         name: Option<String>,
 
         #[clap(flatten)]
         passphrase: PassphraseArgs,
 
-        /// Context directory containing goldboot.ron or <name>.goldboot.ron
+        /// Context directory containing goldboot.ron
         #[clap(index = 1)]
         path: String,
     },
@@ -129,8 +129,7 @@ pub enum Commands {
         #[clap(flatten)]
         passphrase: PassphraseArgs,
 
-        /// Config file, or the directory containing goldboot.ron or
-        /// <name>.goldboot.ron
+        /// Config file, or the directory containing goldboot.ron
         #[clap(index = 1, default_value = ".")]
         path: PathBuf,
     },
@@ -204,8 +203,8 @@ pub enum Commands {
         #[clap(long)]
         name: Option<String>,
 
-        /// Base operating system(s)
-        #[clap(long)]
+        /// Base operating system(s). More than one makes a multiboot image.
+        #[clap(long, requires = "name")]
         os: Option<Vec<String>>,
 
         // #[clap(long, num_args = 0)]

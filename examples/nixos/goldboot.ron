@@ -1,6 +1,7 @@
 Nix(
+    name: "nixos",
     arch: Arch(Amd64),
-    minimum_size: MinimumSize("16G"),
+    minimum_size: "16G",
     configuration: ConfigurationPath("configuration.nix"),
     partition_layout: Uefi,
     pre_steps: [

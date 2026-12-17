@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use goldboot::{
-    config::ConfigPath,
+    config::{CONFIG_FILE_NAME, ConfigPath},
     registry::protocol::{BuildPhase, BuildState, BuildStatus, VmInfo},
 };
 use goldboot_image::{ImageArch, validate_ref_segment};
@@ -51,7 +51,8 @@ pub struct BuildConfig {
 /// What a client asked for when starting a build.
 #[derive(Clone, Debug, Default)]
 pub struct BuildRequest {
-    /// Image name; falls back to the one in the config file name
+    /// Build only the image with this name, rather than every image the
+    /// config defines
     pub name: Option<String>,
 
     /// Image tag; defaults to a UTC timestamp
@@ -266,106 +267,151 @@ impl BuildManager {
         self.builds.lock().unwrap().clone()
     }
 
-    /// Start building the context already unpacked at
-    /// [`Self::context_dir`]. Returns once the build thread is running.
+    /// Start building the images of the context already unpacked at
+    /// [`Self::context_dir`], each as a build of its own. Returns once the
+    /// build threads are running.
     pub fn start(
         self: &Arc<Self>,
         id: String,
         request: BuildRequest,
-    ) -> std::result::Result<Arc<Build>, StartError> {
-        let context_dir = self.context_dir(&id);
-        let result = self.start_in(id, &context_dir, request);
+    ) -> std::result::Result<Vec<Arc<Build>>, StartError> {
+        let mut context_dirs = vec![self.context_dir(&id)];
+        let result = self.start_in(id, request, &mut context_dirs);
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&context_dir);
+            for context_dir in &context_dirs {
+                let _ = std::fs::remove_dir_all(context_dir);
+            }
         }
         result
     }
 
+    /// Start the builds of the context at `context_dirs[0]`, adding the
+    /// context directory of every further build to the list.
     fn start_in(
         self: &Arc<Self>,
         id: String,
-        context_dir: &Path,
         request: BuildRequest,
-    ) -> std::result::Result<Arc<Build>, StartError> {
+        context_dirs: &mut Vec<PathBuf>,
+    ) -> std::result::Result<Vec<Arc<Build>>, StartError> {
         let invalid = |message: String| StartError::Invalid(message);
+        let uploaded = context_dirs[0].clone();
 
-        let config_path = ConfigPath::from_dir(context_dir)
-            .map_err(|e| invalid(e.to_string()))?
-            .ok_or_else(|| {
-                invalid("no goldboot.ron or <name>.goldboot.ron in the build context".into())
-            })?;
+        let config_path = ConfigPath::from_dir(&uploaded)
+            .ok_or_else(|| invalid(format!("no {CONFIG_FILE_NAME} in the build context")))?;
 
-        let name = request
-            .name
-            .or_else(|| config_path.inferred_name().map(str::to_string))
-            .ok_or_else(|| {
-                invalid(
-                    "image name required: pass a name, or rename `goldboot.ron` to `<name>.goldboot.ron`"
-                        .into(),
-                )
-            })?;
-        validate_ref_segment(&name).map_err(|e| invalid(format!("invalid image name: {e}")))?;
-
+        // Images built together share a tag
         let tag = request
             .tag
             .unwrap_or_else(|| chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string());
         validate_ref_segment(&tag).map_err(|e| invalid(format!("invalid image tag: {e}")))?;
 
-        let elements =
-            config::load(&config_path).map_err(|e| invalid(format!("invalid config: {e:#}")))?;
-        if elements.is_empty() {
+        let mut images = config::load(&config_path)
+            .and_then(config::images)
+            .map_err(|e| invalid(format!("invalid config: {e:#}")))?;
+        if images.is_empty() {
             return Err(invalid("the config contains no image elements".into()));
         }
-        for element in &elements {
+        if let Some(name) = &request.name {
+            let defined: Vec<String> = images.iter().map(|i| i.name.clone()).collect();
+            images.retain(|image| image.name == *name);
+            if images.is_empty() {
+                return Err(invalid(format!(
+                    "the config has no image named '{name}'; it defines: {}",
+                    defined.join(", ")
+                )));
+            }
+        }
+        for element in images.iter().flat_map(|image| &image.elements) {
             element
                 .0
                 .os_validate()
                 .map_err(|e| invalid(format!("invalid {} config: {e:#}", element.0.os_name())))?;
         }
 
-        let expected_duration = std::fs::read_to_string(self.duration_path(&name))
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
-        let build = Arc::new(Build {
-            id,
-            name,
-            tag,
-            created: unix_now(),
-            finished: Mutex::new(None),
-            expected_duration,
-            session: BuildSession::new(request.hold),
-            cpu: Mutex::new(CpuSampler::default()),
-        });
+        // The first build takes the uploaded context, and the others a copy
+        // of it each: pre-steps modify the context, and a build deletes its
+        // own when it finishes
+        let mut first_id = Some(id);
+        let mut pending = Vec::new();
+        for image in images {
+            let id = match first_id.take() {
+                Some(id) => id,
+                None => {
+                    let id = Self::new_id();
+                    let context_dir = self.context_dir(&id);
+                    context_dirs.push(context_dir.clone());
+                    copy_dir(&uploaded, &context_dir)
+                        .with_context(|| format!("copy the build context for '{}'", image.name))
+                        .map_err(StartError::Internal)?;
+                    id
+                }
+            };
+
+            let expected_duration = std::fs::read_to_string(self.duration_path(&image.name))
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let build = Arc::new(Build {
+                id,
+                name: image.name,
+                tag: tag.clone(),
+                created: unix_now(),
+                finished: Mutex::new(None),
+                expected_duration,
+                session: BuildSession::new(request.hold),
+                cpu: Mutex::new(CpuSampler::default()),
+            });
+            pending.push((build, image.elements));
+        }
 
         {
             let mut builds = self.builds.lock().unwrap();
 
             // Builds of the same image share a working disk
-            if let Some(active) = builds
-                .iter()
-                .find(|b| b.name == build.name && b.session.state().is_active())
-            {
-                return Err(StartError::Conflict(format!(
-                    "image '{}' is already being built by build {}",
-                    build.name, active.id
-                )));
+            for (build, _) in &pending {
+                if let Some(active) = builds
+                    .iter()
+                    .find(|b| b.name == build.name && b.session.state().is_active())
+                {
+                    return Err(StartError::Conflict(format!(
+                        "image '{}' is already being built by build {}",
+                        build.name, active.id
+                    )));
+                }
             }
 
-            push_forgetting_oldest(&mut builds, build.clone(), MAX_FINISHED_BUILDS, |b| {
-                b.session.state().is_active()
-            });
+            for (build, _) in &pending {
+                push_forgetting_oldest(&mut builds, build.clone(), MAX_FINISHED_BUILDS, |b| {
+                    b.session.state().is_active()
+                });
+            }
         }
 
-        let manager = self.clone();
-        let thread_build = build.clone();
-        let context_dir = context_dir.to_path_buf();
         let clean = request.clean;
-        std::thread::Builder::new()
-            .name(format!("build-{}", build.id))
-            .spawn(move || manager.run(thread_build, context_dir, elements, clean))
-            .map_err(|e| StartError::Internal(e.into()))?;
+        Ok(pending
+            .into_iter()
+            .map(|(build, elements)| {
+                let manager = self.clone();
+                let thread_build = build.clone();
+                let context_dir = self.context_dir(&build.id);
+                let spawned = std::thread::Builder::new()
+                    .name(format!("build-{}", build.id))
+                    .spawn({
+                        let context_dir = context_dir.clone();
+                        move || manager.run(thread_build, context_dir, elements, clean)
+                    });
 
-        Ok(build)
+                // The other builds are on their way already, so this one is
+                // reported as a build that failed
+                if let Err(e) = spawned {
+                    let _ = std::fs::remove_dir_all(&context_dir);
+                    *build.finished.lock().unwrap() = Some(unix_now());
+                    build
+                        .session
+                        .finish(&Err(anyhow!("failed to start the build's thread: {e}")));
+                }
+                build
+            })
+            .collect())
     }
 
     /// The body of a build thread.
@@ -432,6 +478,24 @@ impl BuildManager {
         *build.finished.lock().unwrap() = Some(unix_now());
         build.session.finish(&result);
     }
+}
+
+/// Copy a directory and everything in it.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if file_type.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -570,62 +634,95 @@ mod tests {
         );
     }
 
+    /// An Alpine image that fails before starting a VM: its ISO is
+    /// unreachable.
+    fn unbuildable(name: &str) -> String {
+        format!(
+            r#"AlpineLinux(
+                name: ImageName("{name}"),
+                users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]),
+                iso: Iso(url: "file:///nonexistent.iso", checksum: None),
+            )"#
+        )
+    }
+
+    fn wait_until_finished(build: &Build) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while build.session.state().is_active() {
+            assert!(Instant::now() < deadline, "build did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn start_rejects_bad_contexts() {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());
+        let start = |id: &str, request: BuildRequest| match manager.start(id.into(), request) {
+            Err(StartError::Invalid(message)) => message,
+            Err(e) => panic!("expected an invalid context, got {e}"),
+            Ok(_) => panic!("expected an invalid context, but builds started"),
+        };
 
         // No config file at all
         std::fs::create_dir_all(manager.context_dir("a")).unwrap();
-        assert!(matches!(
-            manager.start("a".into(), BuildRequest::default()),
-            Err(StartError::Invalid(_))
-        ));
+        let message = start("a", BuildRequest::default());
+        assert!(message.contains("no goldboot.ron"), "{message}");
         assert!(!manager.context_dir("a").exists());
 
-        // A config without a name
-        write_context(&manager, "b", "goldboot.ron", "AlpineLinux()");
-        assert!(matches!(
-            manager.start("b".into(), BuildRequest::default()),
-            Err(StartError::Invalid(_))
-        ));
+        // The name of the config file no longer names an image
+        write_context(&manager, "b", "image.goldboot.ron", &unbuildable("image"));
+        let message = start("b", BuildRequest::default());
+        assert!(message.contains("no goldboot.ron"), "{message}");
+
+        // An element without a name
+        write_context(&manager, "c", "goldboot.ron", "AlpineLinux()");
+        let message = start("c", BuildRequest::default());
+        assert!(message.contains("has no `name`"), "{message}");
 
         // An unknown OS type
-        write_context(&manager, "c", "image.goldboot.ron", "NotAnOs()");
-        assert!(matches!(
-            manager.start("c".into(), BuildRequest::default()),
-            Err(StartError::Invalid(_))
-        ));
+        write_context(&manager, "d", "goldboot.ron", "NotAnOs()");
+        start("d", BuildRequest::default());
 
         // No root user
         write_context(
             &manager,
             "e",
-            "image.goldboot.ron",
-            r#"AlpineLinux(users: UnixUsers([UnixUser(username: "alice", password: Plaintext("pw"))]))"#,
+            "goldboot.ron",
+            r#"AlpineLinux(name: ImageName("image"), users: UnixUsers([UnixUser(username: "alice", password: Plaintext("pw"))]))"#,
         );
-        match manager.start("e".into(), BuildRequest::default()) {
-            Err(StartError::Invalid(message)) => assert!(message.contains("'root'"), "{message}"),
-            other => panic!(
-                "expected an invalid config, got {:?}",
-                other.map(|b| b.id.clone())
-            ),
-        }
+        let message = start("e", BuildRequest::default());
+        assert!(message.contains("'root'"), "{message}");
 
         // A bad tag
-        write_context(&manager, "d", "image.goldboot.ron", "AlpineLinux()");
-        assert!(matches!(
-            manager.start(
-                "d".into(),
-                BuildRequest {
-                    tag: Some("not/a/tag".into()),
-                    ..Default::default()
-                }
-            ),
-            Err(StartError::Invalid(_))
-        ));
+        write_context(&manager, "f", "goldboot.ron", &unbuildable("image"));
+        start(
+            "f",
+            BuildRequest {
+                tag: Some("not/a/tag".into()),
+                ..Default::default()
+            },
+        );
+
+        // An image the config doesn't define
+        let config = format!("[{}, {}]", unbuildable("one"), unbuildable("two"));
+        write_context(&manager, "g", "goldboot.ron", &config);
+        let message = start(
+            "g",
+            BuildRequest {
+                name: Some("three".into()),
+                ..Default::default()
+            },
+        );
+        assert!(message.contains("it defines: one, two"), "{message}");
 
         assert!(manager.list().is_empty());
+        assert_eq!(
+            std::fs::read_dir(data_dir.path().join(".build/contexts"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -633,27 +730,17 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());
 
-        // The ISO is unreachable, so the build fails before starting a VM
-        write_context(
-            &manager,
-            "a",
-            "image.goldboot.ron",
-            r#"AlpineLinux(
-                users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]),
-                iso: Iso(url: "file:///nonexistent.iso", checksum: None),
-            )"#,
-        );
-        let build = manager
+        write_context(&manager, "a", "goldboot.ron", &unbuildable("image"));
+        let builds = manager
             .start("a".into(), BuildRequest::default())
             .map_err(|e| e.to_string())
             .unwrap();
+        let [build] = builds.as_slice() else {
+            panic!("expected one build, got {}", builds.len());
+        };
         assert_eq!(build.name, "image");
 
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while build.session.state().is_active() {
-            assert!(Instant::now() < deadline, "build did not finish");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_until_finished(build);
 
         let status = build.status();
         assert_eq!(status.state, BuildState::Failed);
@@ -663,11 +750,80 @@ mod tests {
         assert_eq!(manager.get("a").unwrap().id, "a");
 
         // The image name is free again
-        write_context(&manager, "b", "image.goldboot.ron", "NotAnOs()");
+        write_context(&manager, "b", "goldboot.ron", "NotAnOs()");
         assert!(matches!(
             manager.start("b".into(), BuildRequest::default()),
             Err(StartError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn every_image_of_a_config_gets_a_build() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let manager = manager(data_dir.path());
+        let config = format!("[{}, {}]", unbuildable("one"), unbuildable("two"));
+        let start = |id: &str, name: Option<&str>| {
+            write_context(&manager, id, "goldboot.ron", &config);
+            std::fs::create_dir_all(manager.context_dir(id).join("files")).unwrap();
+            std::fs::write(manager.context_dir(id).join("files/motd"), "hello").unwrap();
+            manager
+                .start(
+                    id.into(),
+                    BuildRequest {
+                        name: name.map(str::to_string),
+                        tag: Some("v1".into()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())
+                .unwrap()
+        };
+
+        // Without a name, both images are built, each from a context of its own
+        let builds = start("a", None);
+        let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["one", "two"]);
+        assert_eq!(builds[0].id, "a");
+        assert_ne!(builds[1].id, "a");
+        assert!(builds.iter().all(|b| b.tag == "v1"));
+        assert_eq!(manager.list().len(), 2);
+
+        for build in &builds {
+            wait_until_finished(build);
+            assert_eq!(build.status().state, BuildState::Failed);
+            assert!(!manager.context_dir(&build.id).exists());
+        }
+
+        // With a name, only that image is
+        let builds = start("b", Some("two"));
+        let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["two"]);
+        wait_until_finished(&builds[0]);
+    }
+
+    #[test]
+    fn contexts_are_copied_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir_all(from.join("nested/deeper")).unwrap();
+        std::fs::write(from.join("goldboot.ron"), "config").unwrap();
+        std::fs::write(from.join("nested/deeper/file"), "nested").unwrap();
+        std::os::unix::fs::symlink("nested/deeper/file", from.join("link")).unwrap();
+
+        let to = dir.path().join("to");
+        copy_dir(&from, &to).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(to.join("goldboot.ron")).unwrap(),
+            "config"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("nested/deeper/file")).unwrap(),
+            "nested"
+        );
+        assert_eq!(
+            std::fs::read_link(to.join("link")).unwrap(),
+            Path::new("nested/deeper/file")
+        );
     }
 
     #[test]

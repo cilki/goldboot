@@ -1,9 +1,9 @@
-use crate::config::ConfigPath;
+use crate::config::{CONFIG_FILE_NAME, ConfigPath};
 use crate::registry::{
     Client,
     protocol::{BuildState, BuildStatus},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{path::Path, process::ExitCode, time::Duration};
 use tracing::debug;
 
@@ -20,17 +20,13 @@ pub fn run(
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
     let config_path = ConfigPath::from_dir(path)
-        .context("Failed to locate config file")?
-        .with_context(|| format!("No goldboot.ron or <name>.goldboot.ron found in {path}"))?;
+        .with_context(|| format!("No {CONFIG_FILE_NAME} found in {path}"))?;
     debug!("Found config at {}", config_path);
 
-    let Some(name) = name.or_else(|| config_path.inferred_name().map(str::to_string)) else {
-        bail!(
-            "Image name required: pass --name, or rename `goldboot.ron` to `<name>.goldboot.ron`"
-        );
-    };
-    goldboot_image::validate_ref_segment(&name)
-        .map_err(|e| anyhow::anyhow!("Invalid image name '{name}': {e}"))?;
+    if let Some(name) = &name {
+        goldboot_image::validate_ref_segment(name)
+            .map_err(|e| anyhow::anyhow!("Invalid image name '{name}': {e}"))?;
+    }
 
     // The registry reads secrets in plaintext, so the config is uploaded
     // decrypted. The one on disk stays as it is.
@@ -51,15 +47,30 @@ pub fn run(
     let context = archive_context(&config_path.context_dir(), replacement)
         .context("Failed to archive the context directory")?;
     let client = registry.client().context("Bad registry address")?;
-    let build = client
-        .start_build(Some(&name), tag, hold, clean, context)
+    let builds = client
+        .start_build(name.as_deref(), tag, hold, clean, context)
         .context("Failed to start build")?;
-    println!("Started build {} ({}:{})", build.id, build.name, build.tag);
+    for build in &builds {
+        println!("Started build {} ({}:{})", build.id, build.name, build.tag);
+    }
 
     if detach {
         return Ok(ExitCode::SUCCESS);
     }
-    follow(&client, &build.id, 0)
+
+    // The logs of builds that run side by side are told apart by image name
+    let several = builds.len() > 1;
+    follow_all(
+        &client,
+        builds
+            .into_iter()
+            .map(|build| Followed {
+                id: build.id,
+                label: several.then_some(build.name),
+                offset: 0,
+            })
+            .collect(),
+    )
 }
 
 /// Pack a context directory into an uncompressed tar archive, skipping
@@ -107,25 +118,64 @@ fn append_dir(
 
 /// Print a build's log from `offset` until it finishes or holds, then report
 /// the outcome.
-pub fn follow(client: &Client, id: &str, mut offset: usize) -> Result<ExitCode> {
+pub fn follow(client: &Client, id: &str, offset: usize) -> Result<ExitCode> {
+    follow_all(
+        client,
+        vec![Followed {
+            id: id.to_string(),
+            label: None,
+            offset,
+        }],
+    )
+}
+
+/// A build whose log is being printed.
+struct Followed {
+    id: String,
+    /// Printed ahead of each line of the log
+    label: Option<String>,
+    /// How much of the log has been printed
+    offset: usize,
+}
+
+/// Print the logs of builds until each of them finishes or holds, reporting
+/// the outcome of each as it does. Fails if any of them did.
+fn follow_all(client: &Client, mut builds: Vec<Followed>) -> Result<ExitCode> {
+    let mut code = ExitCode::SUCCESS;
     loop {
-        // Check the state before draining the log so no trailing lines are
-        // missed when the build stops between the two requests.
-        let status = client
-            .build_status(id)
-            .with_context(|| format!("Lost contact with build {id}"))?;
+        let mut running = Vec::new();
+        for mut build in builds {
+            // Check the state before draining the log so no trailing lines
+            // are missed when the build stops between the two requests.
+            let status = client
+                .build_status(&build.id)
+                .with_context(|| format!("Lost contact with build {}", build.id))?;
 
-        let logs = client
-            .build_logs(id, offset)
-            .with_context(|| format!("Failed to read the log of build {id}"))?;
-        for line in &logs.lines {
-            println!("{line}");
-        }
-        offset = logs.next;
+            let logs = client
+                .build_logs(&build.id, build.offset)
+                .with_context(|| format!("Failed to read the log of build {}", build.id))?;
+            for line in &logs.lines {
+                match &build.label {
+                    Some(label) => println!("[{label}] {line}"),
+                    None => println!("{line}"),
+                }
+            }
+            build.offset = logs.next;
 
-        if status.state != BuildState::Running {
-            return Ok(report(&status));
+            if status.state == BuildState::Running {
+                running.push(build);
+            } else {
+                report(&status);
+                if status.state == BuildState::Failed {
+                    code = ExitCode::FAILURE;
+                }
+            }
         }
+
+        if running.is_empty() {
+            return Ok(code);
+        }
+        builds = running;
         std::thread::sleep(Duration::from_secs(1));
     }
 }

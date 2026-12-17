@@ -42,7 +42,8 @@ storage (.qcow2) is converted into a final goldboot image (.gb).
 
 ### Alloys
 
-An alloy is a multi-boot image that consists of more than one element.
+An alloy is a multi-boot image that consists of more than one element: the
+elements of a `goldboot.ron` that share a `name`.
 
 ### Steps
 

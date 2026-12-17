@@ -114,6 +114,8 @@ struct OsArgs {
 ///
 /// Usage: `#[goldboot_macros::Os(architectures = [Amd64, Arm64])]`
 ///
+/// The struct must have a `name: ImageName` field.
+///
 /// Generates:
 /// - `impl OsTrait for StructName { ... }`
 /// - `inventory::submit! { OsDescriptor { ... } }`
@@ -269,6 +271,14 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
         impl crate::builder::os::OsTrait for #name {
             fn os_name(&self) -> &'static str {
                 #name_str
+            }
+
+            fn os_image_name(&self) -> &str {
+                &self.name.0
+            }
+
+            fn os_set_image_name(&mut self, name: String) {
+                self.name.0 = name;
             }
 
             fn os_validate(&self) -> anyhow::Result<()> {

@@ -345,7 +345,9 @@ impl Client {
 
     // ── Builds ──────────────────────────────────────────────────────────
 
-    /// Start a build from a tar archive of the context directory.
+    /// Start building the images of a config from a tar archive of its
+    /// context directory: the one with the given name, or else all of them.
+    /// Returns a build for each.
     pub fn start_build(
         &self,
         name: Option<&str>,
@@ -353,7 +355,7 @@ impl Client {
         hold: bool,
         clean: bool,
         context: Vec<u8>,
-    ) -> Result<BuildStatus> {
+    ) -> Result<Vec<BuildStatus>> {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if let Some(name) = name {
             query.append_pair("name", name);
@@ -372,7 +374,7 @@ impl Client {
             .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
             .body(context)
             .send()?;
-        Ok(check(resp)?.json()?)
+        Ok(check(resp)?.json::<BuildListResponse>()?.builds)
     }
 
     pub fn list_builds(&self) -> Result<Vec<BuildStatus>> {
