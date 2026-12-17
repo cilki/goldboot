@@ -224,21 +224,13 @@ impl Client {
     }
 
     /// Open a streaming response over the cluster region. The returned
-    /// `Response` implements `Read`. Pass an optional byte range to resume
-    /// a partial download.
-    pub fn stream_clusters(
-        &self,
-        name: &str,
-        tag: &str,
-        range: Option<(u64, u64)>,
-    ) -> Result<Response> {
-        let mut req = self
-            .request(Method::GET, &format!("images/{name}/tags/{tag}/clusters"))?
-            .timeout(Duration::from_secs(60 * 30));
-        if let Some((start, end)) = range {
-            req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
-        }
-        check(req.send()?)
+    /// `Response` implements `Read`.
+    pub fn stream_clusters(&self, name: &str, tag: &str) -> Result<Response> {
+        check(
+            self.request(Method::GET, &format!("images/{name}/tags/{tag}/clusters"))?
+                .timeout(Duration::from_secs(60 * 30))
+                .send()?,
+        )
     }
 
     /// Fetch the PNG of an image's build VM's final screen, or `None` if the
@@ -582,7 +574,7 @@ impl Client {
             &manifest.primary_header,
             &manifest.protected_header,
             &manifest.digest_table,
-            self.stream_clusters(name, tag, None)?,
+            self.stream_clusters(name, tag)?,
             manifest.cluster_start,
             dest,
             progress,
