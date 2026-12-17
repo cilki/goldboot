@@ -156,7 +156,9 @@ pub async fn run(args: StartArgs) -> Result<()> {
         )
         .route(
             "/v1/images/{name}/tags/{tag}",
-            axum::routing::put(api::images::push).delete(api::images::delete),
+            get(api::images::pull)
+                .put(api::images::push)
+                .delete(api::images::delete),
         )
         .merge(api::isos::router())
         .merge(api::builds::router())

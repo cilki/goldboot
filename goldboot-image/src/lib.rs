@@ -742,7 +742,6 @@ fn decode_cluster(
 pub const MANIFEST_MAGIC: &[u8; 4] = b"GBMF";
 pub const MANIFEST_VERSION: u8 = 1;
 pub const MANIFEST_FLAG_HEADERS_ENCRYPTED: u8 = 0x01;
-pub const MANIFEST_FLAG_HAS_NETBOOT: u8 = 0x02;
 
 /// Size cap for the four metadata sections in a manifest blob.
 const MANIFEST_SECTION_CAP: usize = 32 * 1024 * 1024;
@@ -760,10 +759,6 @@ pub struct ManifestBlob {
     pub protected_bytes: Vec<u8>,
     pub directory_bytes: Vec<u8>,
     pub digest_table_bytes: Vec<u8>,
-    /// Raw netboot section bytes (always plaintext), present when the image
-    /// carries netboot data. Written as an optional fifth section; parsers
-    /// that predate it stop after four sections and ignore it.
-    pub netboot_bytes: Option<Vec<u8>>,
 }
 
 impl ManifestBlob {
@@ -780,24 +775,17 @@ impl ManifestBlob {
             bail!("unsupported manifest version: {}", hdr[0]);
         }
         let headers_encrypted = hdr[1] & MANIFEST_FLAG_HEADERS_ENCRYPTED != 0;
-        let has_netboot = hdr[1] & MANIFEST_FLAG_HAS_NETBOOT != 0;
 
         let primary_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
         let protected_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
         let directory_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
         let digest_table_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
-        let netboot_bytes = if has_netboot {
-            Some(read_length_prefixed(reader, NETBOOT_SECTION_CAP)?)
-        } else {
-            None
-        };
         Ok(Self {
             headers_encrypted,
             primary_bytes,
             protected_bytes,
             directory_bytes,
             digest_table_bytes,
-            netboot_bytes,
         })
     }
 
@@ -806,22 +794,16 @@ impl ManifestBlob {
         let mut out = Vec::new();
         out.extend_from_slice(MANIFEST_MAGIC);
         out.push(MANIFEST_VERSION);
-        let mut flags = 0u8;
-        if self.headers_encrypted {
-            flags |= MANIFEST_FLAG_HEADERS_ENCRYPTED;
-        }
-        if self.netboot_bytes.is_some() {
-            flags |= MANIFEST_FLAG_HAS_NETBOOT;
-        }
-        out.push(flags);
+        out.push(if self.headers_encrypted {
+            MANIFEST_FLAG_HEADERS_ENCRYPTED
+        } else {
+            0
+        });
         out.extend_from_slice(&[0u8; 2]); // reserved
         write_length_prefixed(&mut out, &self.primary_bytes);
         write_length_prefixed(&mut out, &self.protected_bytes);
         write_length_prefixed(&mut out, &self.directory_bytes);
         write_length_prefixed(&mut out, &self.digest_table_bytes);
-        if let Some(netboot) = &self.netboot_bytes {
-            write_length_prefixed(&mut out, netboot);
-        }
         out
     }
 }
@@ -1137,10 +1119,6 @@ impl ImageHandle {
             header.directory_offset,
             header.directory_size.into(),
         )?;
-        let netboot_bytes = match header.netboot_region() {
-            Some((offset, size)) => Some(read_region(&mut file, offset, size)?),
-            None => None,
-        };
 
         Ok(ManifestBlob {
             headers_encrypted: matches!(
@@ -1151,7 +1129,6 @@ impl ImageHandle {
             protected_bytes,
             directory_bytes,
             digest_table_bytes,
-            netboot_bytes,
         })
     }
 
@@ -2339,32 +2316,6 @@ mod tests {
                 .read_screenshot()?
                 .is_none()
         );
-        Ok(())
-    }
-
-    /// The manifest blob must carry the netboot section (flagged, fifth
-    /// section) and round-trip through write_to/read_from.
-    #[test]
-    fn manifest_blob_carries_netboot() -> Result<()> {
-        let dir = tempdir()?;
-        let img_path = dir.path().join("image.gb");
-        let block_size: u32 = 4096;
-        let blocks = vec![vec![0x77u8; block_size as usize]];
-        let assets = sample_netboot();
-
-        build_synthetic_image(&img_path, &blocks, block_size, None, Some(&assets))?;
-
-        let handle = ImageHandle::open(&img_path)?;
-        let blob = handle.read_manifest_blob()?;
-        assert!(blob.netboot_bytes.is_some());
-
-        let bytes = blob.write_to();
-        let parsed = ManifestBlob::read_from(&mut Cursor::new(&bytes))?;
-        assert_eq!(parsed.netboot_bytes, blob.netboot_bytes);
-
-        // The section parses back to the original assets
-        let section: NetbootSection = Cursor::new(parsed.netboot_bytes.unwrap()).read_be()?;
-        assert_eq!(section.into_assets()?, assets);
         Ok(())
     }
 

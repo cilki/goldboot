@@ -1,4 +1,5 @@
-//! Image endpoints: list, manifest, clusters (range-supported), push, delete.
+//! Image endpoints: list, manifest, clusters (range-supported), pull, push,
+//! delete.
 
 use super::{ApiError, blocking};
 use crate::{storage::Storage, vms::VmManager};
@@ -83,6 +84,27 @@ pub async fn manifest(
             HeaderValue::from_static(MANIFEST_CONTENT_TYPE),
         )],
         blob_bytes,
+    )
+        .into_response())
+}
+
+/// `GET /v1/images/:name/tags/:tag` — the image file as it is stored, with
+/// every section it has.
+pub async fn pull(
+    storage: Extension<Arc<Storage>>,
+    Path((name, tag)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let file = tokio::fs::File::open(existing_image(&storage, &name, &tag)?).await?;
+    let len = file.metadata().await?.len();
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CONTENT_LENGTH, HeaderValue::from(len)),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
     )
         .into_response())
 }

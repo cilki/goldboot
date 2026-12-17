@@ -281,7 +281,8 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let image_dir = dir.path().join("img");
     std::fs::create_dir_all(&image_dir)?;
     let blocks = vec![vec![0x42u8; 4096], vec![0x17u8; 4096]];
-    build_synthetic_image(&image_dir.join("v1.gb"), &blocks, 4096, None, None)?;
+    let stored = image_dir.join("v1.gb");
+    build_synthetic_image_with_screenshot(&stored, &blocks, 4096, None, None, Some(b"png"))?;
 
     let images = client.list_images()?;
     assert_eq!(images.len(), 1);
@@ -291,6 +292,17 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     );
     assert_eq!(client.resolve_tag("img", None)?, "v1");
     assert!(client.resolve_tag("other", None).is_err());
+
+    // Pulling copies the image file whole, the sections after the directory
+    // included
+    let pulled = dir.path().join("pulled.gb");
+    client.pull_to_file("img", "v1", &pulled)?;
+    assert_eq!(std::fs::read(&pulled)?, std::fs::read(&stored)?);
+    assert_eq!(
+        ImageHandle::open(&pulled)?.read_screenshot()?,
+        Some(b"png".to_vec())
+    );
+    assert!(client.pull_to_file("img", "v2", &pulled).is_err());
 
     // Deploy the image to a file by streaming it, then check for drift using
     // only the manifest

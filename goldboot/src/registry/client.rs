@@ -29,7 +29,7 @@ use reqwest::{
 };
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs::File, io::BufReader, io::Write, path::PathBuf, time::Duration};
+use std::{fs::File, io::BufReader, path::PathBuf, time::Duration};
 use tracing::warn;
 use url::Url;
 
@@ -208,24 +208,19 @@ impl Client {
 
     /// Fetch and parse the manifest for an image.
     pub fn fetch_manifest(&self, name: &str, tag: &str) -> Result<Manifest> {
-        let blob = self.manifest_blob(name, tag)?;
-        if blob.headers_encrypted {
-            bail!(
-                "registry served an encrypted image — pass the password via your local pull flow"
-            );
-        }
-        parse_manifest(&blob, None)
-    }
-
-    /// Fetch an image's manifest without parsing the headers it carries.
-    fn manifest_blob(&self, name: &str, tag: &str) -> Result<ManifestBlob> {
         let resp = self.get(&format!("images/{name}/tags/{tag}/manifest"))?;
         if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
             if ct.to_str().unwrap_or("") != MANIFEST_CONTENT_TYPE {
                 warn!("unexpected manifest Content-Type: {:?}", ct);
             }
         }
-        ManifestBlob::read_from(&mut resp.bytes()?.as_ref())
+        let blob = ManifestBlob::read_from(&mut resp.bytes()?.as_ref())?;
+        if blob.headers_encrypted {
+            bail!(
+                "registry served an encrypted image — pass the password via your local pull flow"
+            );
+        }
+        parse_manifest(&blob, None)
     }
 
     /// Open a streaming response over the cluster region. The returned
@@ -560,28 +555,16 @@ impl Client {
         Ok(socket)
     }
 
-    /// Download an image and reconstruct a valid `.gb` file at `dest`.
+    /// Download an image to a `.gb` file at `dest`, as the registry stores it.
     pub fn pull_to_file(&self, name: &str, tag: &str, dest: &std::path::Path) -> Result<()> {
-        let blob = self.manifest_blob(name, tag)?;
+        let mut resp = check(
+            self.request(Method::GET, &format!("images/{name}/tags/{tag}"))?
+                .timeout(Duration::from_secs(60 * 30))
+                .send()?,
+        )?;
+        std::io::copy(&mut resp, &mut File::create(dest)?)?;
 
-        let mut out = File::create(dest)?;
-        out.write_all(&blob.primary_bytes)?;
-        out.write_all(&blob.protected_bytes)?;
-
-        let mut cluster_resp = self.stream_clusters(name, tag, None)?;
-        std::io::copy(&mut cluster_resp, &mut out)?;
-
-        out.write_all(&blob.digest_table_bytes)?;
-        out.write_all(&blob.directory_bytes)?;
-        // The netboot section trails the directory in the original file, so
-        // appending it here reproduces the offsets recorded in the header.
-        if let Some(netboot) = &blob.netboot_bytes {
-            out.write_all(netboot)?;
-        }
-        out.flush()?;
-        drop(out);
-
-        let _ = ImageHandle::open(dest)?;
+        ImageHandle::open(dest)?;
         Ok(())
     }
 
