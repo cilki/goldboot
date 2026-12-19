@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
@@ -176,24 +176,23 @@ impl BuildImage for PopOs {
             .map(|p| p.0.join(" "))
             .unwrap_or_default();
         let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
-        let code = agent.upload_exec(
-            include_bytes!("install.sh"),
-            vec![
-                ("GB_HOSTNAME", &self.hostname.0),
-                ("GB_KEYBOARD", &self.locale.keyboard),
-                ("GB_LANG", &lang),
-                ("GB_TIMEZONE", &self.timezone.0),
-                ("GB_USERNAME", &self.user.username),
-                ("GB_PASSWORD", &self.user.password),
-                ("GB_ROOT_PASSWORD", self.users.root_password()),
-                ("GB_USERS", &users.join("\n")),
-                ("GB_PACKAGES", &packages),
-                ("GB_NTP", &self.ntp.0.to_string()),
-            ],
-        )?;
-        if code != 0 {
-            bail!("Installation failed (exit code {code})");
-        }
+        agent
+            .upload_run(
+                include_bytes!("install.sh"),
+                vec![
+                    ("GB_HOSTNAME", &self.hostname.0),
+                    ("GB_KEYBOARD", &self.locale.keyboard),
+                    ("GB_LANG", &lang),
+                    ("GB_TIMEZONE", &self.timezone.0),
+                    ("GB_USERNAME", &self.user.username),
+                    ("GB_PASSWORD", &self.user.password),
+                    ("GB_ROOT_PASSWORD", self.users.root_password()),
+                    ("GB_USERS", &users.join("\n")),
+                    ("GB_PACKAGES", &packages),
+                    ("GB_NTP", &self.ntp.0.to_string()),
+                ],
+            )
+            .context("Installation failed")?;
 
         // The install ran from the live session, whose free space isn't the
         // image's

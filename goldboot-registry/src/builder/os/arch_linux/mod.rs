@@ -16,8 +16,7 @@ use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{GuestConnection, OsCategory, QemuBuilder};
 use crate::wait;
 use crate::{builder::Builder, wait_text_ocr};
-use anyhow::Result;
-use anyhow::bail;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::io::{BufRead, BufReader};
@@ -181,16 +180,14 @@ impl BuildImage for ArchLinux {
         if !worker.has_checkpoint("install") {
             // Run install script
             info!("Running base installation");
-            match ssh.upload_exec(
+            ssh.upload_run(
                 include_bytes!("bootstrap.sh"),
                 vec![
                     ("GB_HTTP_HOST", &http.address),
                     ("GB_HTTP_PORT", &format!("{}", http.port)),
                 ],
-            ) {
-                Ok(0) => debug!("Installation completed successfully"),
-                _ => bail!("Installation failed"),
-            }
+            )
+            .context("Installation failed")?;
 
             qemu.checkpoint("install")?;
         }

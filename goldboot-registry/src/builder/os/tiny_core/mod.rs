@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
@@ -144,19 +144,18 @@ impl BuildImage for TinyCore {
             TinyCoreEdition::CorePure64 => "0",
             TinyCoreEdition::TinyCorePure64 => "1",
         };
-        let code = agent.upload_exec(
-            include_bytes!("install.sh"),
-            vec![
-                ("GB_HOSTNAME", &self.hostname.0),
-                ("GB_ROOT_PASSWORD", self.users.root_password()),
-                ("GB_GUI", gui),
-                ("GB_PACKAGES", &packages),
-                ("GB_USERS", &users.join("\n")),
-            ],
-        )?;
-        if code != 0 {
-            bail!("Installation failed (exit code {code})");
-        }
+        agent
+            .upload_run(
+                include_bytes!("install.sh"),
+                vec![
+                    ("GB_HOSTNAME", &self.hostname.0),
+                    ("GB_ROOT_PASSWORD", self.users.root_password()),
+                    ("GB_GUI", gui),
+                    ("GB_PACKAGES", &packages),
+                    ("GB_USERS", &users.join("\n")),
+                ],
+            )
+            .context("Installation failed")?;
 
         // The install ran from the live system, whose free space isn't the
         // image's

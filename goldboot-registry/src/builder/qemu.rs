@@ -240,9 +240,9 @@ pub trait GuestConnection {
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
 
-    /// Upload a script to the VM, run it with the given environment, and
-    /// return its exit code.
-    fn upload_exec(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<i32> {
+    /// Upload a script to the VM and run it with the given environment,
+    /// failing if it exits with a nonzero code.
+    fn upload_run(&mut self, source: &[u8], env: Vec<(&str, &str)>) -> Result<()> {
         let path = format!("/tmp/gb_{}", super::random_name());
 
         self.upload(source, &path)?;
@@ -250,7 +250,10 @@ pub trait GuestConnection {
 
         // Attempt to cleanup, but don't fail if we can't
         _ = self.exec(&format!("rm -f {path}"));
-        Ok(exit)
+        match exit {
+            0 => Ok(()),
+            code => bail!("script exited with code {code}"),
+        }
     }
 
     /// Wipe free space which reduces final image size.

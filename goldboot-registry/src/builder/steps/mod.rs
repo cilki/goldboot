@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::builder::prompt::Prompt;
 use crate::builder::{qemu::GuestConnection, ssh::SshConnection};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -108,17 +108,12 @@ impl PostStep {
             ),
             Self::HostExecutable { path } => {
                 info!(%path, "Running executable post-step");
-                if ssh.upload_exec(&std::fs::read(context_dir.join(path))?, vec![])? != 0 {
-                    bail!("Executable failed");
-                }
-                Ok(())
+                ssh.upload_run(&std::fs::read(context_dir.join(path))?, vec![])
+                    .with_context(|| format!("Executable {path} failed"))
             }
             Self::Shell { command } => {
                 info!("Running shell post-step");
-                if ssh.exec(command)? != 0 {
-                    bail!("Shell command failed");
-                }
-                Ok(())
+                ssh.run(command)
             }
         }
     }

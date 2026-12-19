@@ -363,10 +363,14 @@ mod tests {
             assert!(conn.download("/nonexistent").is_err());
             assert!(conn.upload(b"", "/nonexistent/file").is_err());
 
-            assert_eq!(
-                conn.upload_exec(b"#!/bin/sh\nexit $GB_CODE\n", vec![("GB_CODE", "7")])?,
-                7
-            );
+            conn.upload_run(
+                b"#!/bin/sh\ntest \"$GB_CODE\" = 0\n",
+                vec![("GB_CODE", "0")],
+            )?;
+            let error = conn
+                .upload_run(b"#!/bin/sh\nexit $GB_CODE\n", vec![("GB_CODE", "7")])
+                .unwrap_err();
+            assert!(error.to_string().contains("code 7"), "{error}");
             Ok(())
         })();
         child.kill()?;
