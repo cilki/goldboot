@@ -49,7 +49,6 @@ tar = "0.4.46"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
-tower = "0.5"
 tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -67,7 +66,6 @@ serde_json = "1.0.154"
 walkdir = "2"
 
 [dev-dependencies]
-binrw = "0.15.2"
 goldboot-image = { path = "../goldboot-image", version = "0.0.5", features = ["test-fixtures"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 portpicker = "0.1"
