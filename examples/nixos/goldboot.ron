@@ -1,8 +1,8 @@
 Nix(
     name: "nixos",
-    arch: Arch(Amd64),
+    arch: Amd64,
     minimum_size: "16G",
-    configuration: ConfigurationPath("configuration.nix"),
+    configuration: "configuration.nix",
     partition_layout: Uefi,
     pre_steps: [
         AnsibleLocal(

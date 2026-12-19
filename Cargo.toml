@@ -16,4 +16,4 @@ strum = { version = "0.28.0", features = ["derive"] }
 tracing = "0.1.44"
 zstd = "0.14.5"
 reqwest = "0.13.5"
-roniker = "0.6.0"
+roniker = "0.7.0"

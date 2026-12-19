@@ -305,7 +305,7 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             #os_alloy_impl
 
             fn serialize_ron(&self, config: &ron::ser::PrettyConfig) -> anyhow::Result<String> {
-                Ok(ron::ser::to_string_pretty(self, config.clone())?)
+                Ok(roniker::ron_options().to_string_pretty(self, config.clone())?)
             }
         }
 
@@ -314,11 +314,7 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
                 name: #name_str,
                 architectures: &[#(#arch_impls),*],
                 default: || Box::new(#name::default()),
-                deserialize_ron: |s| {
-                    let opts = ron::Options::default()
-                        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
-                    Ok(Box::new(opts.from_str::<#name>(s)?))
-                },
+                deserialize_ron: |s| Ok(Box::new(roniker::ron_options().from_str::<#name>(s)?)),
             }
         }
     };

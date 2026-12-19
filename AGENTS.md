@@ -42,7 +42,10 @@ happens in the client:
 
 - `goldboot edit` (`goldboot/src/cli/cmd/edit.rs`) opens a config in the
   user's editor with its secrets decrypted and saves it with all of them
-  encrypted.
+  encrypted. The editor is run through `roniker::editor`, which makes
+  `goldboot lsp` the config's language server for that session in Helix and
+  Neovim; the LSP gets the registry `goldboot edit` was given through
+  `GOLDBOOT_REGISTRY*` in the editor's environment.
 - `goldboot build` decrypts the config and uploads that in place of the file
   on disk, so the registry only reads `Plaintext` secrets and never has the
   passphrase.
@@ -67,6 +70,10 @@ a secret alone doesn't discard checkpoints.
    Give it `cpus: Cpus` and `memory: Memory` (`options::vm`) for the size of
    its build VM; the registry reduces them to what its machine can spare
    (`builder::resources`).
+   Configs are read and written with `roniker::ron_options()`, the
+   extensions `goldboot lsp` checks against, so a newtype is written as its
+   value (`minimum_size: "16G"`, not `MinimumSize("16G")`). Parse RON in
+   tests with it too.
 4. Implement `BuildImage` with a `build()` method. We need to manipulate the VM
    until we get to a shell so we can finish the install through goldboot-agent
    (`prepare_agent()` attaches its drive, `qemu.start_agent()` starts it from a

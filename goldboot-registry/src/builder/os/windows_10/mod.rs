@@ -88,7 +88,7 @@ pub struct Windows10 {
     /// generic key, which doesn't activate Windows.
     pub product_key: Option<product_key::ProductKey>,
 
-    /// Chocolatey packages to install (e.g. `Packages(["git", "7zip"])`)
+    /// Chocolatey packages to install (e.g. `["git", "7zip"]`)
     pub chocolatey: Option<Packages>,
 
     /// Run Win11Debloat (https://github.com/Raphire/Win11Debloat), which
@@ -237,9 +237,7 @@ mod tests {
     }
 
     fn parse(config: &str) -> Result<Windows10> {
-        Ok(ron::Options::default()
-            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-            .from_str(config)?)
+        Ok(roniker::ron_options().from_str(config)?)
     }
 
     #[test]
@@ -251,19 +249,19 @@ mod tests {
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3TMDMrcY9ctFDJtl7+a3TzgTxQsvR";
         let windows = parse(&format!(
             r#"Windows10(
-                minimum_size: MinimumSize("40G"),
-                edition: Windows10Edition("Windows 10 Home"),
+                minimum_size: "40G",
+                edition: "Windows 10 Home",
                 iso: Iso(url: "registry:windows-10:22h2-amd64"),
-                users: WindowsUsers([
+                users: [
                     WindowsUser(username: "user", password: "pass", administrator: true, authorized_keys: ["{KEY}"]),
                     WindowsUser(username: "guest1", password: "pass"),
-                ]),
+                ],
                 ssh_server: WindowsSshServer(port: 2200),
-                chocolatey: Packages(["git"]),
+                chocolatey: ["git"],
                 debloat: Win11Debloat(),
-                registry: WindowsRegistry([
+                registry: [
                     RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "Enabled", value: Dword(1)),
-                ]),
+                ],
             )"#
         ))?;
 
@@ -285,16 +283,16 @@ mod tests {
         // The built-in Administrator is disabled after the build
         let windows = parse(
             r#"Windows10(
-                minimum_size: MinimumSize("32G"),
+                minimum_size: "32G",
                 iso: Iso(url: "file:///Win10.iso"),
-                users: WindowsUsers([WindowsUser(username: "user", password: "pass")]),
+                users: [WindowsUser(username: "user", password: "pass")],
             )"#,
         )?;
         assert!(windows.install().validate_users().is_err());
 
         let error = parse(
             r#"Windows10(
-                minimum_size: MinimumSize("32G"),
+                minimum_size: "32G",
                 iso: Iso(url: "file:///Win10.iso"),
             )"#,
         )

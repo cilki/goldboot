@@ -67,7 +67,7 @@ fn start_registry_with_url() -> Result<(TempDir, tokio::runtime::Runtime, Client
 /// The config of an Alpine image with the given install media.
 fn alpine(name: &str, iso: &str) -> String {
     format!(
-        r#"AlpineLinux(name: ImageName("{name}"), users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]), iso: {iso})"#
+        r#"AlpineLinux(name: "{name}", users: [UnixUser(username: "root", password: Plaintext("root"))], iso: {iso})"#
     )
 }
 
@@ -106,7 +106,7 @@ fn os_types_configure_over_http() -> Result<()> {
         panic!("expected a config");
     };
     assert!(ron.starts_with("AlpineLinux("));
-    assert!(ron.contains(r#"name: ImageName("image")"#), "{ron}");
+    assert!(ron.contains(r#"name: "image""#), "{ron}");
     assert!(
         client
             .os_config("AlpineLinux", &OsConfigRequest::default())

@@ -37,7 +37,7 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
             &passphrase,
             registry,
         ),
-        Commands::Edit { path, passphrase } => edit::run(&path, &passphrase),
+        Commands::Edit { path, passphrase } => edit::run(&path, &passphrase, registry),
         Commands::Vm { build, command } => vm::run(build, command, registry),
         Commands::Image { command } => image::run(command, registry),
         Commands::Iso { command } => iso::run(command, registry),
@@ -124,7 +124,8 @@ pub enum Commands {
     },
 
     /// Edit a config with its secrets decrypted. Opens it in $VISUAL or
-    /// $EDITOR, and saves it with every secret encrypted.
+    /// $EDITOR, and saves it with every secret encrypted. Helix and Neovim
+    /// open it with the goldboot LSP.
     Edit {
         #[clap(flatten)]
         passphrase: PassphraseArgs,

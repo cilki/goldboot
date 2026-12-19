@@ -1,20 +1,24 @@
-use super::passphrase::PassphraseArgs;
+use super::{passphrase::PassphraseArgs, registry::RegistryArgs};
 use crate::config::{CONFIG_FILE_NAME, ConfigPath};
 use anyhow::{Context, Result, bail};
 use dialoguer::Confirm;
-use roniker::secret::{self, Decrypted};
+use roniker::{
+    editor::{Editor, LanguageServer},
+    secret::{self, Decrypted},
+};
 use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 /// Open a config in the user's editor with its secrets in plaintext, and
 /// write it back with all of them encrypted.
-pub fn run(path: &Path, passphrase: &PassphraseArgs) -> Result<ExitCode> {
+pub fn run(path: &Path, passphrase: &PassphraseArgs, registry: &RegistryArgs) -> Result<ExitCode> {
     let path = config_file(path)?;
-    let saved = edit(&path, passphrase, run_editor, |e| {
+    let editor = |copy: &Path| run_editor(copy, registry);
+    let saved = edit(&path, passphrase, editor, |e| {
         eprintln!("{e:#}");
         Ok(Confirm::with_theme(&super::init::theme())
             .with_prompt("Edit again? Otherwise the changes are discarded")
@@ -70,8 +74,8 @@ fn edit(
         None => original.clone(),
     };
 
-    // The copy keeps the config's name, which is what editors pick the
-    // language server by
+    // The copy keeps the config's name, which is what an editor that isn't
+    // told picks the language server by
     let dir = private_dir()?;
     let copy = dir.path().join(
         path.file_name()
@@ -122,8 +126,9 @@ fn encrypt(
     }
 }
 
-/// A directory only the user can read, for the plaintext copy of a config. In
-/// memory when the system has a place for that.
+/// A directory only the user can read, for the plaintext copy of a config and
+/// the editor's configuration for the session. In memory when the system has
+/// a place for that.
 fn private_dir() -> Result<tempfile::TempDir> {
     let parent = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -135,21 +140,18 @@ fn private_dir() -> Result<tempfile::TempDir> {
         .with_context(|| format!("Failed to create a directory in {}", parent.display()))
 }
 
-/// Run the user's editor on a file and wait for it.
-fn run_editor(file: &Path) -> Result<()> {
-    let editor = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|editor| !editor.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string());
+/// Run the user's editor on a file and wait for it. An editor that can be
+/// told so for one session (Helix, Neovim) gets `goldboot lsp` as the file's
+/// language server.
+fn run_editor(file: &Path, registry: &RegistryArgs) -> Result<()> {
+    let editor = Editor::from_env();
+    let server = LanguageServer::current_exe("goldboot", ["lsp"])?;
 
-    // Through the shell, since the variable may hold arguments too
-    // (`code --wait`)
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
-        .arg(file)
+    let status = editor
+        .command(file, &server)?
+        // The editor starts the LSP, which reads the registry it was given
+        // here from its environment
+        .envs(registry.env())
         .status()
         .with_context(|| format!("Failed to run {editor}"))?;
     if !status.success() {

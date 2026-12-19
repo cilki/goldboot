@@ -108,7 +108,7 @@ pub fn os_config_from_ron(s: &str) -> anyhow::Result<OsConfig> {
     let image_name = inner.os_image_name();
     if image_name.is_empty() {
         anyhow::bail!(
-            "{name} has no `name`: give it the name of its image, e.g. `name: ImageName(\"my-image\")`"
+            "{name} has no `name`: give it the name of its image, e.g. `name: \"my-image\"`"
         );
     }
     goldboot_image::validate_ref_segment(image_name)
@@ -141,7 +141,9 @@ impl Serialize for OsConfig {
         // Re-parse into a ron::Value and serialize through the serializer.
         // Note: this loses struct-name info inside ron::Value, but for serialization
         // we only need the data — the struct name is prepended by serialize_ron.
-        let value: ron::Value = ron::from_str(&s).map_err(serde::ser::Error::custom)?;
+        let value: ron::Value = roniker::ron_options()
+            .from_str(&s)
+            .map_err(serde::ser::Error::custom)?;
         value.serialize(serializer)
     }
 }
@@ -167,7 +169,7 @@ mod tests {
             "TinyCore",
             "Ubuntu",
         ] {
-            match os_config_from_ron(&format!(r#"{name}(name: ImageName("image"))"#)) {
+            match os_config_from_ron(&format!(r#"{name}(name: "image")"#)) {
                 Ok(config) => assert_eq!(config.0.os_image_name(), "image"),
                 Err(e) => panic!("{name}: {e:#}"),
             }
@@ -179,7 +181,7 @@ mod tests {
         let e = os_config_from_ron("AlpineLinux()").unwrap_err();
         assert!(e.to_string().contains("has no `name`"), "{e:#}");
 
-        let e = os_config_from_ron(r#"AlpineLinux(name: ImageName("a/b"))"#).unwrap_err();
+        let e = os_config_from_ron(r#"AlpineLinux(name: "a/b")"#).unwrap_err();
         assert!(e.to_string().contains("invalid image name"), "{e:#}");
     }
 }

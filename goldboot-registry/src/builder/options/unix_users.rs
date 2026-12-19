@@ -118,16 +118,16 @@ mod tests {
 
     #[test]
     fn root_is_required() -> Result<()> {
-        let users: UnixUsers =
-            ron::from_str(r#"([(username: "alice", password: Plaintext("pw"), sudo: true)])"#)?;
+        let users: UnixUsers = roniker::ron_options()
+            .from_str(r#"[(username: "alice", password: Plaintext("pw"), sudo: true)]"#)?;
         assert!(users.validate().is_err());
         assert!(UnixUsers::default().validate().is_err());
 
-        let users: UnixUsers = ron::from_str(
-            r#"([
+        let users: UnixUsers = roniker::ron_options().from_str(
+            r#"[
                 (username: "alice", password: Plaintext("pw"), sudo: true),
                 (username: "root", password: Plaintext("toor"), sudo: false),
-            ])"#,
+            ]"#,
         )?;
         assert!(users.validate().is_ok());
         assert_eq!(users.root_password(), "toor");
@@ -146,12 +146,14 @@ mod tests {
     /// back before the registry reads it.
     #[test]
     fn passwords_survive_encryption() -> Result<()> {
-        let document = r#"([(username: "root", password: Plaintext("pw"), sudo: false)])"#;
+        let document = r#"[(username: "root", password: Plaintext("pw"), sudo: false)]"#;
         let encrypted = roniker::secret::encrypt(document, "passphrase")?;
         assert!(!encrypted.contains("\"pw\""), "{encrypted}");
         let decrypted = roniker::secret::decrypt(&encrypted, "passphrase")?.into_document();
         assert_eq!(
-            ron::from_str::<UnixUsers>(&decrypted)?.root_password(),
+            roniker::ron_options()
+                .from_str::<UnixUsers>(&decrypted)?
+                .root_password(),
             "pw"
         );
         Ok(())

@@ -639,8 +639,8 @@ mod tests {
     fn unbuildable(name: &str) -> String {
         format!(
             r#"AlpineLinux(
-                name: ImageName("{name}"),
-                users: UnixUsers([UnixUser(username: "root", password: Plaintext("root"))]),
+                name: "{name}",
+                users: [UnixUser(username: "root", password: Plaintext("root"))],
                 iso: Iso(url: "file:///nonexistent.iso", checksum: None),
             )"#
         )
@@ -689,7 +689,7 @@ mod tests {
             &manager,
             "e",
             "goldboot.ron",
-            r#"AlpineLinux(name: ImageName("image"), users: UnixUsers([UnixUser(username: "alice", password: Plaintext("pw"))]))"#,
+            r#"AlpineLinux(name: "image", users: [UnixUser(username: "alice", password: Plaintext("pw"))])"#,
         );
         let message = start("e", BuildRequest::default());
         assert!(message.contains("'root'"), "{message}");

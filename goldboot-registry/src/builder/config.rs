@@ -15,8 +15,13 @@ pub fn load(config: &ConfigPath) -> Result<Vec<OsConfig>> {
 
     // Elements are kept as raw text rather than `ron::Value`, which would
     // discard the struct name the OS type is told apart by. Trimming drops
-    // the comments around them too.
-    let document = RawValue::from_ron(&content).map_err(invalid)?.trim();
+    // the comments around them too, and the raw text leaves out an
+    // `#![enable(..)]` header, which can only list extensions the elements
+    // are read with anyway.
+    let document = roniker::ron_options()
+        .from_str::<&RawValue>(&content)
+        .map_err(invalid)?
+        .trim();
     if document.get_ron().starts_with('[') {
         // Top-level list of OsConfigs.
         let items: Vec<&RawValue> = document.into_rust().map_err(invalid)?;
@@ -89,16 +94,16 @@ mod tests {
 [
     // The first element
     AlpineLinux(
-        name: ImageName("alpine-alloy"),
-        minimum_size: MinimumSize("8G"),
-        hostname: Hostname("alpine-one"),
+        name: "alpine-alloy",
+        minimum_size: "8G",
+        hostname: "alpine-one",
     ),
     /* The second element */
     AlpineLinux(
-        name: ImageName("alpine-alloy"),
-        minimum_size: MinimumSize("8G"),
-        hostname: Hostname("alpine-two"),
-        users: UnixUsers([UnixUser(username: "root", password: Plaintext("a)b]c"))]),
+        name: "alpine-alloy",
+        minimum_size: "8G",
+        hostname: "alpine-two",
+        users: [UnixUser(username: "root", password: Plaintext("a)b]c"))],
     ),
 ]"#,
         )?;
@@ -122,13 +127,39 @@ mod tests {
     }
 
     #[test]
+    fn load_example_config() -> Result<()> {
+        let images = load_images(include_str!("../../../examples/alloy/goldboot.ron"))?;
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].elements[0].0.os_minimum_size(), 8_000_000_000);
+        Ok(())
+    }
+
+    /// Configs are read with the extensions of `roniker::ron_options()`,
+    /// which a header may list again.
+    #[test]
+    fn enable_header_is_allowed() -> Result<()> {
+        let images = load_images(
+            r#"#![enable(unwrap_newtypes, implicit_some)]
+[AlpineLinux(name: "one"), AlpineLinux(name: "two")]"#,
+        )?;
+        assert_eq!(images.len(), 2);
+
+        let images = load_images(
+            r#"#![enable(unwrap_newtypes)]
+AlpineLinux(name: "one", minimum_size: "8G")"#,
+        )?;
+        assert_eq!(images[0].elements[0].0.os_minimum_size(), 8_000_000_000);
+        Ok(())
+    }
+
+    #[test]
     fn elements_are_grouped_into_images_by_name() -> Result<()> {
         let images = load_images(
             r#"[
-    AlpineLinux(name: ImageName("dual"), hostname: Hostname("one")),
-    Debian(name: ImageName("debian")),
-    AlpineLinux(name: ImageName("dual"), hostname: Hostname("two")),
-    AlpineLinux(name: ImageName("alpine")),
+    AlpineLinux(name: "dual", hostname: "one"),
+    Debian(name: "debian"),
+    AlpineLinux(name: "dual", hostname: "two"),
+    AlpineLinux(name: "alpine"),
 ]"#,
         )?;
         let summary: Vec<(&str, Vec<&str>)> = images
@@ -148,7 +179,7 @@ mod tests {
         );
 
         // A single element needs no list around it
-        let images = load_images(r#"Debian(name: ImageName("debian"))"#)?;
+        let images = load_images(r#"Debian(name: "debian")"#)?;
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].elements.len(), 1);
         Ok(())
@@ -158,8 +189,8 @@ mod tests {
     fn shared_names_need_multiboot_elements() {
         let error = load_images(
             r#"[
-    AlpineLinux(name: ImageName("image")),
-    Debian(name: ImageName("image")),
+    AlpineLinux(name: "image"),
+    Debian(name: "image"),
 ]"#,
         )
         .unwrap_err()
@@ -167,7 +198,7 @@ mod tests {
         assert!(error.contains("Debian can't be part of one"), "{error}");
 
         // Every element needs a name
-        let error = load_images(r#"[AlpineLinux(name: ImageName("a")), AlpineLinux()]"#)
+        let error = load_images(r#"[AlpineLinux(name: "a"), AlpineLinux()]"#)
             .unwrap_err()
             .to_string();
         assert!(error.contains("has no `name`"), "{error}");

@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     fn secret(path: &str, plaintext: &str) -> Result<NixSecret> {
-        Ok(ron::from_str(&format!(
+        Ok(roniker::ron_options().from_str(&format!(
             "NixSecret(path: {path:?}, value: Plaintext({plaintext:?}))"
         ))?)
     }
@@ -330,10 +330,10 @@ mod tests {
     fn config(value: &str) -> Result<crate::builder::os::OsConfig> {
         crate::builder::os::os_config_from_ron(&format!(
             r#"Nix(
-                name: ImageName("nix"),
-                arch: Arch(Amd64),
-                minimum_size: MinimumSize("16G"),
-                configuration: ConfigurationPath("configuration.nix"),
+                name: "nix",
+                arch: Amd64,
+                minimum_size: "16G",
+                configuration: "configuration.nix",
                 partition_layout: Uefi,
                 secrets: [NixSecret(path: "/var/lib/secrets/root", value: {value})],
             )"#

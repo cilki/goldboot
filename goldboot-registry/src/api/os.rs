@@ -156,7 +156,7 @@ mod tests {
             panic!("expected a config");
         };
         assert!(ron.starts_with("AlpineLinux("));
-        assert!(ron.contains(r#"name: ImageName("image")"#), "{ron}");
+        assert!(ron.contains(r#"name: "image""#), "{ron}");
         assert!(ron.contains(r#"password: Plaintext("root")"#), "{ron}");
         let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
         assert_eq!(config.0.os_image_name(), "image");

@@ -31,6 +31,18 @@ impl RegistryArgs {
         }
     }
 
+    /// The environment variables that give these arguments to a `goldboot`
+    /// started without them.
+    pub fn env(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("GOLDBOOT_REGISTRY", Some(self.registry.as_str())),
+            ("GOLDBOOT_REGISTRY_USERNAME", self.username.as_deref()),
+            ("GOLDBOOT_REGISTRY_PASSWORD", self.password.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+    }
+
     /// A client for the configured registry.
     pub fn client(&self) -> Result<Client> {
         Client::new(&self.registry, self.auth()?)

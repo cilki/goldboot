@@ -278,15 +278,15 @@ mod tests {
 
     #[test]
     fn deserialize() -> Result<()> {
-        let registry: WindowsRegistry = ron::from_str(
-            r#"WindowsRegistry([
+        let registry: WindowsRegistry = roniker::ron_options().from_str(
+            r#"[
                 RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "Enabled", value: Dword(0x10)),
                 RegistryValue(key: r"HKLM\SOFTWARE\Example", value: String("default")),
                 RegistryValue(key: r"HKCU\Software\Example", name: "Path", value: ExpandString(r"%APPDATA%\Example")),
                 RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "Big", value: Qword(18446744073709551615)),
                 RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "List", value: MultiString(["a", "b"])),
                 RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "Raw", value: Binary([0, 255])),
-            ])"#,
+            ]"#,
         )?;
         registry.check()?;
         assert_eq!(registry.0[0].value, RegistryData::Dword(16));
@@ -297,7 +297,9 @@ mod tests {
         for bad in ["Dword(4294967296)", "Dword(-1)"] {
             let config = format!(r#"RegistryValue(key: "HKLM\\A", name: "n", value: {bad})"#);
             assert!(
-                ron::from_str::<RegistryValue>(&config).is_err(),
+                roniker::ron_options()
+                    .from_str::<RegistryValue>(&config)
+                    .is_err(),
                 "{bad} accepted"
             );
         }

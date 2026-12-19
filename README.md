@@ -352,7 +352,7 @@ tweaked to suit your needs. For example:
 ```ron
 ArchLinux(
     name: "Test",
-    arch: Arch(Amd64),
+    arch: Amd64,
     minimum_size: "20 GiB",
     iso: (
         url: "http://mirrors.edge.kernel.org/archlinux/iso/latest/archlinux-2026.03.01-x86_64.iso",
@@ -393,9 +393,15 @@ Select the source image and target disk and off you go.
 
 ## Configuring `goldboot.ron` the easy way
 
-Goldboot comes with an LSP server to make editing `goldboot.ron` easier. To use
-it, configure your editor to use `goldboot lsp` as an LSP server for files named
-`goldboot.ron`.
+Goldboot comes with an LSP server to make editing `goldboot.ron` easier.
+
+The quickest way to it is `goldboot edit .`, which opens the config in `$VISUAL`
+or `$EDITOR`. In Helix and Neovim the LSP is set up for that session, with
+nothing to configure. `goldboot edit` is also how [secrets](#secrets) are
+encrypted.
+
+To get it when you open the file yourself, or in another editor, configure your
+editor to use `goldboot lsp` as an LSP server for files named `goldboot.ron`.
 
 ### Helix
 
@@ -448,7 +454,7 @@ All of a config's secrets share one passphrase. `goldboot edit` asks for it,
 unless `--passphrase-file` names a file that holds it or `$GOLDBOOT_PASSPHRASE`
 is set, and asks for a new one the first time a config gets a secret. Secrets
 you didn't change keep their ciphertext, so only the ones you edited show up in
-a diff. The LSP warns about a secret that is still in plaintext.
+a diff.
 
 `goldboot build` takes the passphrase the same way, decrypts the config, and
 uploads it to the registry in plaintext: the registry never sees the passphrase,

@@ -88,7 +88,7 @@ pub struct Windows11 {
     /// generic key, which doesn't activate Windows.
     pub product_key: Option<product_key::ProductKey>,
 
-    /// Chocolatey packages to install (e.g. `Packages(["git", "7zip"])`)
+    /// Chocolatey packages to install (e.g. `["git", "7zip"]`)
     pub chocolatey: Option<Packages>,
 
     /// Run Win11Debloat (https://github.com/Raphire/Win11Debloat) to remove
@@ -208,9 +208,7 @@ mod tests {
     }
 
     fn parse(config: &str) -> Result<Windows11> {
-        Ok(ron::Options::default()
-            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-            .from_str(config)?)
+        Ok(roniker::ron_options().from_str(config)?)
     }
 
     #[test]
@@ -219,18 +217,18 @@ mod tests {
 
         let windows = parse(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
+                minimum_size: "64G",
                 iso: Iso(url: "file:///Win11.iso"),
-                users: WindowsUsers([
+                users: [
                     WindowsUser(username: "user", password: "pass", administrator: true),
                     WindowsUser(username: "guest1", password: "pass"),
-                ]),
-                chocolatey: Packages(["git"]),
+                ],
+                chocolatey: ["git"],
                 debloat: Win11Debloat(),
-                registry: WindowsRegistry([
+                registry: [
                     RegistryValue(key: r"HKLM\SOFTWARE\Example", name: "Enabled", value: Dword(1)),
                     RegistryValue(key: r"HKCU\Software\Example", value: String("default")),
-                ]),
+                ],
             )"#,
         )?;
         let registry = windows.registry.as_ref().unwrap();
@@ -255,9 +253,9 @@ mod tests {
         // config leaves it out
         let windows = parse(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
+                minimum_size: "64G",
                 iso: Iso(url: "file:///Win11.iso"),
-                users: WindowsUsers([WindowsUser(username: "user", password: "pass", administrator: true)]),
+                users: [WindowsUser(username: "user", password: "pass", administrator: true)],
             )"#,
         )?;
         assert_eq!(
@@ -271,11 +269,11 @@ mod tests {
 
         let windows = parse(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
-                cpus: Cpus(8),
-                memory: Memory("16G"),
+                minimum_size: "64G",
+                cpus: 8,
+                memory: "16G",
                 iso: Iso(url: "file:///Win11.iso"),
-                users: WindowsUsers([WindowsUser(username: "user", password: "pass", administrator: true)]),
+                users: [WindowsUser(username: "user", password: "pass", administrator: true)],
             )"#,
         )?;
         assert_eq!(
@@ -293,14 +291,14 @@ mod tests {
         const KEY: &str =
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbdHnB4dkn5ruS3TMDMrcY9ctFDJtl7+a3TzgTxQsvR";
         let users = format!(
-            r#"users: WindowsUsers([
+            r#"users: [
                 WindowsUser(username: "user", password: "pass", administrator: true, authorized_keys: ["{KEY}"]),
-            ]),"#
+            ],"#
         );
 
         let windows = parse(&format!(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
+                minimum_size: "64G",
                 iso: Iso(url: "file:///Win11.iso"),
                 {users}
                 ssh_server: WindowsSshServer(port: 2200, default_shell: PowerShell),
@@ -315,7 +313,7 @@ mod tests {
         // Keys nobody could use
         let windows = parse(&format!(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
+                minimum_size: "64G",
                 iso: Iso(url: "file:///Win11.iso"),
                 {users}
             )"#
@@ -328,7 +326,7 @@ mod tests {
     fn users_are_required() {
         let error = parse(
             r#"Windows11(
-                minimum_size: MinimumSize("64G"),
+                minimum_size: "64G",
                 iso: Iso(url: "file:///Win11.iso"),
             )"#,
         )
