@@ -1,4 +1,4 @@
-use crate::builder::prompt::Prompt;
+use crate::builder::{prompt::Prompt, windows::ps_quote};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -260,20 +260,6 @@ impl WindowsRegistry {
     }
 }
 
-/// Quote a string for PowerShell, which also takes the typographic single
-/// quotes as the end of a string.
-fn ps_quote(value: &str) -> String {
-    let mut quoted = String::from("'");
-    for c in value.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
-            quoted.push(c);
-        }
-        quoted.push(c);
-    }
-    quoted.push('\'');
-    quoted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,20 +406,6 @@ mod tests {
             "{script}"
         );
         assert!(!script.contains("$machine"));
-    }
-
-    #[test]
-    fn quoting() {
-        assert_eq!(ps_quote("plain"), "'plain'");
-        assert_eq!(ps_quote("it's"), "'it''s'");
-        // PowerShell ends a string at these too
-        assert_eq!(ps_quote("it\u{2019}s"), "'it\u{2019}\u{2019}s'");
-        assert_eq!(
-            ps_quote("\u{2018}a\u{201b}"),
-            "'\u{2018}\u{2018}a\u{201b}\u{201b}'"
-        );
-        // Nothing else is special in a single-quoted string
-        assert_eq!(ps_quote("$env:x `n \"q\" %y%"), "'$env:x `n \"q\" %y%'");
     }
 
     #[test]

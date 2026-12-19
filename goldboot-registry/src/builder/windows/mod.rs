@@ -130,10 +130,24 @@ fn install_ssh_server(
     Ok(())
 }
 
+/// Quote a string for PowerShell, which also takes the typographic single
+/// quotes as the end of a string.
+pub fn ps_quote(value: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// Quote a string for PowerShell in a command run from a batch file, where %
 /// starts a variable.
 pub fn powershell_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''").replace('%', "%%"))
+    ps_quote(value).replace('%', "%%")
 }
 
 /// A command run in a pass of Windows Setup.
@@ -638,6 +652,22 @@ fn locale_to_windows_tag(locale: &Locale) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(ps_quote("plain"), "'plain'");
+        assert_eq!(ps_quote("it's"), "'it''s'");
+        // PowerShell ends a string at these too
+        assert_eq!(ps_quote("it\u{2019}s"), "'it\u{2019}\u{2019}s'");
+        assert_eq!(
+            ps_quote("\u{2018}a\u{201b}"),
+            "'\u{2018}\u{2018}a\u{201b}\u{201b}'"
+        );
+        // Nothing else is special in a single-quoted string
+        assert_eq!(ps_quote("$env:x `n \"q\" %y%"), "'$env:x `n \"q\" %y%'");
+        // Except % in a batch file
+        assert_eq!(powershell_string("it\u{2019}s %y%"), "'it\u{2019}\u{2019}s %%y%%'");
+    }
 
     #[test]
     fn chocolatey_packages() -> Result<()> {

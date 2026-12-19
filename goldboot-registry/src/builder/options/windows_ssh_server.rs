@@ -1,4 +1,4 @@
-use crate::builder::{options::windows_users::WindowsUsers, prompt::Prompt};
+use crate::builder::{options::windows_users::WindowsUsers, prompt::Prompt, windows::ps_quote};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -137,11 +137,6 @@ fn set_acl(path: &str, sddl: &str) -> String {
          $acl.SetSecurityDescriptorSddlForm('{sddl}')\r\n\
          Set-Acl -Path {path} -AclObject $acl\r\n"
     )
-}
-
-/// Quote a string for PowerShell.
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Why a line can't go in `authorized_keys`, if it can't: it must be a public
