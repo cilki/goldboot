@@ -26,9 +26,11 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
             tag,
             name,
             passphrase,
+            file,
             path,
         } => build::run(
             &path,
+            file.as_deref(),
             name,
             tag.as_deref(),
             hold,
@@ -118,8 +120,15 @@ pub enum Commands {
         #[clap(flatten)]
         passphrase: PassphraseArgs,
 
-        /// Context directory containing goldboot.ron
-        #[clap(index = 1)]
+        /// Config file to build, which may be anywhere in the context
+        /// directory. Paths in a config are relative to the config itself.
+        /// Defaults to goldboot.ron in the context directory.
+        #[clap(short, long)]
+        file: Option<String>,
+
+        /// Context directory: what the registry gets to build from. Files
+        /// that git ignores are left out.
+        #[clap(index = 1, default_value = ".")]
         path: String,
     },
 

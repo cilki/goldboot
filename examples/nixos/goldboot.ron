@@ -1,4 +1,4 @@
-Nix(
+NixOs(
     name: "nixos",
     arch: Amd64,
     minimum_size: "16G",

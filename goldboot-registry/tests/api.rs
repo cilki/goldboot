@@ -147,7 +147,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
 
     // A context without a config is refused, with the reason
     let error = client
-        .start_build(None, None, false, false, context("README", "hi")?)
+        .start_build(None, None, false, false, None, context("README", "hi")?)
         .unwrap_err()
         .to_string();
     assert!(error.contains("goldboot.ron"), "{error}");
@@ -155,7 +155,14 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     // So is garbage that isn't an archive
     assert!(
         client
-            .start_build(Some("image"), None, false, false, b"not a tar".to_vec())
+            .start_build(
+                Some("image"),
+                None,
+                false,
+                false,
+                None,
+                b"not a tar".to_vec()
+            )
             .is_err()
     );
     assert!(client.list_builds()?.is_empty());
@@ -169,6 +176,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
             None,
             false,
             false,
+            None,
             context("image.goldboot.ron", &image)?,
         )
         .unwrap_err()
@@ -183,6 +191,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
             None,
             false,
             false,
+            None,
             context("goldboot.ron", &config)?,
         )
         .unwrap_err()
@@ -197,6 +206,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
         Some("v1"),
         true,
         false,
+        None,
         context("goldboot.ron", &config)?,
     )?;
     let [build] = builds.as_slice() else {
@@ -251,6 +261,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
         Some("v2"),
         false,
         false,
+        None,
         context("goldboot.ron", &config)?,
     )?;
     let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
@@ -264,6 +275,28 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
         );
     }
     assert_eq!(client.list_builds()?.len(), 3);
+
+    // The config may be any file of the context, when the registry is told
+    // which
+    let nested = context("hosts/one/image.ron", &image)?;
+    let error = client
+        .start_build(None, None, false, false, None, nested.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no goldboot.ron"), "{error}");
+    let builds = client.start_build(
+        None,
+        Some("v3"),
+        false,
+        false,
+        Some("hosts/one/image.ron"),
+        nested,
+    )?;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(
+        finished_build(&client, &builds[0].id)?.state,
+        BuildState::Failed
+    );
 
     // Nothing was stored, and the build's scratch files are gone
     assert!(client.list_images()?.is_empty());
@@ -406,6 +439,7 @@ fn builds_look_up_registry_isos() -> Result<()> {
         Some("v1"),
         false,
         false,
+        None,
         context(
             "goldboot.ron",
             &alpine(
@@ -427,6 +461,7 @@ fn builds_look_up_registry_isos() -> Result<()> {
         Some("v2"),
         false,
         false,
+        None,
         context(
             "goldboot.ron",
             &alpine(

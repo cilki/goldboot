@@ -372,6 +372,17 @@ with the `name` of the image it's built into. `goldboot build .` builds all of
 them, and `goldboot build --name Test .` only the one called `Test`. Elements
 that share a name are combined into a single multiboot image.
 
+The directory given to `goldboot build` (`.` when there's none) is the _context
+directory_: what the registry gets to build from, minus the files git ignores.
+The config is the `goldboot.ron` at the top of it, or any other file in it that
+`-f` names, which lets a config use files outside its own directory:
+
+```sh
+goldboot build -f hosts/web/goldboot.ron
+```
+
+Paths in a config are relative to the config, wherever it is.
+
 The registry runs the build and stores the resulting image, which shows up in
 `goldboot image list`. To deploy the image to the local machine, install
 goldboot along with the image to your boot partition:
@@ -424,7 +435,7 @@ language-servers = ["goldboot-lsp"]
 
 ### Secrets
 
-A field of type `Secret` (such as `value` in the `secrets` of a `Nix` element)
+A field of type `Secret` (such as `value` in the `secrets` of a `NixOs` element)
 holds a value that stays encrypted in the config file. Type it in as plaintext:
 
 ```ron
@@ -464,3 +475,46 @@ build.
 
 A secret is a regular [age](https://age-encryption.org) file in base64, so
 `base64 -d | age --decrypt` reads one too.
+
+### NixOS flakes
+
+A `NixOs` element installs the `configuration.nix` next to the config, or, when
+it has a `flake`, one of the NixOS configurations of a flake:
+
+```ron
+NixOs(
+    name: "web",
+    flake: "../..#web",
+    boot_label: "NIXBOOT",
+    root_label: "NIXROOT",
+)
+```
+
+`flake` is the directory of the flake, relative to the config, and the name of
+one of its `nixosConfigurations`. All of the flake has to be in the context
+directory, so the config above is built from the directory of the flake:
+
+```sh
+goldboot build -f hosts/web/goldboot.ron
+```
+
+The system is installed with `nixos-install --flake`, at the inputs in the
+flake's `flake.lock`, and nothing is written to `/etc/nixos`. No
+`hardware-configuration.nix` is generated either, so the flake has to mount the
+filesystems of the image by their labels, which are `boot` and `nixos` unless
+`boot_label` and `root_label` say otherwise:
+
+```nix
+fileSystems."/" = {
+  device = "/dev/disk/by-label/NIXROOT";
+  fsType = "ext4";
+};
+fileSystems."/boot" = {
+  device = "/dev/disk/by-label/NIXBOOT";
+  fsType = "vfat";
+};
+```
+
+The flake ends up in the Nix store of the image, where every user can read it.
+The config itself is left out of it, because its secrets are in plaintext
+during a build.

@@ -208,7 +208,7 @@ mod tests {
         let right = passphrase(dir.path(), "right", "correct horse");
         std::fs::write(
             &path,
-            "Nix(secrets: [NixSecret(path: \"/a\", value: Plaintext(\"hunter2\"))])\n",
+            "NixOs(secrets: [NixSecret(path: \"/a\", value: Plaintext(\"hunter2\"))])\n",
         )?;
 
         // Saving without a change still encrypts what was in plaintext
@@ -253,17 +253,17 @@ mod tests {
     fn edit_without_secrets_asks_for_no_passphrase() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("goldboot.ron");
-        std::fs::write(&path, "Nix(secrets: [])\n")?;
+        std::fs::write(&path, "NixOs(secrets: [])\n")?;
         let none = PassphraseArgs {
             passphrase_file: Some(dir.path().join("missing")),
         };
 
         assert!(!edit(&path, &none, |_| Ok(()), never)?);
-        let renamed = |copy: &Path| Ok(std::fs::write(copy, "Nix(secrets: [], cpus: 2)\n")?);
+        let renamed = |copy: &Path| Ok(std::fs::write(copy, "NixOs(secrets: [], cpus: 2)\n")?);
         assert!(edit(&path, &none, renamed, never)?);
         assert_eq!(
             std::fs::read_to_string(&path)?,
-            "Nix(secrets: [], cpus: 2)\n"
+            "NixOs(secrets: [], cpus: 2)\n"
         );
         Ok(())
     }
@@ -272,7 +272,7 @@ mod tests {
     fn edit_that_cannot_be_encrypted_is_retried_or_dropped() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("goldboot.ron");
-        let original = "Nix(secrets: [])\n";
+        let original = "NixOs(secrets: [])\n";
         std::fs::write(&path, original)?;
         // An empty passphrase file is an error once a passphrase is needed
         let empty = passphrase(dir.path(), "empty", "");
@@ -284,7 +284,10 @@ mod tests {
             &empty,
             |copy| {
                 shown.push(std::fs::read_to_string(copy)?);
-                Ok(std::fs::write(copy, "Nix(secrets: [Plaintext(\"x\")])\n")?)
+                Ok(std::fs::write(
+                    copy,
+                    "NixOs(secrets: [Plaintext(\"x\")])\n",
+                )?)
             },
             |_| {
                 runs += 1;
@@ -294,7 +297,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("left as it was"), "{err}");
         // The second run started from what the first one left
-        assert_eq!(shown, [original, "Nix(secrets: [Plaintext(\"x\")])\n"]);
+        assert_eq!(shown, [original, "NixOs(secrets: [Plaintext(\"x\")])\n"]);
         assert_eq!(std::fs::read_to_string(&path)?, original);
         Ok(())
     }

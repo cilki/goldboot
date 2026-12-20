@@ -334,13 +334,15 @@ impl Client {
 
     /// Start building the images of a config from a tar archive of its
     /// context directory: the one with the given name, or else all of them.
-    /// Returns a build for each.
+    /// `config` is the path of the config in the archive, where that isn't
+    /// `goldboot.ron`. Returns a build for each.
     pub fn start_build(
         &self,
         name: Option<&str>,
         tag: Option<&str>,
         hold: bool,
         clean: bool,
+        config: Option<&str>,
         context: Vec<u8>,
     ) -> Result<Vec<BuildStatus>> {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
@@ -355,6 +357,9 @@ impl Client {
         }
         if clean {
             query.append_pair("clean", "true");
+        }
+        if let Some(config) = config {
+            query.append_pair("config", config);
         }
         let resp = self
             .request(Method::POST, &format!("builds?{}", query.finish()))?

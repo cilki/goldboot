@@ -28,6 +28,14 @@ impl ConfigPath {
         Some(Self::in_dir(dir)).filter(|config| config.path.is_file())
     }
 
+    /// The configuration file at the given path, whatever it's called.
+    pub fn from_file(path: impl AsRef<Path>) -> Option<ConfigPath> {
+        Some(ConfigPath {
+            path: path.as_ref().to_path_buf(),
+        })
+        .filter(|config| config.path.is_file())
+    }
+
     /// Return the directory containing this config file.
     pub fn context_dir(&self) -> PathBuf {
         self.path

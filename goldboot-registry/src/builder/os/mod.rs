@@ -164,7 +164,7 @@ mod tests {
             "AlpineLinux",
             "ArchLinux",
             "Debian",
-            "Nix",
+            "NixOs",
             "PopOs",
             "TinyCore",
             "Ubuntu",

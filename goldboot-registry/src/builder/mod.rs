@@ -90,9 +90,16 @@ pub struct Builder {
 
     pub accel: Accel,
 
-    /// The registry's copy of the uploaded context directory containing
-    /// goldboot.ron. Pre-steps are free to modify it.
+    /// The registry's copy of the uploaded context directory. Pre-steps are
+    /// free to modify it.
+    pub context_root: PathBuf,
+
+    /// The directory of the config in the context, which the paths in the
+    /// config are relative to
     pub context_dir: PathBuf,
+
+    /// The config in the context, which has its secrets in plaintext
+    pub config_path: PathBuf,
 
     /// Persistent directory for state kept between builds (working disks and
     /// downloaded install media)
@@ -140,16 +147,21 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// `config_file` is the path of the config in the context at
+    /// `context_root`.
     pub fn new(
         name: String,
         elements: Vec<OsConfig>,
-        context_dir: PathBuf,
+        context_root: PathBuf,
+        config_file: &Path,
         work_dir: PathBuf,
         isos: Arc<IsoLibrary>,
         session: Arc<BuildSession>,
     ) -> Result<Self> {
         let tmp = tempfile::tempdir().context("failed to create a temporary directory")?;
         let first = ElementState::new(&work_dir, &name, 0);
+        let config_path = context_root.join(config_file);
+        let context_dir = config_path.parent().unwrap_or(&context_root).to_path_buf();
 
         Ok(Self {
             accel: detect_accel(),
@@ -165,7 +177,9 @@ impl Builder {
             firmware: None,
             vars_path: None,
             tmp,
+            context_root,
             context_dir,
+            config_path,
             work_dir,
             isos,
             session,
@@ -233,8 +247,8 @@ impl Builder {
             None
         };
 
-        // The context directory is already the registry's private copy of
-        // what the client uploaded, so pre-steps modify it in place.
+        // The context is already the registry's private copy of what the
+        // client uploaded, so pre-steps modify it in place.
         for element in self.elements.iter() {
             for pre_step in element.0.pre_steps() {
                 pre_step.run(&self.context_dir)?;

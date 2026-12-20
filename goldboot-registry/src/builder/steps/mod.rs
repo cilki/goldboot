@@ -1,8 +1,9 @@
 //! Build steps that run around the image build. A `PreStep` runs on the
 //! registry host before the VM boots and may freely modify the build's
-//! context directory (the registry's own copy of the uploaded directory
-//! containing `goldboot.ron`). A `PostStep` runs against the booted VM over
-//! SSH after the install completes.
+//! context directory (the registry's own copy of the uploaded directory).
+//! A `PostStep` runs against the booted VM over SSH after the install
+//! completes. The paths they're given are relative to the directory of the
+//! config.
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -58,11 +58,13 @@ pub struct CreateParams {
     hold: bool,
     #[serde(default)]
     clean: bool,
+    config: Option<String>,
 }
 
 /// `POST /v1/builds` — the body is a tar archive of the context directory.
 /// Starts a build of each image its config defines, or only of the one called
-/// `name`.
+/// `name`. The config is `goldboot.ron` at the top of the archive, or else
+/// the file at the path `config`.
 pub async fn create(
     manager: Extension<Arc<BuildManager>>,
     Query(params): Query<CreateParams>,
@@ -98,6 +100,7 @@ pub async fn create(
                     tag: params.tag,
                     hold: params.hold,
                     clean: params.clean,
+                    config: params.config,
                 },
             )
             .map_err(|e| match e {

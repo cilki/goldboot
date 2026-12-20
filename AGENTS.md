@@ -33,6 +33,17 @@ The OS types exist only in the registry crate. `goldboot init` and
 a prompt implemented on an OS or option type must go through the `Prompter` it
 is given (`builder/prompt.rs`) rather than touching the terminal.
 
+## Build context
+
+`goldboot build [-f <config>] [<dir>]` uploads `<dir>`, without what git
+ignores, and tells the registry where the config is in it when that isn't
+`goldboot.ron` at the top (`config` on `POST /v1/builds`). In a builder,
+`Builder::context_root` is the registry's copy of the upload, `context_dir` is
+the directory of the config, which the paths in a config are relative to, and
+`config_path` is the config. A build that puts files of the context into an
+image (see `FlakeRef::archive` in `builder/os/nix`) has to leave the config
+out, because its secrets are in plaintext there.
+
 ## Secrets
 
 A config field that holds a secret is declared as `roniker::Secret` (see

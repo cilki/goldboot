@@ -27,9 +27,12 @@ goldboot-registry \
 
 ### Builds
 
-`goldboot build` uploads its context directory (the one holding
-`goldboot.ron`) and the registry builds it in a QEMU virtual machine on its
-own host. The finished image goes straight into the registry's storage.
+`goldboot build` uploads its context directory and the registry builds the
+config in it in a QEMU virtual machine on its own host. The config is the
+`goldboot.ron` at the top of the context, or the file at the path given as
+`config` on `POST /v1/builds` (`goldboot build -f <config>`); the paths in a
+config are relative to it. The finished image goes straight into the
+registry's storage.
 
 Every element of a `goldboot.ron` has the `name` of the image it's built
 into, and elements that share a name make one multiboot image. Each image is

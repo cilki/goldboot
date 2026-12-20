@@ -24,7 +24,7 @@ use goldboot_image::{ImageArch, validate_ref_segment};
 use rand::RngExt;
 use std::{
     cell::RefCell,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -63,6 +63,10 @@ pub struct BuildRequest {
 
     /// Discard cached build state for this image first
     pub clean: bool,
+
+    /// Path of the config in the context; defaults to `goldboot.ron` at the
+    /// top of it
+    pub config: Option<String>,
 }
 
 /// Why a build could not be started.
@@ -296,8 +300,19 @@ impl BuildManager {
         let invalid = |message: String| StartError::Invalid(message);
         let uploaded = context_dirs[0].clone();
 
-        let config_path = ConfigPath::from_dir(&uploaded)
-            .ok_or_else(|| invalid(format!("no {CONFIG_FILE_NAME} in the build context")))?;
+        let config_file = PathBuf::from(request.config.as_deref().unwrap_or(CONFIG_FILE_NAME));
+        if config_file.as_os_str().is_empty()
+            || !config_file
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(invalid(format!(
+                "the config path '{}' doesn't stay in the build context",
+                config_file.display()
+            )));
+        }
+        let config_path = ConfigPath::from_file(uploaded.join(&config_file))
+            .ok_or_else(|| invalid(format!("no {} in the build context", config_file.display())))?;
 
         // Images built together share a tag
         let tag = request
@@ -397,7 +412,8 @@ impl BuildManager {
                     .name(format!("build-{}", build.id))
                     .spawn({
                         let context_dir = context_dir.clone();
-                        move || manager.run(thread_build, context_dir, elements, clean)
+                        let config_file = config_file.clone();
+                        move || manager.run(thread_build, context_dir, config_file, elements, clean)
                     });
 
                 // The other builds are on their way already, so this one is
@@ -414,11 +430,13 @@ impl BuildManager {
             .collect())
     }
 
-    /// The body of a build thread.
+    /// The body of a build thread. `config_file` is the path of the config in
+    /// the build's context.
     fn run(
         &self,
         build: Arc<Build>,
         context_dir: PathBuf,
+        config_file: PathBuf,
         elements: Vec<crate::builder::os::OsConfig>,
         clean: bool,
     ) {
@@ -435,6 +453,7 @@ impl BuildManager {
                 build.name.clone(),
                 elements,
                 context_dir.clone(),
+                &config_file,
                 self.work_dir.clone(),
                 self.isos.clone(),
                 build.session.clone(),
@@ -799,6 +818,44 @@ mod tests {
         let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["two"]);
         wait_until_finished(&builds[0]);
+    }
+
+    #[test]
+    fn config_may_be_anywhere_in_the_context() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let manager = manager(data_dir.path());
+        let start = |id: &str, config: &str| {
+            std::fs::create_dir_all(manager.context_dir(id).join("hosts/one")).unwrap();
+            write_context(&manager, id, "hosts/one/image.ron", &unbuildable("image"));
+            manager.start(
+                id.into(),
+                BuildRequest {
+                    config: Some(config.into()),
+                    ..Default::default()
+                },
+            )
+        };
+
+        let builds = start("a", "hosts/one/image.ron")
+            .map_err(|e| e.to_string())
+            .unwrap();
+        assert_eq!(builds[0].name, "image");
+        wait_until_finished(&builds[0]);
+        assert!(!manager.context_dir("a").exists());
+
+        for (id, config, message) in [
+            ("b", "hosts/two/image.ron", "no hosts/two/image.ron"),
+            ("c", "hosts/../../c/hosts/one/image.ron", "doesn't stay"),
+            ("d", "/etc/hostname", "doesn't stay"),
+            ("e", "", "doesn't stay"),
+        ] {
+            match start(id, config) {
+                Err(StartError::Invalid(error)) => assert!(error.contains(message), "{error}"),
+                Err(e) => panic!("expected an invalid context, got {e}"),
+                Ok(_) => panic!("expected an invalid context, but builds started"),
+            }
+            assert!(!manager.context_dir(id).exists());
+        }
     }
 
     #[test]
