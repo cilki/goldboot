@@ -54,6 +54,8 @@ fn cli_main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    exit_quietly_on_closed_stdout();
+
     // Dispatch command
     let registry = &command_line.registry;
     match command_line.command {
@@ -83,6 +85,26 @@ fn cli_main() -> ExitCode {
             }
         }
     }
+}
+
+/// End the process without a panic message when whatever reads its output is
+/// gone (`goldboot image list | head -1`), with the status that a shell gives
+/// a process killed by SIGPIPE.
+///
+/// `println!` panics then. Restoring the default action of SIGPIPE instead
+/// would also end the process when a registry closes a connection.
+#[cfg(all(feature = "cli", not(feature = "uki")))]
+fn exit_quietly_on_closed_stdout() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed = info
+            .payload_as_str()
+            .is_some_and(|m| m.starts_with("failed printing to stdout: Broken pipe"));
+        if closed {
+            std::process::exit(128 + libc::SIGPIPE);
+        }
+        default_hook(info);
+    }));
 }
 
 #[cfg(feature = "uki")]
