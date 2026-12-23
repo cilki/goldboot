@@ -294,7 +294,20 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_valid_json() {
-        serde_json::from_str::<serde_json::Value>(SCHEMA).unwrap();
+    fn schema_describes_every_type_configs_use() {
+        // `goldboot lsp` reports an error wherever a config uses a type that
+        // the schema doesn't have
+        let schema: roniker::RustAnalyzer = serde_json::from_str(SCHEMA).unwrap();
+
+        // The modules of the types configs are made of, which leaves out the
+        // OS definitions that aren't registered
+        let mut modules = vec!["crate::builder::options", "crate::builder::steps"];
+        for os in os_iter() {
+            let config = schema.get_written_type(os.name).expect(os.name);
+            modules.push(config.name.rsplit_once("::").unwrap().0);
+        }
+        let mut unknown = schema.validate_field_types();
+        unknown.retain(|(owner, ..)| modules.iter().any(|module| owner.starts_with(module)));
+        assert_eq!(unknown, []);
     }
 }

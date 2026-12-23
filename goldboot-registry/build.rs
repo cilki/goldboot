@@ -11,23 +11,33 @@ fn main() {
     let workspace_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let mut analyzer = roniker::RustAnalyzer::new();
 
-    for entry in walkdir::WalkDir::new(workspace_root.join("src/builder/os"))
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))
-    {
-        let _ = analyzer.add_file(entry.path());
+    for dir in ["os", "options", "steps"] {
+        for entry in walkdir::WalkDir::new(workspace_root.join("src/builder").join(dir))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))
+        {
+            let _ = analyzer.add_file(entry.path());
+        }
     }
 
-    for entry in walkdir::WalkDir::new(workspace_root.join("src/builder/options"))
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))
-    {
-        let _ = analyzer.add_file(entry.path());
-    }
+    // The types that configs use from other crates. A URL is written as a
+    // string, and of goldboot-image's types only the architecture is needed.
+    analyzer.add_type_alias("url::Url", "String");
+    let image_lib = workspace_root.join("../goldboot-image/src/lib.rs");
+    let mut image_types = roniker::RustAnalyzer::new();
+    image_types
+        .add_source_with_prefix(
+            "goldboot_image",
+            &std::fs::read_to_string(&image_lib).expect("Failed to read goldboot-image"),
+        )
+        .expect("Failed to parse goldboot-image");
+    analyzer.add_type(
+        image_types
+            .remove_type("goldboot_image::ImageArch")
+            .expect("goldboot-image has no ImageArch"),
+    );
 
     let json = serde_json::to_string(&analyzer).expect("Failed to serialize RustAnalyzer");
     let dest = PathBuf::from(&out_dir).join("rust_analyzer.json");
@@ -39,6 +49,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../models");
     println!("cargo:rerun-if-changed=src/builder/os");
     println!("cargo:rerun-if-changed=src/builder/options");
+    println!("cargo:rerun-if-changed=src/builder/steps");
+    println!("cargo:rerun-if-changed=../goldboot-image/src/lib.rs");
     println!("cargo:rerun-if-changed=assets/agent");
 }
 

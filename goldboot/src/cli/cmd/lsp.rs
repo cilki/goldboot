@@ -34,5 +34,5 @@ pub fn run(registry: &super::RegistryArgs) -> Result<ExitCode> {
         serde_json::from_str(&schema).context("The registry returned an invalid config schema")?;
 
     tokio::runtime::Runtime::new()?.block_on(roniker::serve(rust_analyzer, true));
-    Ok(ExitCode::FAILURE)
+    Ok(ExitCode::SUCCESS)
 }
