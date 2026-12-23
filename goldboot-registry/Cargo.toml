@@ -29,7 +29,7 @@ inventory = "0.3"
 libc = "0.2"
 ocrs = "0.12.2"
 png = "0.18.1"
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+quick-xml = "0.42.0"
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }

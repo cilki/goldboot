@@ -189,8 +189,9 @@ USB; run `WINDOWS_START_AGENT` at the first logon (see `builder/windows`) and
 wait for `WINDOWS_AGENT_READY` on the serial console before connecting.
 Commands sent through the agent run in `cmd.exe` from a temporary batch file,
 so batch rules apply (they can contain double quotes; `%` is doubled). The
-unattend types live in
-`goldboot-registry/src/builder/unattend.rs`.
+answer file is the template
+`goldboot-registry/src/builder/windows/Autounattend.xml`; escape every value
+that goes into it.
 
 `windows_10` and `windows_11` only hold their options. The build they share is
 `WindowsInstall` in `goldboot-registry/src/builder/windows/`: the answer file,

@@ -3,6 +3,7 @@
 //! which the rest of the configuration goes through.
 
 use anyhow::{Context, Result, bail};
+use quick_xml::escape::escape;
 use rand::RngExt;
 use std::collections::HashMap;
 use tracing::{debug, info};
@@ -29,7 +30,6 @@ use crate::{
             AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, WINDOWS_AGENT_READY,
             WINDOWS_START_AGENT,
         },
-        unattend::*,
         vnc::DEFAULT_SERIAL_IDLE_TIMEOUT,
     },
     key, screenshot, wait_text_serial,
@@ -150,15 +150,8 @@ pub fn powershell_string(value: &str) -> String {
     ps_quote(value).replace('%', "%%")
 }
 
-/// A command run in a pass of Windows Setup.
-fn run_command(order: usize, description: &str, path: &str) -> RunSynchronousCommand {
-    RunSynchronousCommand {
-        Path: path.to_string(),
-        Description: Some(description.to_string()),
-        Order: order.to_string(),
-        action: Some("add".into()),
-    }
-}
+/// The attributes every component in Autounattend.xml has besides its name.
+const COMPONENT_ATTRIBUTES: &str = r#"language="neutral" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
 
 /// An installation of Windows 10 or 11, from the options of its builder.
 pub struct WindowsInstall<'a> {
@@ -229,9 +222,9 @@ impl WindowsInstall<'_> {
     pub fn generate_unattend(&self, admin_password: &str) -> Result<String> {
         // Setup stops to ask for a key without one
         let product_key = match &self.product_key {
-            Some(key) => key.0.clone(),
+            Some(key) => &key.0,
             None => match self.generic_key {
-                Some(key) => key.to_string(),
+                Some(key) => key,
                 None => bail!(
                     "No generic key is known for edition '{}'; set product_key",
                     self.edition
@@ -239,246 +232,57 @@ impl WindowsInstall<'_> {
             },
         };
 
-        let locale_tag = locale_to_windows_tag(&self.locale);
-        let international = |name: &str| Component {
-            name: name.into(),
-            InputLocale: Some(locale_tag.clone()),
-            SystemLocale: Some(locale_tag.clone()),
-            UILanguage: Some(locale_tag.clone()),
-            UserLocale: Some(locale_tag.clone()),
-            ..Default::default()
+        let commands: String = self
+            .skipped_checks
+            .iter()
+            .enumerate()
+            .map(|(i, (value, description))| {
+                format!(
+                    r#"<RunSynchronousCommand wcm:action="add"><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v {} /t REG_DWORD /d 1 /f</Path><Description>{}</Description><Order>{}</Order></RunSynchronousCommand>"#,
+                    escape(*value),
+                    escape(*description),
+                    i + 1,
+                )
+            })
+            .collect();
+        let skipped_checks = if commands.is_empty() {
+            commands
+        } else {
+            format!("<RunSynchronous>{commands}</RunSynchronous>")
         };
 
-        let skipped_checks = (!self.skipped_checks.is_empty()).then(|| RunSynchronous {
-            RunSynchronousCommand: self
-                .skipped_checks
-                .iter()
-                .enumerate()
-                .map(|(i, (value, description))| {
-                    run_command(
-                        i + 1,
-                        description,
-                        &format!(
-                            r"reg add HKLM\SYSTEM\Setup\LabConfig /v {value} /t REG_DWORD /d 1 /f"
-                        ),
-                    )
-                })
-                .collect(),
-        });
-
-        let local_accounts = self
+        let local_accounts: String = self
             .users
             .0
             .iter()
-            .map(|user| LocalAccount {
-                DisplayName: Some(user.username.clone()),
-                Group: Some(
-                    if user.administrator {
+            .map(|user| {
+                format!(
+                    r#"<LocalAccount wcm:action="add"><DisplayName>{name}</DisplayName><Group>{group}</Group><Name>{name}</Name><Password><Value>{password}</Value><PlainText>true</PlainText></Password></LocalAccount>"#,
+                    name = escape(&user.username),
+                    group = if user.administrator {
                         "Administrators"
                     } else {
                         "Users"
-                    }
-                    .into(),
-                ),
-                Name: user.username.clone(),
-                Password: Password::plain(&user.password),
-                action: Some("add".into()),
+                    },
+                    password = escape(&user.password),
+                )
             })
             .collect();
 
-        let unattend = UnattendXml {
-            xmlns: "urn:schemas-microsoft-com:unattend".into(),
-            settings: vec![
-                Settings {
-                    pass: "windowsPE".into(),
-                    component: vec![
-                        Component {
-                            SetupUILanguage: Some(SetupUILanguage {
-                                UILanguage: locale_tag.clone(),
-                            }),
-                            ..international("Microsoft-Windows-International-Core-WinPE")
-                        },
-                        Component {
-                            name: "Microsoft-Windows-Setup".into(),
-                            RunSynchronous: skipped_checks,
-                            // GPT for UEFI: ESP, MSR, recovery, then Windows. Without
-                            // a recovery partition, Setup carves one out after
-                            // Windows, and deploying would grow that one instead
-                            // of Windows (it grows the last partition).
-                            DiskConfiguration: Some(DiskConfiguration {
-                                WillShowUI: Some("OnError".into()),
-                                Disk: Disk {
-                                    CreatePartitions: CreatePartitions {
-                                        CreatePartition: vec![
-                                            CreatePartition {
-                                                Order: "1".into(),
-                                                Size: Some("300".into()),
-                                                Extend: None,
-                                                Type: "EFI".into(),
-                                                action: Some("add".into()),
-                                            },
-                                            CreatePartition {
-                                                Order: "2".into(),
-                                                Size: Some("16".into()),
-                                                Extend: None,
-                                                Type: "MSR".into(),
-                                                action: Some("add".into()),
-                                            },
-                                            CreatePartition {
-                                                Order: "3".into(),
-                                                Size: Some("1000".into()),
-                                                Extend: None,
-                                                Type: "Primary".into(),
-                                                action: Some("add".into()),
-                                            },
-                                            CreatePartition {
-                                                Order: "4".into(),
-                                                Size: None,
-                                                Extend: Some("true".into()),
-                                                Type: "Primary".into(),
-                                                action: Some("add".into()),
-                                            },
-                                        ],
-                                    },
-                                    ModifyPartitions: ModifyPartitions {
-                                        ModifyPartition: vec![
-                                            ModifyPartition {
-                                                Format: "FAT32".into(),
-                                                Label: "System".into(),
-                                                Letter: None,
-                                                Order: "1".into(),
-                                                PartitionID: "1".into(),
-                                                TypeID: None,
-                                                action: Some("add".into()),
-                                            },
-                                            ModifyPartition {
-                                                Format: "NTFS".into(),
-                                                Label: "Recovery".into(),
-                                                Letter: None,
-                                                Order: "2".into(),
-                                                PartitionID: "3".into(),
-                                                TypeID: Some(
-                                                    "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC".into(),
-                                                ),
-                                                action: Some("add".into()),
-                                            },
-                                            ModifyPartition {
-                                                Format: "NTFS".into(),
-                                                Label: "Windows".into(),
-                                                Letter: Some("C".into()),
-                                                Order: "3".into(),
-                                                PartitionID: "4".into(),
-                                                TypeID: None,
-                                                action: Some("add".into()),
-                                            },
-                                        ],
-                                    },
-                                    WillWipeDisk: "false".into(),
-                                    DiskID: "0".into(),
-                                    action: Some("add".into()),
-                                },
-                            }),
-                            ImageInstall: Some(ImageInstall {
-                                OSImage: OSImage {
-                                    InstallFrom: Some(InstallFrom {
-                                        MetaData: vec![MetaData {
-                                            Key: "/IMAGE/NAME".into(),
-                                            Value: self.edition.to_string(),
-                                            action: Some("add".into()),
-                                        }],
-                                    }),
-                                    InstallTo: Some(InstallTo {
-                                        DiskID: "0".into(),
-                                        PartitionID: "4".into(),
-                                    }),
-                                    WillShowUI: Some("OnError".into()),
-                                },
-                            }),
-                            UserData: Some(UserData {
-                                AcceptEula: "true".into(),
-                                FullName: "goldboot".into(),
-                                Organization: "goldboot".into(),
-                                ProductKey: Some(ProductKey {
-                                    Key: product_key,
-                                    WillShowUI: Some("OnError".into()),
-                                }),
-                            }),
-                            ..Default::default()
-                        },
-                    ],
-                },
-                Settings {
-                    pass: "specialize".into(),
-                    component: vec![
-                        Component {
-                            name: "Microsoft-Windows-Shell-Setup".into(),
-                            ComputerName: Some(self.hostname.0.clone()),
-                            TimeZone: Some(self.timezone.0.clone()),
-                            ..Default::default()
-                        },
-                        Component {
-                            name: "Microsoft-Windows-Deployment".into(),
-                            // Windows would otherwise encrypt the disk with
-                            // a key sealed to the build VM's TPM, and the
-                            // image couldn't boot anywhere else
-                            RunSynchronous: Some(RunSynchronous {
-                                RunSynchronousCommand: vec![run_command(
-                                    1,
-                                    "Prevent automatic device encryption",
-                                    r#"reg add HKLM\SYSTEM\CurrentControlSet\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f"#,
-                                )],
-                            }),
-                            ..Default::default()
-                        },
-                    ],
-                },
-                Settings {
-                    pass: "oobeSystem".into(),
-                    component: vec![
-                        international("Microsoft-Windows-International-Core"),
-                        Component {
-                            name: "Microsoft-Windows-Shell-Setup".into(),
-                            UserAccounts: Some(UserAccounts {
-                                AdministratorPassword: Some(Password::plain(admin_password)),
-                                LocalAccounts: Some(LocalAccounts {
-                                    LocalAccount: local_accounts,
-                                }),
-                            }),
-                            AutoLogon: Some(AutoLogon {
-                                Password: Password::plain(admin_password),
-                                Enabled: "true".into(),
-                                LogonCount: Some("1".into()),
-                                Username: "Administrator".into(),
-                            }),
-                            OOBE: Some(OOBE {
-                                HideEULAPage: Some("true".into()),
-                                HideLocalAccountScreen: Some("true".into()),
-                                HideOEMRegistrationScreen: Some("true".into()),
-                                HideOnlineAccountScreens: Some("true".into()),
-                                HideWirelessSetupInOOBE: Some("true".into()),
-                                ProtectYourPC: Some("3".into()),
-                                ..Default::default()
-                            }),
-                            TimeZone: Some(self.timezone.0.clone()),
-                            FirstLogonCommands: Some(FirstLogonCommands {
-                                SynchronousCommand: vec![SynchronousCommand {
-                                    CommandLine: WINDOWS_START_AGENT.into(),
-                                    Description: Some("Start the build's agent".into()),
-                                    Order: "1".into(),
-                                    RequiresUserInput: Some("false".into()),
-                                    action: Some("add".into()),
-                                }],
-                            }),
-                            ..Default::default()
-                        },
-                    ],
-                },
-            ],
-        };
-
-        unattend
-            .to_xml()
-            .context("Failed to serialize Autounattend.xml")
+        Ok(format!(
+            include_str!("Autounattend.xml"),
+            component = COMPONENT_ATTRIBUTES,
+            // Windows writes "en_US" as "en-US"
+            locale = escape(self.locale.language.replace('_', "-")),
+            edition = escape(self.edition),
+            product_key = escape(product_key),
+            hostname = escape(&self.hostname.0),
+            timezone = escape(&self.timezone.0),
+            admin_password = escape(admin_password),
+            start_agent = escape(WINDOWS_START_AGENT),
+            skipped_checks = skipped_checks,
+            local_accounts = local_accounts,
+        ))
     }
 
     /// Install Windows in a VM and configure it.
@@ -644,9 +448,23 @@ impl WindowsInstall<'_> {
     }
 }
 
-/// Convert a IETF locale (e.g. "en_US") to a Windows locale tag (e.g. "en-US").
-fn locale_to_windows_tag(locale: &Locale) -> String {
-    locale.language.replace('_', "-")
+/// Check that every element of `xml` is closed, in order.
+#[cfg(test)]
+pub fn check_well_formed(xml: &str) -> Result<()> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event()? {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    anyhow::ensure!(depth == 0, "{depth} elements are never closed");
+    Ok(())
 }
 
 #[cfg(test)]

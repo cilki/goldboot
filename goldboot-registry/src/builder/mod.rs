@@ -35,7 +35,6 @@ pub mod session;
 pub mod sources;
 pub mod ssh;
 pub mod steps;
-pub mod unattend;
 pub mod vnc;
 pub mod windows;
 

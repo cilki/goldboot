@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" {component}>
+      <InputLocale>{locale}</InputLocale>
+      <SetupUILanguage><UILanguage>{locale}</UILanguage></SetupUILanguage>
+      <SystemLocale>{locale}</SystemLocale>
+      <UILanguage>{locale}</UILanguage>
+      <UserLocale>{locale}</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Setup" {component}>
+      <!-- GPT for UEFI: ESP, MSR, recovery, then Windows. Without a recovery
+           partition, Setup carves one out after Windows, and deploying would
+           grow that one instead of Windows (it grows the last partition). -->
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <CreatePartitions>
+            <CreatePartition wcm:action="add"><Order>1</Order><Size>300</Size><Type>EFI</Type></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>2</Order><Size>16</Size><Type>MSR</Type></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>3</Order><Size>1000</Size><Type>Primary</Type></CreatePartition>
+            <CreatePartition wcm:action="add"><Extend>true</Extend><Order>4</Order><Type>Primary</Type></CreatePartition>
+          </CreatePartitions>
+          <DiskID>0</DiskID>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add">
+              <Format>FAT32</Format>
+              <Label>System</Label>
+              <Order>1</Order>
+              <PartitionID>1</PartitionID>
+            </ModifyPartition>
+            <ModifyPartition wcm:action="add">
+              <Format>NTFS</Format>
+              <Label>Recovery</Label>
+              <Order>2</Order>
+              <PartitionID>3</PartitionID>
+              <TypeID>DE94BBA4-06D1-4D40-A16A-BFD50179D6AC</TypeID>
+            </ModifyPartition>
+            <ModifyPartition wcm:action="add">
+              <Format>NTFS</Format>
+              <Label>Windows</Label>
+              <Letter>C</Letter>
+              <Order>3</Order>
+              <PartitionID>4</PartitionID>
+            </ModifyPartition>
+          </ModifyPartitions>
+          <WillWipeDisk>false</WillWipeDisk>
+        </Disk>
+        <WillShowUI>OnError</WillShowUI>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallFrom>
+            <MetaData wcm:action="add"><Key>/IMAGE/NAME</Key><Value>{edition}</Value></MetaData>
+          </InstallFrom>
+          <InstallTo><DiskID>0</DiskID><PartitionID>4</PartitionID></InstallTo>
+          <WillShowUI>OnError</WillShowUI>
+        </OSImage>
+      </ImageInstall>
+      {skipped_checks}
+      <UserData>
+        <AcceptEula>true</AcceptEula>
+        <FullName>goldboot</FullName>
+        <Organization>goldboot</Organization>
+        <ProductKey><Key>{product_key}</Key><WillShowUI>OnError</WillShowUI></ProductKey>
+      </UserData>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" {component}>
+      <ComputerName>{hostname}</ComputerName>
+      <TimeZone>{timezone}</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-Deployment" {component}>
+      <!-- Windows would otherwise encrypt the disk with a key sealed to the
+           build VM's TPM, and the image couldn't boot anywhere else -->
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Path>reg add HKLM\SYSTEM\CurrentControlSet\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f</Path>
+          <Description>Prevent automatic device encryption</Description>
+          <Order>1</Order>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" {component}>
+      <InputLocale>{locale}</InputLocale>
+      <SystemLocale>{locale}</SystemLocale>
+      <UILanguage>{locale}</UILanguage>
+      <UserLocale>{locale}</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Shell-Setup" {component}>
+      <AutoLogon>
+        <Password><Value>{admin_password}</Value><PlainText>true</PlainText></Password>
+        <Enabled>true</Enabled>
+        <LogonCount>1</LogonCount><Username>Administrator</Username>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <CommandLine>{start_agent}</CommandLine>
+          <Description>Start the build's agent</Description>
+          <Order>1</Order>
+          <RequiresUserInput>false</RequiresUserInput>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <TimeZone>{timezone}</TimeZone>
+      <UserAccounts>
+        <AdministratorPassword><Value>{admin_password}</Value><PlainText>true</PlainText></AdministratorPassword>
+        <LocalAccounts>{local_accounts}</LocalAccounts>
+      </UserAccounts>
+    </component>
+  </settings>
+</unattend>

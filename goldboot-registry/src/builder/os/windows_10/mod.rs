@@ -197,7 +197,7 @@ mod tests {
         }
         // Windows 11's requirements, which Windows 10 doesn't check
         assert!(!xml.contains("LabConfig"), "{xml}");
-        crate::builder::unattend::check_well_formed(&xml)?;
+        windows::check_well_formed(&xml)?;
         Ok(())
     }
 
