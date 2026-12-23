@@ -2,6 +2,7 @@ use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
 use tracing::info;
@@ -108,109 +109,64 @@ impl Ubuntu {
         }
     }
 
-    /// Generate the autoinstall document (cloud-init user-data for the
-    /// installer). `public_key` is authorized for root, so the build can
-    /// reach the installed system over SSH.
-    fn generate_autoinstall(&self, public_key: &str) -> String {
-        // JSON strings are valid YAML, and take care of the quoting
-        let quote = |s: &str| serde_json::to_string(s).unwrap();
-        // A block sequence of already formatted items at the given
-        // indentation, or an empty flow sequence
-        let list = |indent: &str, items: Vec<String>| {
-            if items.is_empty() {
-                " []".to_string()
-            } else {
-                items
-                    .iter()
-                    .map(|item| format!("\n{indent}- {item}"))
-                    .collect()
-            }
-        };
+    /// The autoinstall config, given to the installer as cloud-init user-data.
+    /// `public_key` is authorized for root, so the build can reach the
+    /// installed system over SSH.
+    fn autoinstall(&self, public_key: &str) -> Value {
+        let users: Vec<Value> = self
+            .users
+            .others()
+            .map(|u| {
+                let mut user = json!({
+                    "name": u.username,
+                    "plain_text_passwd": u.password.expose(),
+                    "lock_passwd": false,
+                    "shell": "/bin/bash",
+                });
+                if u.sudo {
+                    user["groups"] = json!(["sudo"]);
+                }
+                user
+            })
+            .collect();
 
-        let packages = list(
-            "    ",
-            self.packages
-                .iter()
-                .flat_map(|p| p.0.iter().map(|p| quote(p)))
-                .collect(),
-        );
-
-        let users = list(
-            "      ",
-            self.users
-                .others()
-                .map(|u| {
-                    let groups = if u.sudo { "\n        groups: [sudo]" } else { "" };
-                    format!(
-                        "name: {}\n        plain_text_passwd: {}\n        lock_passwd: false\n        shell: /bin/bash{groups}",
-                        quote(&u.username),
-                        quote(u.password.expose()),
-                    )
-                })
-                .collect(),
-        );
-
-        let late_commands = list(
-            "    ",
-            [
-                "mkdir -p /target/root/.ssh".to_string(),
-                format!("echo '{public_key}' > /target/root/.ssh/authorized_keys"),
-                "chmod 700 /target/root/.ssh".to_string(),
-                "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
-                format!("echo '{INSTALL_DONE}' > {}", serial_tty(self.arch.0)),
-            ]
-            .iter()
-            .map(|c| quote(c))
-            .collect(),
-        );
-
-        format!(
-            r#"#cloud-config
-autoinstall:
-  version: 1
-  locale: {locale}
-  keyboard:
-    layout: {keyboard}
-  timezone: {timezone}
-  network:
-    version: 2
-    ethernets:
-      any:
-        match:
-          name: "en*"
-        dhcp4: true
-  storage:
-    layout:
-      name: direct
-  ssh:
-    install-server: true
-    allow-pw: true
-  packages:{packages}
-  user-data:
-    hostname: {hostname}
-    disable_root: false
-    ntp:
-      enabled: {ntp}
-    chpasswd:
-      expire: false
-      users:
-        - name: root
-          password: {root_password}
-          type: text
-    users:{users}
-  late-commands:{late_commands}
-  shutdown: reboot
-"#,
-            locale = quote(&format!(
-                "{}.{}",
-                self.locale.language, self.locale.encoding
-            )),
-            keyboard = quote(&self.locale.keyboard),
-            timezone = quote(&self.timezone.0),
-            hostname = quote(&self.hostname.0),
-            ntp = self.ntp.0,
-            root_password = quote(self.users.root_password()),
-        )
+        json!({
+            "autoinstall": {
+                "version": 1,
+                "locale": format!("{}.{}", self.locale.language, self.locale.encoding),
+                "keyboard": { "layout": self.locale.keyboard },
+                "timezone": self.timezone.0,
+                "network": {
+                    "version": 2,
+                    "ethernets": { "any": { "match": { "name": "en*" }, "dhcp4": true } },
+                },
+                "storage": { "layout": { "name": "direct" } },
+                "ssh": { "install-server": true, "allow-pw": true },
+                "packages": self.packages.as_ref().map_or(&[][..], |p| &p.0),
+                "user-data": {
+                    "hostname": self.hostname.0,
+                    "disable_root": false,
+                    "ntp": { "enabled": self.ntp.0 },
+                    "chpasswd": {
+                        "expire": false,
+                        "users": [{
+                            "name": "root",
+                            "password": self.users.root_password(),
+                            "type": "text",
+                        }],
+                    },
+                    "users": users,
+                },
+                "late-commands": [
+                    "mkdir -p /target/root/.ssh",
+                    format!("echo '{public_key}' > /target/root/.ssh/authorized_keys"),
+                    "chmod 700 /target/root/.ssh",
+                    "chmod 600 /target/root/.ssh/authorized_keys",
+                    format!("echo '{INSTALL_DONE}' > {}", serial_tty(self.arch.0)),
+                ],
+                "shutdown": "reboot",
+            },
+        })
     }
 }
 
@@ -225,9 +181,10 @@ impl BuildImage for Ubuntu {
         let mut qemu = qemu_builder.start()?;
 
         let http = HttpServer::builder()?
+            // JSON is valid YAML, which is what cloud-init reads
             .file(
                 "user-data",
-                self.generate_autoinstall(public_key.trim()).into_bytes(),
+                format!("#cloud-config\n{:#}", self.autoinstall(public_key.trim())).into_bytes(),
             )?
             .file("meta-data", b"")?
             .serve();
@@ -388,29 +345,15 @@ e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-l
         Ok(())
     }
 
-    fn autoinstall(ubuntu: &Ubuntu) -> serde_yaml_ng::Value {
-        let document = ubuntu.generate_autoinstall("ssh-ed25519 AAAA key");
-        assert!(document.starts_with("#cloud-config\n"));
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&document).unwrap()["autoinstall"].clone()
-    }
-
     #[test]
-    fn autoinstall_is_valid_yaml() {
-        let config = autoinstall(&Ubuntu::default());
-        assert_eq!(config["version"], 1);
-        assert!(config["packages"].as_sequence().unwrap().is_empty());
-        assert!(
-            config["user-data"]["users"]
-                .as_sequence()
-                .unwrap()
-                .is_empty()
-        );
-        let commands = config["late-commands"].as_sequence().unwrap();
-        assert!(
-            commands[1]
-                .as_str()
-                .unwrap()
-                .contains("ssh-ed25519 AAAA key")
+    fn default_autoinstall() {
+        let config = &Ubuntu::default().autoinstall("ssh-ed25519 AAAA key")["autoinstall"];
+        assert_eq!(config["packages"], json!([]));
+        assert_eq!(config["user-data"]["users"], json!([]));
+        let commands = config["late-commands"].as_array().unwrap();
+        assert_eq!(
+            commands[1],
+            "echo 'ssh-ed25519 AAAA key' > /target/root/.ssh/authorized_keys"
         );
         assert!(
             commands
@@ -440,16 +383,22 @@ e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-l
             ]),
             ..Default::default()
         };
-        let config = autoinstall(&ubuntu);
-        assert_eq!(config["packages"][1], "htop");
-        let root = &config["user-data"]["chpasswd"]["users"][0];
-        assert_eq!(root["name"], "root");
-        assert_eq!(root["password"], "t'oor");
+        let config = &ubuntu.autoinstall("key")["autoinstall"];
+        assert_eq!(config["packages"], json!(["vim", "htop"]));
         // Root is only given its password, not created
-        assert_eq!(config["user-data"]["users"].as_sequence().unwrap().len(), 1);
-        let alice = &config["user-data"]["users"][0];
-        assert_eq!(alice["name"], "alice");
-        assert_eq!(alice["plain_text_passwd"], "it's: \"quoted\"");
-        assert_eq!(alice["groups"][0], "sudo");
+        assert_eq!(
+            config["user-data"]["chpasswd"]["users"],
+            json!([{ "name": "root", "password": "t'oor", "type": "text" }])
+        );
+        assert_eq!(
+            config["user-data"]["users"],
+            json!([{
+                "name": "alice",
+                "plain_text_passwd": "it's: \"quoted\"",
+                "lock_passwd": false,
+                "shell": "/bin/bash",
+                "groups": ["sudo"],
+            }])
+        );
     }
 }

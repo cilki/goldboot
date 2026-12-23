@@ -71,5 +71,4 @@ binrw = "0.15.2"
 goldboot-image = { path = "../goldboot-image", version = "0.0.5", features = ["test-fixtures"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 portpicker = "0.1"
-serde_yaml_ng = "0.10"
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
