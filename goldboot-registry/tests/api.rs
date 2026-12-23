@@ -97,6 +97,7 @@ fn os_types_configure_over_http() -> Result<()> {
     // The default config needs no answers, only the name of its image
     let named = |prompt: bool, answers: Vec<PromptAnswer>| OsConfigRequest {
         name: "image".into(),
+        arch: None,
         prompt,
         answers,
     };
@@ -120,10 +121,10 @@ fn os_types_configure_over_http() -> Result<()> {
     else {
         panic!("expected a question");
     };
-    assert!(matches!(question, PromptQuestion::Input { .. }));
+    assert!(matches!(question, PromptQuestion::Select { .. }));
 
     // ... and the next request, carrying the answer, moves on to another
-    answers.push(PromptAnswer::Text("32G".into()));
+    answers.push(PromptAnswer::Index(0));
     let OsConfigResponse::Question { question: next, .. } =
         client.os_config("AlpineLinux", &named(true, answers))?
     else {

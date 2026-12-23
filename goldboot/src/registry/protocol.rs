@@ -231,6 +231,10 @@ pub struct OsConfigRequest {
     /// The name of the image the element is built into, which becomes its
     /// `name`.
     pub name: String,
+    /// The architecture to build for, which has to be one the OS supports.
+    /// Defaults to the OS type's own default.
+    #[serde(default)]
+    pub arch: Option<ImageArch>,
     /// When false, the default configuration is returned without prompting.
     pub prompt: bool,
     #[serde(default)]

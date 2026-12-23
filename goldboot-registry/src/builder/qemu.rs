@@ -117,16 +117,25 @@ impl DriveBus {
     }
 }
 
-/// Detect the best acceleration type for the current hardware.
+/// Detect the best acceleration type for the current hardware. The kernel
+/// only provides `/dev/kvm` where the CPU can virtualize, whatever its
+/// architecture.
 pub fn detect_accel() -> Accel {
     let kvm = std::env::var("CI").is_err()
-        && cfg!(all(target_arch = "x86_64", target_os = "linux"))
-        && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|cpuinfo| {
-            ["vmx", "svm", "0xc0f"]
-                .iter()
-                .any(|flag| cpuinfo.contains(flag))
-        });
+        && OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
     if kvm { Accel::Kvm } else { Accel::Tcg }
+}
+
+/// The device of the VM's serial console in a Linux guest.
+pub fn serial_tty(arch: ImageArch) -> &'static str {
+    match arch {
+        ImageArch::Arm64 => "/dev/ttyAMA0",
+        _ => "/dev/ttyS0",
+    }
 }
 
 /// The acceleration a VM of the given architecture gets: none when disabled
@@ -578,7 +587,8 @@ pub struct QemuArgs {
     pub bios: Option<String>,
     pub loadvm: Option<String>,
     pub blockdev: Vec<String>,
-    pub boot: String,
+    /// None on machines that don't take a boot order from QEMU
+    pub boot: Option<String>,
     pub chardev: Vec<String>,
     pub cpu: Option<String>,
     pub device: Vec<String>,
@@ -655,7 +665,8 @@ impl QemuArgs {
             // The virt machine has no legacy VGA or PS/2, so the screen and
             // keyboard VNC needs are PCI/USB devices
             ImageArch::Arm64 => (
-                "virt",
+                // The interrupt controller KVM can provide depends on the host
+                "virt,gic-version=max",
                 Some(match hardware.accel {
                     Accel::Kvm => "host",
                     Accel::Tcg => "max",
@@ -696,7 +707,9 @@ impl QemuArgs {
             )],
             mon: vec![String::from("chardev=qmp,mode=control")],
             tpmdev: vec![],
-            boot: String::from("order=c"),
+            // The virt machine refuses -boot: its firmware goes by its own
+            // boot entries, and skips a disk that has nothing to boot yet
+            boot: (hardware.arch != ImageArch::Arm64).then(|| String::from("order=c")),
             cpu: cpu.map(String::from),
             device: [String::from(nic)]
                 .into_iter()
@@ -709,8 +722,13 @@ impl QemuArgs {
 
             drive,
 
-            // This seems to be necessary for the EFI variables to persist
-            global: vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
+            // This seems to be necessary for the EFI variables to persist. On
+            // Arm it keeps the firmware from writing them at all, and from
+            // booting.
+            global: match hardware.arch {
+                ImageArch::Arm64 => vec![],
+                _ => vec![String::from("driver=cfi.pflash01,property=secure,value=on")],
+            },
             machine: format!("type={machine},accel={}", hardware.accel),
 
             memory: format!("{}M", hardware.resources.memory_mib),
@@ -772,6 +790,24 @@ impl QemuArgs {
         Ok(())
     }
 
+    /// Attach an ISO as a CD-ROM drive.
+    pub fn attach_cdrom(&mut self, arch: ImageArch, path: &str) {
+        match arch {
+            // Without an IDE controller, `media=cdrom` makes a virtio disk,
+            // where installers don't look for their media
+            ImageArch::Arm64 => {
+                self.drive.push(format!(
+                    "file={path},if=none,id=cdrom,media=cdrom,read-only=on"
+                ));
+                self.device.push(String::from("virtio-scsi-pci"));
+                self.device.push(String::from("scsi-cd,drive=cdrom"));
+            }
+            _ => self
+                .drive
+                .push(format!("file={path},media=cdrom,read-only=on")),
+        }
+    }
+
     /// Attach a qcow2 image as a writable IDE hard disk. It's qcow2 so the
     /// VM can still take snapshots (`savevm` refuses writable raw drives).
     pub fn attach_ide(&mut self, arch: ImageArch, path: &Path) -> Result<()> {
@@ -796,7 +832,7 @@ impl From<QemuArgs> for Vec<String> {
 
         push("name", vec![val.name]);
         push("m", vec![val.memory]);
-        push("boot", vec![val.boot]);
+        push("boot", val.boot.into_iter().collect());
         push("display", vec![val.display]);
         push("smp", vec![val.smp]);
         push("machine", vec![val.machine]);
@@ -865,7 +901,7 @@ impl QemuBuilder {
             resources: worker.resources,
         });
         args.loadvm = worker.resume_from.clone();
-        args.boot = String::from("once=d");
+        args.boot = args.boot.map(|_| String::from("once=d"));
         args.serial = vec![format!(
             "unix:{},server=on,wait=off",
             serial_socket.display()
@@ -899,9 +935,7 @@ impl QemuBuilder {
             None => SourceCache::open(self.sources_dir.clone())?
                 .get(iso.url.clone().to_string(), iso.checksum.clone())?,
         };
-        self.args
-            .drive
-            .push(format!("file={path},media=cdrom,read-only=on"));
+        self.args.attach_cdrom(self.arch, &path);
 
         Ok(self)
     }
@@ -1374,6 +1408,24 @@ mod tests {
         );
         assert!(devices.contains(&"usb-kbd,bus=xhci.0"));
         Ok(())
+    }
+
+    #[test]
+    fn arm64_gets_what_its_machine_takes() {
+        let mut amd64 = qemu_args(ImageArch::Amd64);
+        amd64.attach_cdrom(ImageArch::Amd64, "/i.iso");
+        let amd64: Vec<String> = amd64.into();
+        assert_eq!(flag(&amd64, "-boot"), ["order=c"]);
+        assert!(flag(&amd64, "-drive").contains(&"file=/i.iso,media=cdrom,read-only=on"));
+
+        // QEMU exits when the virt machine is given a boot order
+        let mut arm64 = qemu_args(ImageArch::Arm64);
+        arm64.attach_cdrom(ImageArch::Arm64, "/i.iso");
+        let arm64: Vec<String> = arm64.into();
+        assert!(flag(&arm64, "-boot").is_empty());
+        // Nor can its firmware write to flash that takes secure accesses only
+        assert!(flag(&arm64, "-global").is_empty());
+        assert!(flag(&arm64, "-device").contains(&"scsi-cd,drive=cdrom"));
     }
 
     #[test]

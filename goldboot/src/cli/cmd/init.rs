@@ -75,11 +75,18 @@ fn ask(question: &PromptQuestion, theme: &ColorfulTheme) -> Result<PromptAnswer>
 /// Walk the user through the registry's prompts for an OS and return the
 /// resulting configuration. The registry replays every answer so far on each
 /// request, so nothing is kept server-side between questions.
-fn configure(client: &Client, os: &str, name: &str, theme: &ColorfulTheme) -> Result<String> {
+fn configure(
+    client: &Client,
+    os: &str,
+    name: &str,
+    arch: ImageArch,
+    theme: &ColorfulTheme,
+) -> Result<String> {
     let mut answers = Vec::new();
     loop {
         let request = OsConfigRequest {
             name: name.to_string(),
+            arch: Some(arch),
             prompt: true,
             answers: answers.clone(),
         };
@@ -102,9 +109,15 @@ fn configure(client: &Client, os: &str, name: &str, theme: &ColorfulTheme) -> Re
     }
 }
 
-fn default_config(client: &Client, os: &str, name: &str) -> Result<String> {
+fn default_config(
+    client: &Client,
+    os: &str,
+    name: &str,
+    arch: Option<ImageArch>,
+) -> Result<String> {
     let request = OsConfigRequest {
         name: name.to_string(),
+        arch,
         ..Default::default()
     };
     match client.os_config(os, &request)? {
@@ -151,7 +164,7 @@ pub fn run(
             bail!("{os_name} can't be part of a multiboot image; give it a config of its own");
         }
         elements.push(
-            default_config(&client, os_name, &image_name)
+            default_config(&client, os_name, &image_name, None)
                 .with_context(|| format!("Failed to get the default {os_name} configuration"))?,
         );
     }
@@ -213,9 +226,9 @@ pub fn run(
                 .with_prompt("Edit OS configuration?")
                 .interact()?
             {
-                configure(&client, &descriptor.name, &image_name, &theme)
+                configure(&client, &descriptor.name, &image_name, arch, &theme)
             } else {
-                default_config(&client, &descriptor.name, &image_name)
+                default_config(&client, &descriptor.name, &image_name, Some(arch))
             };
             elements
                 .push(config.with_context(|| format!("Failed to configure {}", descriptor.name))?);

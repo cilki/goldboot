@@ -1,5 +1,6 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::Result;
+use anyhow::{Result, bail};
+use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::HashMap;
@@ -10,11 +11,11 @@ use crate::{
     builder::{
         Builder,
         options::{
-            hostname::Hostname, image_name::ImageName, iso::Iso, locale::Locale, luks::Luks,
-            minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
+            arch::Arch, hostname::Hostname, image_name::ImageName, iso::Iso, locale::Locale,
+            luks::Luks, minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
             timezone::Timezone, unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
     },
     enter, screenshot, wait, wait_text_serial,
 };
@@ -30,6 +31,9 @@ pub struct AlpineLinux {
     /// Name of the image this element is built into. Elements that share a
     /// name become one multiboot image.
     pub name: ImageName,
+
+    #[serde(default)]
+    pub arch: Arch,
 
     pub minimum_size: MinimumSize,
 
@@ -74,8 +78,8 @@ pub struct AlpineLinux {
     /// LUKS disk encryption
     pub luks: Option<Luks>,
 
-    /// Install media. Defaults to the ISO of `edition` from the latest point
-    /// release of `release`.
+    /// Install media. Defaults to the ISO of `edition` for `arch` from the
+    /// latest point release of `release`.
     pub iso: Option<Iso>,
 }
 
@@ -94,17 +98,27 @@ impl AlpineLinux {
         match &self.iso {
             Some(iso) => Ok(iso.clone()),
             None if matches!(self.edition, AlpineEdition::Standard)
-                && matches!(self.release, AlpineRelease::V3_23) =>
+                && matches!(self.release, AlpineRelease::V3_23)
+                && self.arch.0 == ImageArch::Amd64 =>
             {
                 Ok(default_iso())
             }
-            None => fetch_alpine_iso(self.release, self.edition),
+            None => fetch_alpine_iso(self.release, self.edition, self.arch.0),
         }
     }
 }
 
 /// Find the ISO of an edition from a release's latest point release.
-fn fetch_alpine_iso(release: AlpineRelease, edition: AlpineEdition) -> Result<Iso> {
+fn fetch_alpine_iso(
+    release: AlpineRelease,
+    edition: AlpineEdition,
+    arch: ImageArch,
+) -> Result<Iso> {
+    let arch = match arch {
+        ImageArch::Amd64 => "x86_64",
+        ImageArch::Arm64 => "aarch64",
+        _ => bail!("goldboot can't build Alpine Linux for {arch}"),
+    };
     let branch = match release {
         AlpineRelease::V3_23 => "v3.23",
         AlpineRelease::V3_22 => "v3.22",
@@ -112,7 +126,7 @@ fn fetch_alpine_iso(release: AlpineRelease, edition: AlpineEdition) -> Result<Is
         AlpineRelease::V3_20 => "v3.20",
         AlpineRelease::V3_19 => "v3.19",
         AlpineRelease::Edge => {
-            anyhow::bail!("Alpine edge has no release ISOs; give an `iso` to install it from")
+            bail!("Alpine edge has no release ISOs; give an `iso` to install it from")
         }
     };
     let flavor = match edition {
@@ -120,16 +134,16 @@ fn fetch_alpine_iso(release: AlpineRelease, edition: AlpineEdition) -> Result<Is
         AlpineEdition::Extended => "alpine-extended",
         AlpineEdition::Xen => "alpine-xen",
         AlpineEdition::RaspberryPi => {
-            anyhow::bail!("The Raspberry Pi edition of Alpine has no ISO to install it from")
+            bail!("The Raspberry Pi edition of Alpine has no ISO to install it from")
         }
     };
-    let directory = format!("https://dl-cdn.alpinelinux.org/alpine/{branch}/releases/x86_64");
+    let directory = format!("https://dl-cdn.alpinelinux.org/alpine/{branch}/releases/{arch}");
 
     let releases = reqwest::blocking::get(format!("{directory}/latest-releases.yaml"))?
         .error_for_status()?
         .text()?;
     let Some((file, sha256)) = find_release_file(&releases, flavor) else {
-        anyhow::bail!("No {flavor} ISO listed in {directory}/latest-releases.yaml");
+        bail!("No {flavor} ISO listed in {directory}/latest-releases.yaml");
     };
     tracing::info!(file, "Using the latest Alpine point release");
     Ok(Iso {
@@ -159,8 +173,15 @@ impl BuildImage for AlpineLinux {
         // every boot, and a GRUB core image with cryptodisk support, none of
         // which is done yet
         if self.luks.is_some() {
-            anyhow::bail!("LUKS encryption isn't supported for Alpine Linux yet");
+            bail!("LUKS encryption isn't supported for Alpine Linux yet");
         }
+
+        // The names GRUB's target and the loaders on the ESP go by
+        let (grub_target, efi_arch) = match self.arch.0 {
+            ImageArch::Amd64 => ("x86_64-efi", "x64"),
+            ImageArch::Arm64 => ("arm64-efi", "aa64"),
+            arch => bail!("goldboot can't build Alpine Linux for {arch}"),
+        };
 
         let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso()?)?
@@ -209,7 +230,7 @@ iface eth0 inet dhcp
 			// Start install (password, password confirmation, no user account,
 			// erase-disk confirmation). Mirror the installer output to the
 			// serial port so we can wait for it without OCR.
-			enter!(format!("echo -e '{root_password}\n{root_password}\nno\ny' | setup-alpine 2>&1 | tee /dev/ttyS0")),
+			enter!(format!("echo -e '{root_password}\n{root_password}\nno\ny' | setup-alpine 2>&1 | tee {}", serial_tty(self.arch.0))),
 			wait_text_serial!("Installation is complete"),
 			// Authorize the goldboot key on the installed system
 			enter!("mount -t ext4 /dev/vda3 /mnt"),
@@ -221,7 +242,7 @@ iface eth0 inet dhcp
 			// entry, so add one for the removable-media loader on the ESP and
 			// boot it next (the firmware would otherwise go back to the ISO).
 			enter!("umount /mnt"),
-			enter!("apk add efibootmgr && efibootmgr -n $(efibootmgr -c -d /dev/vda -p 1 -L goldboot -l '\\EFI\\boot\\bootx64.efi' | awk '/ goldboot/{print substr($1,5,4)}') && reboot"),
+			enter!(format!("apk add efibootmgr && efibootmgr -n $(efibootmgr -c -d /dev/vda -p 1 -L goldboot -l '\\EFI\\boot\\boot{efi_arch}.efi' | awk '/ goldboot/{{print substr($1,5,4)}}') && reboot")),
 		])?;
 
         // Wait for SSH
@@ -233,19 +254,19 @@ iface eth0 inet dhcp
         // grub-install embeds a partition-index prefix like
         // "(,gpt3)/boot/grub", which breaks when the multiboot merge
         // renumbers partitions; searching by UUID is index-independent.
-        let code = ssh.exec(
-            r#"set -e
+        let rebuild_grub = format!("GRUB_TARGET={grub_target}\nEFI_ARCH={efi_arch}\n")
+            + r#"set -e
 ROOT_DEV=$(awk '$2=="/"{print $1}' /proc/mounts)
 ROOT_UUID=$(blkid "$ROOT_DEV" | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
 ESP=$(awk '$3=="vfat"{print $2; exit}' /proc/mounts)
 [ -n "$ESP" ] || { mount -a; ESP=$(awk '$3=="vfat"{print $2; exit}' /proc/mounts); }
 printf 'search.fs_uuid %s root\nset prefix=($root)/boot/grub\n' "$ROOT_UUID" > /tmp/load.cfg
-grub-mkimage -O x86_64-efi -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grubx64.efi" \
+grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$EFI_ARCH.efi" \
     disk part_gpt fat ext2 search search_fs_uuid normal configfile linux echo test sleep
-[ ! -f "$ESP/EFI/boot/bootx64.efi" ] || cp "$ESP/EFI/alpine/grubx64.efi" "$ESP/EFI/boot/bootx64.efi""#,
-        )?;
+[ ! -f "$ESP/EFI/boot/boot$EFI_ARCH.efi" ] || cp "$ESP/EFI/alpine/grub$EFI_ARCH.efi" "$ESP/EFI/boot/boot$EFI_ARCH.efi""#;
+        let code = ssh.exec(&rebuild_grub)?;
         if code != 0 {
-            anyhow::bail!("Failed to rebuild GRUB core image (exit code {code})");
+            bail!("Failed to rebuild GRUB core image (exit code {code})");
         }
 
         // Install extra packages

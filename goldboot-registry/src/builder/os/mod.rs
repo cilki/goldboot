@@ -45,6 +45,9 @@ pub trait OsTrait: BuildImage + Prompt + Send + Sync {
     /// CPUs and memory the element's VM asks for (its `cpus` and `memory`)
     fn os_resources(&self) -> Result<crate::builder::resources::VmResources>;
     fn os_arch(&self) -> ImageArch;
+    /// Build for another architecture. Does nothing to an OS without an
+    /// `arch` option, which only supports one.
+    fn os_set_arch(&mut self, arch: ImageArch);
     /// Check the configuration before a build starts.
     fn os_validate(&self) -> Result<()>;
     /// The values of the element's secrets, in the order they're serialized

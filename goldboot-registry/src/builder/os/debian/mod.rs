@@ -16,7 +16,7 @@ use crate::{
             minimum_size::MinimumSize, ntp::Ntp, packages::Packages, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
     },
     input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -219,7 +219,10 @@ d-i preseed/late_command string {late_command}
             }
         }
 
-        cmds.push(format!("echo '{INSTALL_DONE}' > /dev/ttyS0"));
+        cmds.push(format!(
+            "echo '{INSTALL_DONE}' > {}",
+            serial_tty(self.arch.0)
+        ));
         cmds.join("; ")
     }
 }

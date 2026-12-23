@@ -50,6 +50,15 @@ fn configure(
 
     let mut os = (descriptor.default)();
     os.os_set_image_name(request.name);
+    if let Some(arch) = request.arch {
+        if !descriptor.architectures.contains(&arch) {
+            return Err(ApiError::bad_request(format!(
+                "{} doesn't support {arch}",
+                descriptor.name
+            )));
+        }
+        os.os_set_arch(arch);
+    }
 
     if request.prompt {
         let mut prompter = ReplayPrompter::new(request.answers);
@@ -133,6 +142,8 @@ pub async fn schema() -> Response {
 mod tests {
     use super::*;
     use goldboot::registry::protocol::{PromptAnswer, PromptQuestion};
+    use goldboot_image::ImageArch;
+    use strum::IntoEnumIterator;
 
     fn descriptor(name: &str) -> &'static OsDescriptor {
         os_iter().find(|d| d.name == name).unwrap()
@@ -142,6 +153,7 @@ mod tests {
     fn request(prompt: bool, answers: Vec<PromptAnswer>) -> OsConfigRequest {
         OsConfigRequest {
             name: "image".into(),
+            arch: None,
             prompt,
             answers,
         }
@@ -172,6 +184,28 @@ mod tests {
             };
             let ApiError(status, _) = configure(descriptor("AlpineLinux"), request).unwrap_err();
             assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn configs_are_for_the_requested_architecture() {
+        for os in os_iter() {
+            for arch in ImageArch::iter() {
+                let request = OsConfigRequest {
+                    arch: Some(arch),
+                    ..request(false, vec![])
+                };
+                let response = configure(os, request);
+                if !os.architectures.contains(&arch) {
+                    assert!(response.is_err(), "{} {arch}", os.name);
+                    continue;
+                }
+                let Ok(OsConfigResponse::Config { ron }) = response else {
+                    panic!("expected a config");
+                };
+                let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
+                assert_eq!(config.0.os_arch(), arch, "{}", os.name);
+            }
         }
     }
 
@@ -231,8 +265,10 @@ mod tests {
 
     #[test]
     fn prompting_asks_until_answers_suffice() {
-        // The first question for Alpine is the minimum disk size
-        let response = configure(descriptor("AlpineLinux"), request(true, vec![]))
+        // The first question for Alpine is the architecture, then the minimum
+        // disk size
+        let arch = PromptAnswer::Index(0);
+        let response = configure(descriptor("AlpineLinux"), request(true, vec![arch.clone()]))
             .map_err(|e| e.1)
             .unwrap();
         let OsConfigResponse::Question { question, notice } = response else {
@@ -244,7 +280,7 @@ mod tests {
         // An invalid answer comes back as the same question with a notice
         let response = configure(
             descriptor("AlpineLinux"),
-            request(true, vec![PromptAnswer::Text("bogus".into())]),
+            request(true, vec![arch, PromptAnswer::Text("bogus".into())]),
         )
         .map_err(|e| e.1)
         .unwrap();

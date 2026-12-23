@@ -18,7 +18,7 @@ use crate::{
             arch::Arch, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
             partition_layout::PartitionLayout,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
         steps::{PostStep, PreStep},
     },
     enter, screenshot, wait, wait_text_ocr, wait_text_serial,
@@ -293,8 +293,9 @@ impl BuildImage for NixOs {
             // and mirror its output to the serial port so we can wait for it
             // without OCR (and see why it failed).
             enter!(format!(
-                "{{ {}; }} 2>&1 | tee /dev/ttyS0",
-                install.join(" && ")
+                "{{ {}; }} 2>&1 | tee {}",
+                install.join(" && "),
+                serial_tty(self.arch.0)
             )),
             wait_text_serial!(INSTALL_DONE),
             screenshot!(),

@@ -16,7 +16,7 @@ use crate::{
             minimum_size::MinimumSize, ntp::Ntp, packages::Packages, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
     },
     enter, input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -157,7 +157,7 @@ impl Ubuntu {
                 format!("echo '{public_key}' > /target/root/.ssh/authorized_keys"),
                 "chmod 700 /target/root/.ssh".to_string(),
                 "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
-                format!("echo '{INSTALL_DONE}' > /dev/ttyS0"),
+                format!("echo '{INSTALL_DONE}' > {}", serial_tty(self.arch.0)),
             ]
             .iter()
             .map(|c| quote(c))

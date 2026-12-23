@@ -182,6 +182,10 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             fn os_arch(&self) -> goldboot_image::ImageArch {
                 self.arch.0
             }
+
+            fn os_set_arch(&mut self, arch: goldboot_image::ImageArch) {
+                self.arch.0 = arch;
+            }
         }
     } else {
         // Use first architecture as default
@@ -190,6 +194,8 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             fn os_arch(&self) -> goldboot_image::ImageArch {
                 #first_arch
             }
+
+            fn os_set_arch(&mut self, _arch: goldboot_image::ImageArch) {}
         }
     };
 
