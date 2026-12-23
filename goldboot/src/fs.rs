@@ -2,8 +2,8 @@ use crate::gpt::PartitionEntry;
 use anyhow::{Result, anyhow};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
-    os::unix::fs::FileTypeExt,
+    io::{ErrorKind, Read, Seek, SeekFrom},
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -33,6 +33,22 @@ pub fn is_block_device(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.file_type().is_block_device())
         .unwrap_or(false)
+}
+
+/// Whether the kernel is using a block device or any of its partitions: one is
+/// mounted, or it's part of swap, LVM, RAID, or an open encrypted volume. Each
+/// of those claims the device, and opening it with `O_EXCL` fails while
+/// something else has a claim on it.
+pub fn is_in_use(device: &Path) -> std::io::Result<bool> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EXCL)
+        .open(device)
+    {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::ResourceBusy => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// A filesystem that [`resize_partition_fs`] knows how to grow.

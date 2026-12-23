@@ -9,7 +9,7 @@ use tracing::info;
 use crate::{
     boot::register_deployed_boot_entry,
     cli::progress::{ClusterPass, cluster_progress},
-    fs::{is_block_device, resize_partition_fs},
+    fs::{is_block_device, is_in_use, resize_partition_fs},
     gpt::fit_to_disk,
 };
 
@@ -89,17 +89,21 @@ pub fn run(
 
     let block_device = is_block_device(output);
 
-    // Refuse to deploy to a mounted block device or any of its partitions
-    if block_device {
-        let dev = output.to_string_lossy();
-        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if mounts
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .any(|d| d.starts_with(dev.as_ref()))
-        {
-            bail!("Refusing to deploy: '{dev}' or one of its partitions is currently mounted");
-        }
+    // A disk may be given by a link to it (e.g. one in /dev/disk/by-id), but
+    // its partitions are only named after the device itself
+    let output = &match block_device {
+        true => output.canonicalize()?,
+        false => output.to_path_buf(),
+    };
+
+    if block_device
+        && is_in_use(output).with_context(|| format!("Failed to open {}", output.display()))?
+    {
+        bail!(
+            "Refusing to deploy: '{}' or one of its partitions is in use (mounted, or part of \
+             swap, LVM, RAID, or an open encrypted volume)",
+            output.display()
+        );
     }
 
     if output.exists() && !confirm {
