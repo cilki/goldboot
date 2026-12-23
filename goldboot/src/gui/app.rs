@@ -7,7 +7,7 @@
 
 use super::{
     App, Hotkey, InfoRow, ListItem, Options, Page, block_grid, console, display, format,
-    state::{AppState, SelectedImage, scan_block_devices},
+    state::{AppState, BlockState, SelectedImage, scan_block_devices},
 };
 use crate::registry::{
     Client,
@@ -1266,7 +1266,7 @@ impl Controller {
             }
             "verify-only" => {
                 if self.page == Page::Devices && self.selected_device() {
-                    match self.state.start_verify_only() {
+                    match self.state.start_verify(true) {
                         Ok(()) => self.show_progress(),
                         Err(e) => self.show_error(e),
                     }
@@ -1628,12 +1628,7 @@ impl Controller {
             .state
             .write_progress
             .as_ref()
-            .and_then(|p| {
-                p.lock()
-                    .ok()
-                    .map(|p| p.verify_only || p.blocks_verified() > 0)
-            })
-            .unwrap_or(false);
+            .is_some_and(|p| p.lock().is_ok_and(|p| p.verifying));
         // Registry images are checked block by block as they're written
         let local = matches!(self.state.selected_image, Some(SelectedImage::Local(_)));
 
@@ -1683,7 +1678,7 @@ impl Controller {
         match next {
             Next::Verify => {
                 self.next = None;
-                if let Err(e) = self.state.start_verify() {
+                if let Err(e) = self.state.start_verify(false) {
                     error!(error = %e, "Failed to start verification");
                     self.show_error(e);
                 }
@@ -2202,28 +2197,23 @@ impl Controller {
             );
             app.set_apply_progress(p.percentage());
             let mut speeds = vec![info("Read Speed", format::speed(p.read_speed))];
-            if !p.verifying && !p.verify_only {
+            if !p.verifying {
                 speeds.push(info("Write Speed", format::speed(p.write_speed)));
             }
             update(&self.models.apply_speeds, speeds);
-            let failed = p.blocks_failed();
-            let blocks = if p.verifying || p.verify_only || p.blocks_verified() > 0 {
-                if failed > 0 {
-                    format!(
-                        "Verified: {}  Failed: {failed}  /  {}",
-                        p.blocks_verified(),
-                        p.cluster_count
-                    )
-                } else {
-                    format!("Verified: {}/{}", p.blocks_verified(), p.cluster_count)
-                }
-            } else {
+            let total = p.block_states.len();
+            let verified = p.count(BlockState::Verified);
+            let failed = p.count(BlockState::Failed);
+            let blocks = if !p.verifying {
                 format!(
-                    "Blocks: {}/{} written, {} up to date",
-                    p.blocks_written(),
-                    p.cluster_count,
-                    p.blocks_up_to_date()
+                    "Blocks: {}/{total} written, {} up to date",
+                    p.count(BlockState::Written),
+                    p.count(BlockState::UpToDate)
                 )
+            } else if failed > 0 {
+                format!("Verified: {verified}  Failed: {failed}  /  {total}")
+            } else {
+                format!("Verified: {verified}/{total}")
             };
             app.set_apply_blocks(blocks.into());
             app.set_apply_blocks_warn(failed > 0);
@@ -2235,7 +2225,7 @@ impl Controller {
             app.set_apply_finished_title(
                 if p.error.is_some() {
                     "Failed"
-                } else if p.verify_only || p.blocks_verified() > 0 || p.blocks_failed() > 0 {
+                } else if p.verifying {
                     "Verify Complete"
                 } else {
                     "Write Complete"

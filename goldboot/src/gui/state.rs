@@ -28,36 +28,33 @@ pub enum SelectedImage {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The state of a block. A square of the grid that stands for several blocks
+/// shows the greatest of their states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BlockState {
-    /// Not yet processed
-    Pending,
-    /// Currently being written
-    Writing,
     /// Block was already correct, no write needed
     UpToDate,
-    /// Block was dirty and has been written
-    Written,
-    /// Currently being read and hashed
-    Verifying,
+    /// Not yet processed
+    Pending,
     /// Hash matched
     Verified,
+    /// Block was dirty and has been written
+    Written,
+    /// Currently being written, or read and hashed
+    Active,
     /// Hash did not match (corruption)
     Failed,
 }
 
+/// The progress of writing an image to a device, or of verifying it.
 pub struct WriteProgress {
-    /// Total number of clusters
-    pub cluster_count: usize,
-    /// Bytes per cluster
-    pub block_size: u64,
     /// Per-cluster state
     pub block_states: Vec<BlockState>,
-    /// Write (or verify) thread has finished
-    pub done: bool,
-    /// Verification pass is running
+    /// Bytes per cluster
+    block_size: u64,
+    /// The device is verified against the image rather than written
     pub verifying: bool,
-    /// True if this is a verify-only operation (no write)
+    /// The verification doesn't follow a write
     pub verify_only: bool,
     /// Post-write filesystem extension is in progress (indeterminate-duration
     /// step that runs after the per-block write loop completes).
@@ -67,16 +64,14 @@ pub struct WriteProgress {
     /// Set if write or verify failed
     pub error: Option<String>,
     /// When the operation started
-    pub start_time: Instant,
+    start_time: Instant,
     /// Final elapsed time when operation completes
-    pub elapsed_final: Option<f64>,
+    elapsed_final: Option<f64>,
 
-    // Speed tracking
-    bytes_read_total: u64,
-    bytes_written_total: u64,
+    // Speed tracking: what was read and written since the last sample
     last_sample_time: Instant,
-    last_bytes_read: u64,
-    last_bytes_written: u64,
+    bytes_read: u64,
+    bytes_written: u64,
     /// Read speed in bytes/sec, updated each cluster
     pub read_speed: f64,
     /// Write speed in bytes/sec, updated each cluster
@@ -87,10 +82,8 @@ impl WriteProgress {
     pub fn new(cluster_count: usize, block_size: u64) -> Self {
         let now = Instant::now();
         Self {
-            cluster_count,
-            block_size,
             block_states: vec![BlockState::Pending; cluster_count],
-            done: false,
+            block_size,
             verifying: false,
             verify_only: false,
             expanding_fs: false,
@@ -98,122 +91,56 @@ impl WriteProgress {
             error: None,
             start_time: now,
             elapsed_final: None,
-            bytes_read_total: 0,
-            bytes_written_total: 0,
             last_sample_time: now,
-            last_bytes_read: 0,
-            last_bytes_written: 0,
+            bytes_read: 0,
+            bytes_written: 0,
             read_speed: 0.0,
             write_speed: 0.0,
         }
     }
 
-    /// Called by the write thread for each cluster event.
-    /// `state` matches the `ImageHandle::write` callback convention:
-    /// - `None`        — cluster is dirty and is now being written
-    /// - `Some(true)`  — cluster has been written
-    /// - `Some(false)` — cluster was already up to date
-    pub fn record_cluster(&mut self, idx: usize, state: Option<bool>) {
-        self.block_states[idx] = match state {
-            None => BlockState::Writing,
-            Some(true) => BlockState::Written,
-            Some(false) => BlockState::UpToDate,
+    /// Called by the background thread for each cluster event. `event` is
+    /// what `ImageHandle::write` or `ImageHandle::verify` passes to its
+    /// callback: `None` when it starts on a cluster, then whether the cluster
+    /// had to be written, or whether its hash matched.
+    pub fn record_cluster(&mut self, idx: usize, event: Option<bool>) {
+        self.block_states[idx] = match (event, self.verifying) {
+            (None, _) => BlockState::Active,
+            (Some(true), false) => BlockState::Written,
+            (Some(false), false) => BlockState::UpToDate,
+            (Some(true), true) => BlockState::Verified,
+            (Some(false), true) => BlockState::Failed,
         };
+        if event.is_none() {
+            return;
+        }
 
-        // Only update byte counters and speeds on completion events, not on Writing signal
-        if let Some(was_dirty) = state {
-            self.bytes_read_total += self.block_size;
-            if was_dirty {
-                self.bytes_written_total += self.block_size;
-            }
+        self.bytes_read += self.block_size;
+        if self.block_states[idx] == BlockState::Written {
+            self.bytes_written += self.block_size;
+        }
 
-            // Update speed estimate every ~0.25 s
-            let elapsed = self.last_sample_time.elapsed().as_secs_f64();
-            if elapsed >= 0.25 {
-                self.read_speed = (self.bytes_read_total - self.last_bytes_read) as f64 / elapsed;
-                self.write_speed =
-                    (self.bytes_written_total - self.last_bytes_written) as f64 / elapsed;
-                self.last_sample_time = Instant::now();
-                self.last_bytes_read = self.bytes_read_total;
-                self.last_bytes_written = self.bytes_written_total;
-            }
+        // Update speed estimate every ~0.25 s
+        let elapsed = self.last_sample_time.elapsed().as_secs_f64();
+        if elapsed >= 0.25 {
+            self.read_speed = std::mem::take(&mut self.bytes_read) as f64 / elapsed;
+            self.write_speed = std::mem::take(&mut self.bytes_written) as f64 / elapsed;
+            self.last_sample_time = Instant::now();
         }
     }
 
-    /// Called by the verify thread for each cluster event.
-    /// `state` matches the `ImageHandle::verify` callback convention:
-    /// - `None`        — cluster is being verified (read in progress)
-    /// - `Some(true)`  — cluster verified successfully
-    /// - `Some(false)` — cluster verification failed (hash mismatch)
-    pub fn record_verify_cluster(&mut self, idx: usize, state: Option<bool>) {
-        self.block_states[idx] = match state {
-            None => BlockState::Verifying,
-            Some(true) => BlockState::Verified,
-            Some(false) => BlockState::Failed,
-        };
-
-        // Only update byte counters and speeds on completion events, not on Verifying signal
-        if state.is_some() {
-            self.bytes_read_total += self.block_size;
-
-            // Update speed estimate every ~0.25 s
-            let elapsed = self.last_sample_time.elapsed().as_secs_f64();
-            if elapsed >= 0.25 {
-                self.read_speed = (self.bytes_read_total - self.last_bytes_read) as f64 / elapsed;
-                self.last_sample_time = Instant::now();
-                self.last_bytes_read = self.bytes_read_total;
-            }
-        }
-    }
-
-    pub fn blocks_written(&self) -> usize {
-        self.block_states
-            .iter()
-            .filter(|&&s| s == BlockState::Written)
-            .count()
-    }
-
-    pub fn blocks_up_to_date(&self) -> usize {
-        self.block_states
-            .iter()
-            .filter(|&&s| s == BlockState::UpToDate)
-            .count()
-    }
-
-    pub fn blocks_processed(&self) -> usize {
-        self.block_states
-            .iter()
-            .filter(|&&s| {
-                matches!(
-                    s,
-                    BlockState::Written
-                        | BlockState::UpToDate
-                        | BlockState::Verified
-                        | BlockState::Failed
-                )
-            })
-            .count()
-    }
-
-    pub fn blocks_verified(&self) -> usize {
-        self.block_states
-            .iter()
-            .filter(|&&s| s == BlockState::Verified)
-            .count()
-    }
-
-    pub fn blocks_failed(&self) -> usize {
-        self.block_states
-            .iter()
-            .filter(|&&s| s == BlockState::Failed)
-            .count()
+    /// How many blocks are in the given state.
+    pub fn count(&self, state: BlockState) -> usize {
+        self.block_states.iter().filter(|&&s| s == state).count()
     }
 
     pub fn percentage(&self) -> f32 {
-        if self.cluster_count == 0 {
+        let total = self.block_states.len();
+        if total == 0 {
             return 1.0;
         }
-        self.blocks_processed() as f32 / self.cluster_count as f32
+        let left = self.count(BlockState::Pending) + self.count(BlockState::Active);
+        (total - left) as f32 / total as f32
     }
 
     pub fn elapsed_seconds(&self) -> f64 {
@@ -502,42 +429,20 @@ impl AppState {
         Ok(())
     }
 
-    /// Spawn a background thread that verifies the written image by hashing each block.
+    /// Spawn a background thread that verifies the device against the image by
+    /// hashing each block, either after writing it or (`verify_only`) without.
     /// Only supported for local image files; registry-streamed images
     /// rely on the per-block hash check already done during write.
-    pub fn start_verify(&mut self) -> Result<(), String> {
-        let image_id = self.selected_local_id()?;
-        let device_path = self.selected_device_path()?;
-        let image = self.load_local_image(&image_id)?;
-        let progress = self
-            .write_progress
-            .clone()
-            .ok_or("No write progress to verify")?;
-
-        // Reset block states for verification pass
-        if let Ok(mut p) = progress.lock() {
-            p.block_states.fill(BlockState::Pending);
-            p.done = false;
-            p.verifying = true;
-            p.finished = false;
-            p.elapsed_final = None;
-            p.start_time = Instant::now();
-        }
-        spawn_verify(device_path, image, progress);
-        Ok(())
-    }
-
-    /// Spawn a background thread that verifies the device against the image (without writing first).
-    pub fn start_verify_only(&mut self) -> Result<(), String> {
+    pub fn start_verify(&mut self, verify_only: bool) -> Result<(), String> {
         let image_id = self.selected_local_id()?;
         let device_path = self.selected_device_path()?;
         let image = self.load_local_image(&image_id)?;
         let progress = self.new_progress(image_geometry(&image));
         if let Ok(mut p) = progress.lock() {
             p.verifying = true;
-            p.verify_only = true;
+            p.verify_only = verify_only;
         }
-        spawn_verify(device_path, image, progress);
+        spawn(progress, move |record| image.verify(&device_path, record));
         Ok(())
     }
 
@@ -594,44 +499,54 @@ fn spawn_write<W>(device_path: PathBuf, progress: Arc<Mutex<WriteProgress>>, wri
 where
     W: FnOnce(&Path, &dyn Fn(usize, Option<bool>)) -> anyhow::Result<()> + Send + 'static,
 {
-    std::thread::spawn(move || {
-        let record = |idx, state| {
-            if let Ok(mut p) = progress.lock() {
-                p.record_cluster(idx, state);
-            }
-        };
-        let result =
-            write(&device_path, &record).and_then(|_| post_write_hooks(&device_path, &progress));
-
-        if let Ok(mut p) = progress.lock() {
-            p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-            p.done = true;
-            match result {
-                Ok(()) => p.finished = true,
-                Err(e) => p.error = Some(e.to_string()),
-            }
-        }
+    spawn(progress.clone(), move |record| {
+        write(&device_path, record)?;
+        post_write_hooks(&device_path, &progress)
     });
 }
 
-/// On a background thread, verify the device at `device_path` against
-/// `image`, recording each cluster event in `progress`.
-fn spawn_verify(device_path: PathBuf, image: ImageHandle, progress: Arc<Mutex<WriteProgress>>) {
+/// Run `operation` on a background thread, recording each cluster event and
+/// the outcome in `progress`.
+fn spawn<O>(progress: Arc<Mutex<WriteProgress>>, operation: O)
+where
+    O: FnOnce(&dyn Fn(usize, Option<bool>)) -> anyhow::Result<()> + Send + 'static,
+{
     std::thread::spawn(move || {
-        let result = image.verify(&device_path, |idx, state| {
+        let result = operation(&|idx, event| {
             if let Ok(mut p) = progress.lock() {
-                p.record_verify_cluster(idx, state);
+                p.record_cluster(idx, event);
             }
         });
 
         if let Ok(mut p) = progress.lock() {
             p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-            p.done = true;
-            p.verifying = false;
-            if let Err(e) = result {
-                p.error = Some(e.to_string());
-            }
-            p.finished = true;
+            p.error = result.err().map(|e| e.to_string());
+            // There's nothing to do next with a device that wasn't written
+            p.finished = p.verifying || p.error.is_none();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_mean_what_the_operation_does() {
+        let mut progress = WriteProgress::new(4, 512);
+        progress.record_cluster(0, Some(true));
+        progress.record_cluster(1, Some(false));
+        progress.record_cluster(2, None);
+        use BlockState::*;
+        assert_eq!(progress.block_states, [Written, UpToDate, Active, Pending]);
+        assert_eq!(progress.percentage(), 0.5);
+
+        let mut progress = WriteProgress::new(4, 512);
+        progress.verifying = true;
+        progress.record_cluster(0, Some(true));
+        progress.record_cluster(1, Some(false));
+        progress.record_cluster(2, None);
+        assert_eq!(progress.block_states, [Verified, Failed, Active, Pending]);
+        assert_eq!(progress.percentage(), 0.5);
+    }
 }

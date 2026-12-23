@@ -12,7 +12,7 @@ const BLOCK_SPACING: f32 = 2.0;
 fn color(state: BlockState) -> Rgba8Pixel {
     let (r, g, b, a) = match state {
         BlockState::Pending => (0x4a, 0x4a, 0x4a, 100),
-        BlockState::Writing | BlockState::Verifying => (0xc8, 0xab, 0x37, 255),
+        BlockState::Active => (0xc8, 0xab, 0x37, 255),
         BlockState::UpToDate => (0x3a, 0x5a, 0x8a, 255),
         BlockState::Written | BlockState::Verified => (0x5a, 0x8a, 0x5a, 255),
         BlockState::Failed => (0xaa, 0x33, 0x33, 255),
@@ -33,7 +33,7 @@ pub fn render(
     let cols = (width / stride) as usize;
     let rows = (height / stride) as usize;
     let cells = cols * rows;
-    let count = progress.cluster_count;
+    let count = progress.block_states.len();
     if cells == 0 || count == 0 {
         return buffer;
     }
@@ -42,17 +42,10 @@ pub fn render(
 
     let pixels = buffer.make_mut_slice();
     for cell in 0..cells {
-        let state = if count >= cells {
-            let start = cell * count / cells;
-            let end = ((cell + 1) * count / cells).min(count);
-            aggregate(&progress.block_states[start..end])
-        } else {
-            match progress.block_states.get(cell * count / cells) {
-                Some(state) => *state,
-                None => continue,
-            }
-        };
-        let color = color(state);
+        let start = cell * count / cells;
+        let end = ((cell + 1) * count / cells).max(start + 1);
+        let state = progress.block_states[start..end].iter().max();
+        let color = color(*state.expect("a square has a block"));
         let x = start_x + (cell % cols) as u32 * stride;
         let y = start_y + (cell / cols) as u32 * stride;
         for row in y..y + block {
@@ -61,26 +54,6 @@ pub fn render(
         }
     }
     buffer
-}
-
-/// Pick the most "interesting" state from a run of blocks.
-fn aggregate(states: &[BlockState]) -> BlockState {
-    if states.contains(&BlockState::Failed) {
-        BlockState::Failed
-    } else if let Some(&active) = states
-        .iter()
-        .find(|&&s| s == BlockState::Writing || s == BlockState::Verifying)
-    {
-        active
-    } else if states.contains(&BlockState::Written) {
-        BlockState::Written
-    } else if states.contains(&BlockState::Verified) {
-        BlockState::Verified
-    } else if states.contains(&BlockState::Pending) || states.is_empty() {
-        BlockState::Pending
-    } else {
-        BlockState::UpToDate
-    }
 }
 
 #[cfg(test)]
@@ -96,7 +69,7 @@ mod tests {
         let image = render(&progress, 24, 24, 1.0);
         let pixel = |x: usize, y: usize| image.as_slice()[y * 24 + x];
         assert_eq!(pixel(0, 0), color(BlockState::Written));
-        assert_eq!(pixel(12, 0), color(BlockState::Writing));
+        assert_eq!(pixel(12, 0), color(BlockState::Active));
         assert_eq!(pixel(0, 12), color(BlockState::Pending));
         // The gaps stay empty
         assert_eq!(pixel(10, 0).a, 0);
@@ -105,9 +78,16 @@ mod tests {
     #[test]
     fn runs_of_blocks_show_their_worst_state() {
         use BlockState::*;
-        assert_eq!(aggregate(&[Written, Failed, Pending]), Failed);
-        assert_eq!(aggregate(&[UpToDate, Verifying]), Verifying);
-        assert_eq!(aggregate(&[UpToDate, Pending]), Pending);
-        assert_eq!(aggregate(&[UpToDate, UpToDate]), UpToDate);
+        let mut progress = WriteProgress::new(9, 512);
+        progress.block_states = vec![
+            Written, Failed, Pending, UpToDate, Active, UpToDate, Pending, UpToDate, UpToDate,
+        ];
+        // Four squares for nine blocks: 0-1, 2-3, 4-5 and 6-8
+        let image = render(&progress, 24, 24, 1.0);
+        let pixel = |x: usize, y: usize| image.as_slice()[y * 24 + x];
+        assert_eq!(pixel(0, 0), color(Failed));
+        assert_eq!(pixel(12, 0), color(Pending));
+        assert_eq!(pixel(0, 12), color(Active));
+        assert_eq!(pixel(12, 12), color(Pending));
     }
 }
