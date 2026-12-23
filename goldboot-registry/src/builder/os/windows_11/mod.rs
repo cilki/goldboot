@@ -203,7 +203,24 @@ mod tests {
         ] {
             assert!(xml.contains(fragment), "missing {fragment} in {xml}");
         }
-        crate::builder::unattend::check_well_formed(&xml)?;
+        windows::check_well_formed(&xml)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unattend_escapes_values() -> Result<()> {
+        let mut windows = Windows11::default();
+        windows.users.0[0].password = "</Value>&\"{x}".to_string();
+        let xml = windows.install().generate_unattend("adminpass")?;
+        assert!(
+            xml.contains("<Value>&lt;/Value&gt;&amp;&quot;{x}</Value>"),
+            "{xml}"
+        );
+        windows::check_well_formed(&xml)?;
+
+        // Which notices what an unescaped value would do
+        assert!(windows::check_well_formed(&xml.replace("&lt;", "<")).is_err());
+        assert!(windows::check_well_formed(&xml.replace("</unattend>", "")).is_err());
         Ok(())
     }
 

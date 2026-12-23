@@ -32,7 +32,7 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 ocrs = "0.14.0"
 png = "0.18.1"
 procfs = { version = "0.18", default-features = false }
-quick-xml = { version = "0.43.0", features = ["serialize"] }
+quick-xml = "0.43.0"
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
