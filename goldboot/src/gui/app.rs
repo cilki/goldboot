@@ -1624,16 +1624,17 @@ impl Controller {
 
     /// The answers the post-write dialog offers.
     fn next_choices(&self) -> Vec<Next> {
-        let verified = self
+        // There's nothing to verify on a device that couldn't be written
+        let verified_or_failed = self
             .state
             .write_progress
             .as_ref()
-            .is_some_and(|p| p.lock().is_ok_and(|p| p.verifying));
+            .is_some_and(|p| p.lock().is_ok_and(|p| p.verifying || p.error.is_some()));
         // Registry images are checked block by block as they're written
         let local = matches!(self.state.selected_image, Some(SelectedImage::Local(_)));
 
         let mut choices = Vec::new();
-        if local && !verified {
+        if local && !verified_or_failed {
             choices.push(Next::Verify);
         }
         if self.state.written_device().is_some() {

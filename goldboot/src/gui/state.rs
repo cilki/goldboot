@@ -6,7 +6,7 @@ use goldboot_image::ImageHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// What the user picked on the SelectImage screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -378,7 +378,7 @@ impl AppState {
     /// done (and not for a verify-only run).
     pub fn written_device(&self) -> Option<PathBuf> {
         let progress = self.write_progress.as_ref()?.lock().ok()?;
-        if !progress.finished || progress.verify_only {
+        if !progress.finished || progress.verify_only || progress.error.is_some() {
             return None;
         }
         self.selected_device_path().ok()
@@ -520,9 +520,11 @@ where
 
         if let Ok(mut p) = progress.lock() {
             p.elapsed_final = Some(p.start_time.elapsed().as_secs_f64());
-            p.error = result.err().map(|e| e.to_string());
-            // There's nothing to do next with a device that wasn't written
-            p.finished = p.verifying || p.error.is_none();
+            if let Err(e) = result {
+                error!(verifying = p.verifying, error = ?e, "The operation failed");
+                p.error = Some(format!("{e:#}"));
+            }
+            p.finished = true;
         }
     });
 }
@@ -548,5 +550,42 @@ mod tests {
         progress.record_cluster(2, None);
         assert_eq!(progress.block_states, [Verified, Failed, Active, Pending]);
         assert_eq!(progress.percentage(), 0.5);
+    }
+
+    /// A write that fails still finishes, so the UI offers a way out of it,
+    /// but there's no written device to install a boot entry on.
+    #[test]
+    fn failed_writes_finish() {
+        let mut state = AppState::new();
+        state.selected_device = Some(block_utils::Device {
+            id: None,
+            name: "goldboot-test".into(),
+            media_type: block_utils::MediaType::Unknown,
+            device_type: block_utils::DeviceType::Disk,
+            capacity: 0,
+            fs_type: block_utils::FilesystemType::Unknown,
+            serial_number: None,
+            logical_block_size: None,
+            physical_block_size: None,
+        });
+        let progress = state.new_progress((1, 512));
+        let device = state.selected_device_path().unwrap();
+        spawn_write(device, progress.clone(), |_, _| {
+            Err(anyhow::anyhow!("disk is gone").context("write failed"))
+        });
+
+        let start = Instant::now();
+        while !progress.lock().unwrap().finished {
+            assert!(start.elapsed().as_secs() < 10, "the write never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            progress.lock().unwrap().error.as_deref(),
+            Some("write failed: disk is gone")
+        );
+        assert_eq!(state.written_device(), None);
+
+        progress.lock().unwrap().error = None;
+        assert!(state.written_device().is_some());
     }
 }
