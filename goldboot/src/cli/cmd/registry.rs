@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 use tracing::info;
 
 use crate::registry::{Client, DEFAULT_REGISTRY, ImageRef};
@@ -81,16 +84,36 @@ impl RemoteImage {
     }
 }
 
+/// Create the file at `output` with `write`, or replace it, only once `write`
+/// has succeeded. Until then, whatever was there stays as it was.
+fn write_file(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let dir = match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let partial = tempfile::Builder::new()
+        .prefix(".goldboot-")
+        // The permissions of any new file, which the umask restricts
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)
+        .with_context(|| format!("Failed to create a file in {}", dir.display()))?;
+    write(partial.path())?;
+    partial
+        .persist(output)
+        .with_context(|| format!("Failed to write {}", output.display()))?;
+    Ok(())
+}
+
 /// Download `<name>:<tag>` from the registry into a `.gb` file.
 pub fn pull(reference: &str, output: Option<PathBuf>, registry: &RegistryArgs) -> Result<()> {
     let image = RemoteImage::resolve(reference, registry)?;
     let output =
         output.unwrap_or_else(|| PathBuf::from(format!("{}-{}.gb", image.name, image.tag)));
     info!("Pulling {}:{}", image.name, image.tag);
-    if let Err(e) = image.client.pull_to_file(&image.name, &image.tag, &output) {
-        let _ = std::fs::remove_file(&output);
-        return Err(e.context("Pull failed"));
-    }
+    write_file(&output, |partial| {
+        image.client.pull_to_file(&image.name, &image.tag, partial)
+    })
+    .context("Pull failed")?;
     println!(
         "Pulled {}:{} to {}",
         image.name,
@@ -118,4 +141,36 @@ pub fn push(file: &Path, registry: &RegistryArgs) -> Result<()> {
 
     println!("Pushed {name}:{tag}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_only_replaced_once_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("image.gb");
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        // Nothing is left behind by a failure
+        let fail = |partial: &Path| {
+            std::fs::write(partial, "half")?;
+            anyhow::bail!("connection lost")
+        };
+        assert!(write_file(&output, fail).is_err());
+        assert_eq!(files(), 0);
+
+        write_file(&output, |partial| Ok(std::fs::write(partial, "first")?))?;
+        assert_eq!(std::fs::read_to_string(&output)?, "first");
+
+        // Nor does one touch the file that was there
+        assert!(write_file(&output, fail).is_err());
+        assert_eq!(std::fs::read_to_string(&output)?, "first");
+
+        write_file(&output, |partial| Ok(std::fs::write(partial, "second")?))?;
+        assert_eq!(std::fs::read_to_string(&output)?, "second");
+        assert_eq!(files(), 1);
+        Ok(())
+    }
 }
