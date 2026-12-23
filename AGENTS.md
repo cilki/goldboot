@@ -96,8 +96,8 @@ a secret alone doesn't discard checkpoints.
    element's build state because QEMU can't make IDE disks read-only). To wait for
    given text, prefer `wait_text_serial!` when the guest can direct output to
    the serial console (e.g. by piping installer output through
-   `tee /dev/ttyS0`); fall back to `wait_text_ocr!`, which OCRs the screen and
-   is much more compute intensive.
+   `tee`, to the device `qemu::serial_tty(arch)` names); fall back to
+   `wait_text_ocr!`, which OCRs the screen and is much more compute intensive.
    Either way, use `run(...)`, which fails the build on a nonzero exit;
    `exec(...)` only returns the exit code.
    Put a `screenshot!()` right after the install completes, while the screen
