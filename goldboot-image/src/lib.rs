@@ -1424,8 +1424,14 @@ impl Manifest {
         for (i, entry) in self.digest_table.digest_table.iter().enumerate() {
             progress(i, None);
 
+            // The digest of a trailing partial block only covers the bytes up
+            // to the end of the image's disk
+            let remaining = self.primary_header.size.saturating_sub(entry.block_offset);
+            let len = remaining.min(block.len() as u64) as usize;
+            let block = &mut block[..len];
+
             dest.seek(SeekFrom::Start(entry.block_offset))?;
-            let hash: [u8; 32] = match dest.read_exact(&mut block) {
+            let hash: [u8; 32] = match dest.read_exact(block) {
                 Ok(_) => Sha256::new().chain_update(&block).finalize().into(),
                 Err(_) => [0u8; 32],
             };
@@ -2029,6 +2035,45 @@ mod tests {
             all_verified.get(),
             "all blocks must verify after a fresh write"
         );
+        Ok(())
+    }
+
+    /// The size of a disk needn't be a multiple of the block size ("16G"
+    /// isn't), which leaves its last block short.
+    #[test]
+    fn verify_trailing_partial_block() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+        let blocks = vec![vec![0xAAu8; 4096], vec![0xBBu8; 1000]];
+        build_synthetic_image(&img_path, &blocks, 4096, None, None)?;
+
+        let manifest = ImageHandle::open(&img_path)?.load(None)?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
+
+        let mismatches = || -> Result<Vec<usize>> {
+            let found = std::cell::RefCell::new(vec![]);
+            manifest.verify(&dest_path, |i, matched| {
+                if matched == Some(false) {
+                    found.borrow_mut().push(i);
+                }
+            })?;
+            Ok(found.into_inner())
+        };
+        assert!(mismatches()?.is_empty());
+
+        // What a larger disk holds past the end of the image doesn't matter
+        let mut disk = blocks.concat();
+        disk.extend([0xCC; 5000]);
+        std::fs::write(&dest_path, &disk)?;
+        assert!(mismatches()?.is_empty());
+
+        // The short block is still checked, and has to be there
+        disk[4096 + 999] ^= 0xFF;
+        std::fs::write(&dest_path, &disk)?;
+        assert_eq!(mismatches()?, [1]);
+        std::fs::write(&dest_path, &blocks[0])?;
+        assert_eq!(mismatches()?, [1]);
         Ok(())
     }
 
