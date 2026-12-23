@@ -68,7 +68,7 @@ impl Template for SteamDeckTemplate {
 			// Wait for login
 			wait_screen_rect!("ba99ede257ef4ee2056a328eb3feffa65e821e0d", 0, 0, 1024, 700),
 			// Open terminal
-			leftSuper!(), enter!("terminal"),
+			key!("super"), enter!("terminal"),
 			// Disable Zenity prompt
 			enter!("sed -i '/zenity/d' ./tools/repair_device.sh"),
 			// Poweroff instead of reboot on completion

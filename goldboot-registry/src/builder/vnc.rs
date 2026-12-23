@@ -5,7 +5,7 @@
 use crate::builder::serial::SerialConnection;
 use crate::builder::session::{BuildSession, HoldRequest};
 use anyhow::{Context, Result, bail};
-use goldboot::registry::protocol::VmStep;
+pub use goldboot::registry::protocol::VmStep;
 use rand::RngExt;
 use sha1::{Digest, Sha1};
 use std::{
@@ -219,57 +219,11 @@ pub fn parse_chord(chord: &str) -> Result<Vec<u32>> {
     Ok(keys)
 }
 
-/// Expand an interactive step into the commands the equivalent macro
-/// produces, so a step behaves the same sent by hand as it does in a
-/// `build()`.
-pub fn expand(step: &VmStep) -> Vec<VncCmd> {
-    use crate::{
-        enter, input, key, tab, wait, wait_screen, wait_screen_rect, wait_text_ocr,
-        wait_text_serial,
-    };
-    match step {
-        VmStep::Enter(Some(text)) => enter!(text),
-        VmStep::Enter(None) => enter!(),
-        VmStep::Input(text) => input!(text),
-        VmStep::Tab(Some(text)) => tab!(text),
-        VmStep::Tab(None) => tab!(),
-        VmStep::Key(chord) => key!(chord),
-        VmStep::Wait(seconds) => wait!(*seconds),
-        VmStep::WaitScreen(hash) => wait_screen!(hash),
-        VmStep::WaitScreenRect {
-            hash,
-            top,
-            left,
-            width,
-            height,
-        } => wait_screen_rect!(hash, *top, *left, *width, *height),
-        VmStep::WaitTextOcr(pattern) => wait_text_ocr!(pattern),
-        VmStep::WaitTextSerial(pattern) => wait_text_serial!(pattern),
-    }
-}
-
+/// One command of a build script, as written with the macros below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VncCmd {
-    /// Input the given text characters with a short delay between each.
-    Type(String),
-
-    /// Press a named key or a chord of keys joined by `+`.
-    Key(String),
-
-    /// Wait the given amount of seconds.
-    Wait(u64),
-
-    /// Wait for the screen to match the given hash.
-    WaitScreen(String),
-
-    /// Wait for a subsection of the screen to match the given hash.
-    WaitScreenRect(String, u16, u16, u16, u16),
-
-    /// Wait for text matching the given regex to appear on screen via OCR.
-    WaitTextOcr(String),
-
-    /// Wait for text matching the given regex to appear on the serial console.
-    WaitTextSerial(String),
+    /// A step that can also be sent to a held build, and does the same there.
+    Step(VmStep),
 
     /// Keep the screen as it is now as the screenshot stored in the image.
     Screenshot,
@@ -404,6 +358,48 @@ impl VncConnection {
         Ok(())
     }
 
+    /// Press and release a named key or a chord of keys joined by `+`.
+    fn press_chord(&mut self, chord: &str) -> Result<()> {
+        let keys = parse_chord(chord)?;
+        for key in &keys {
+            self.vnc.send_key_event(true, *key)?;
+        }
+        for key in keys.iter().rev() {
+            self.vnc.send_key_event(false, *key)?;
+        }
+        Ok(())
+    }
+
+    /// Input the given text characters with a short delay between each.
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        for ch in text.chars() {
+            let shifted = ch.is_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
+            if shifted {
+                self.vnc.send_key_event(true, 0xffe1)?;
+            }
+            if ch == '\n' {
+                self.press(0xff0d)?;
+            } else {
+                self.press(0x01000000 + ch as u32)?;
+            }
+            if shifted {
+                self.vnc.send_key_event(false, 0xffe1)?;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Wait the given number of seconds, unless the build is aborted.
+    fn pause(&self, seconds: u64) -> Result<()> {
+        debug!("Waiting {} seconds", seconds);
+        for _ in 0..seconds {
+            self.session.check_aborted()?;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
     /// Fail if a wait has outlived its deadline or the build was aborted.
     fn check_wait(&self, deadline: Instant, what: &str) -> Result<()> {
         self.session.check_aborted()?;
@@ -443,7 +439,7 @@ impl VncConnection {
     ///
     /// When the build allows holds, a `hold!()` marker or a failing command
     /// pauses here with the VM alive until the build is told to continue.
-    pub fn run(&mut self, commands: Vec<Vec<VncCmd>>) -> Result<()> {
+    pub fn run(&mut self, commands: Vec<VncCmd>) -> Result<()> {
         info!("Running VNC commands");
 
         for cmd in commands {
@@ -469,19 +465,22 @@ impl VncConnection {
         Ok(())
     }
 
-    /// Run the steps of one command of a build script.
-    fn run_command(&mut self, cmd: &[VncCmd]) -> Result<()> {
-        for step in cmd {
-            match step {
-                VncCmd::Hold => {
-                    if !self.session.hold_enabled {
-                        bail!(
-                            "reached a hold!() marker: the build script is unfinished (build with --hold to drive the VM from here)"
-                        );
-                    }
-                    self.hold("hold!() marker".to_string(), false)?;
+    /// Run one command of a build script.
+    fn run_command(&mut self, cmd: &VncCmd) -> Result<()> {
+        match cmd {
+            VncCmd::Step(step) => self.run_step(step)?,
+            VncCmd::Screenshot => {
+                debug!("Taking the image's screenshot");
+                let screen = self.screenshot()?;
+                self.session.set_final_screen(screen);
+            }
+            VncCmd::Hold => {
+                if !self.session.hold_enabled {
+                    bail!(
+                        "reached a hold!() marker: the build script is unfinished (build with --hold to drive the VM from here)"
+                    );
                 }
-                step => self.exec(step)?,
+                self.hold("hold!() marker".to_string(), false)?;
             }
         }
         Ok(())
@@ -524,9 +523,7 @@ impl VncConnection {
         let result = (|| {
             for step in steps {
                 debug!(?step, "Running interactive step");
-                for cmd in expand(step) {
-                    self.exec(&cmd)?;
-                }
+                self.run_step(step)?;
                 self.session.push_history(step.clone());
             }
             Ok(())
@@ -536,53 +533,44 @@ impl VncConnection {
         result
     }
 
-    /// Execute a single command against the VM.
-    fn exec(&mut self, step: &VncCmd) -> Result<()> {
+    /// Run a single step against the VM.
+    fn run_step(&mut self, step: &VmStep) -> Result<()> {
         self.session.check_aborted()?;
         let deadline = Instant::now() + self.wait_timeout;
 
         match step {
-            VncCmd::Hold => bail!("a hold cannot be nested inside another command"),
-            VncCmd::Type(text) => {
-                for ch in text.chars() {
-                    let shifted = ch.is_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
-                    if shifted {
-                        self.vnc.send_key_event(true, 0xffe1)?;
-                    }
-                    if ch == '\n' {
-                        self.press(0xff0d)?;
-                    } else {
-                        self.press(0x01000000 + ch as u32)?;
-                    }
-                    if shifted {
-                        self.vnc.send_key_event(false, 0xffe1)?;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+            VmStep::Enter(text) => {
+                self.type_text(text.as_deref().unwrap_or_default())?;
+                self.press_chord("enter")?;
+                self.pause(2)?;
             }
-            VncCmd::Key(chord) => {
-                let keys = parse_chord(chord)?;
-                for key in &keys {
-                    self.vnc.send_key_event(true, *key)?;
-                }
-                for key in keys.iter().rev() {
-                    self.vnc.send_key_event(false, *key)?;
-                }
+            VmStep::Input(text) => {
+                self.type_text(text)?;
+                self.pause(1)?;
             }
-            VncCmd::Wait(duration) => {
-                debug!("Waiting {} seconds", duration);
-                for _ in 0..*duration {
-                    self.session.check_aborted()?;
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+            VmStep::Tab(text) => {
+                self.type_text(text.as_deref().unwrap_or_default())?;
+                self.press_chord("tab")?;
+                self.pause(2)?;
             }
-            VncCmd::WaitScreen(hash) => {
+            VmStep::Key(chord) => {
+                self.press_chord(chord)?;
+                self.pause(1)?;
+            }
+            VmStep::Wait(seconds) => self.pause(*seconds)?,
+            VmStep::WaitScreen(hash) => {
                 debug!("Waiting for screen hash to equal: {}", hash);
                 self.wait_for_screen(deadline, "the screen to match a hash", |screen| {
                     Ok(&screen.hash() == hash)
                 })?;
             }
-            VncCmd::WaitScreenRect(hash, top, left, width, height) => {
+            VmStep::WaitScreenRect {
+                hash,
+                top,
+                left,
+                width,
+                height,
+            } => {
                 debug!("Waiting for screen hash to equal: {}", hash);
                 let rect = vnc::Rect {
                     top: *top,
@@ -595,7 +583,7 @@ impl VncConnection {
                     Ok(screen.trim(rect).is_ok_and(|part| &part.hash() == hash))
                 })?;
             }
-            VncCmd::WaitTextOcr(pattern) => {
+            VmStep::WaitTextOcr(pattern) => {
                 let re = regex::Regex::new(pattern)?;
                 debug!("Waiting for text matching: {}", pattern);
                 let what = format!("on-screen text matching '{pattern}'");
@@ -605,7 +593,7 @@ impl VncConnection {
                     Ok(re.is_match(&text))
                 })?;
             }
-            VncCmd::WaitTextSerial(pattern) => {
+            VmStep::WaitTextSerial(pattern) => {
                 let Some(serial) = &self.serial else {
                     bail!("The VM has no serial console connection");
                 };
@@ -616,59 +604,37 @@ impl VncConnection {
                     &self.session,
                 )?;
             }
-            VncCmd::Screenshot => {
-                debug!("Taking the image's screenshot");
-                let screen = self.screenshot()?;
-                self.session.set_final_screen(screen);
-            }
         }
         Ok(())
     }
 }
 
 pub mod macros {
-
+    /// Wrap a [`VmStep`](super::VmStep) as a command of a build script.
     #[macro_export]
-    macro_rules! enter {
-        ($text:expr) => {
-            vec![
-                $crate::builder::vnc::VncCmd::Type($text.to_string()),
-                $crate::builder::vnc::VncCmd::Key("enter".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
-        };
-        () => {
-            vec![
-                $crate::builder::vnc::VncCmd::Key("enter".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
+    macro_rules! vm_step {
+        ($($step:tt)*) => {
+            $crate::builder::vnc::VncCmd::Step($crate::builder::vnc::VmStep::$($step)*)
         };
     }
 
     #[macro_export]
-    macro_rules! spacebar {
+    macro_rules! enter {
+        ($text:expr) => {
+            $crate::vm_step!(Enter(Some($text.to_string())))
+        };
         () => {
-            vec![
-                $crate::builder::vnc::VncCmd::Key("space".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
+            $crate::vm_step!(Enter(None))
         };
     }
 
     #[macro_export]
     macro_rules! tab {
         ($text:expr) => {
-            vec![
-                $crate::builder::vnc::VncCmd::Type($text.to_string()),
-                $crate::builder::vnc::VncCmd::Key("tab".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
+            $crate::vm_step!(Tab(Some($text.to_string())))
         };
         () => {
-            vec![
-                $crate::builder::vnc::VncCmd::Key("tab".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
+            $crate::vm_step!(Tab(None))
         };
     }
 
@@ -677,10 +643,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! key {
         ($chord:expr) => {
-            vec![
-                $crate::builder::vnc::VncCmd::Key($chord.to_string()),
-                $crate::builder::vnc::VncCmd::Wait(1),
-            ]
+            $crate::vm_step!(Key($chord.to_string()))
         };
     }
 
@@ -690,7 +653,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! hold {
         () => {
-            vec![$crate::builder::vnc::VncCmd::Hold]
+            $crate::builder::vnc::VncCmd::Hold
         };
     }
 
@@ -701,54 +664,41 @@ pub mod macros {
     #[macro_export]
     macro_rules! screenshot {
         () => {
-            vec![$crate::builder::vnc::VncCmd::Screenshot]
+            $crate::builder::vnc::VncCmd::Screenshot
         };
     }
 
     #[macro_export]
     macro_rules! wait {
         ($duration:expr) => {
-            vec![$crate::builder::vnc::VncCmd::Wait($duration)]
+            $crate::vm_step!(Wait($duration))
         };
     }
 
     #[macro_export]
     macro_rules! wait_screen {
         ($hash:expr) => {
-            vec![$crate::builder::vnc::VncCmd::WaitScreen($hash.to_string())]
+            $crate::vm_step!(WaitScreen($hash.to_string()))
         };
     }
 
     #[macro_export]
     macro_rules! wait_screen_rect {
         ($hash:expr, $top:expr, $left:expr, $width:expr, $height:expr) => {
-            vec![$crate::builder::vnc::VncCmd::WaitScreenRect(
-                $hash.to_string(),
-                $top,
-                $left,
-                $width,
-                $height,
-            )]
+            $crate::vm_step!(WaitScreenRect {
+                hash: $hash.to_string(),
+                top: $top,
+                left: $left,
+                width: $width,
+                height: $height,
+            })
         };
     }
 
     #[macro_export]
     macro_rules! input {
         ($text:expr) => {
-            vec![
-                $crate::builder::vnc::VncCmd::Type($text.to_string()),
-                $crate::builder::vnc::VncCmd::Wait(1),
-            ]
-        };
-    }
-
-    #[macro_export]
-    macro_rules! leftSuper {
-        () => {
-            vec![
-                $crate::builder::vnc::VncCmd::Key("super".into()),
-                $crate::builder::vnc::VncCmd::Wait(2),
-            ]
+            $crate::vm_step!(Input($text.to_string()))
         };
     }
 
@@ -758,9 +708,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! wait_text_ocr {
         ($pattern:expr) => {
-            vec![$crate::builder::vnc::VncCmd::WaitTextOcr(
-                $pattern.to_string(),
-            )]
+            $crate::vm_step!(WaitTextOcr($pattern.to_string()))
         };
     }
 
@@ -768,9 +716,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! wait_text_serial {
         ($pattern:expr) => {
-            vec![$crate::builder::vnc::VncCmd::WaitTextSerial(
-                $pattern.to_string(),
-            )]
+            $crate::vm_step!(WaitTextSerial($pattern.to_string()))
         };
     }
 }
@@ -778,7 +724,10 @@ pub mod macros {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{enter, hold, key};
+    use crate::{
+        enter, input, key, tab, wait, wait_screen, wait_screen_rect, wait_text_ocr,
+        wait_text_serial,
+    };
 
     #[test]
     fn parses_keys_and_chords() {
@@ -806,16 +755,29 @@ mod tests {
         assert!(parse_chord("").is_err());
     }
 
+    /// `goldboot vm history` prints steps as macros to paste into a `build()`,
+    /// so each has to be read back as the step it was.
     #[test]
-    fn interactive_steps_expand_like_their_macros() {
-        assert_eq!(expand(&VmStep::Enter(Some("ls".into()))), enter!("ls"));
-        assert_eq!(expand(&VmStep::Enter(None)), enter!());
-        assert_eq!(expand(&VmStep::Key("f12".into())), key!("f12"));
-        assert_eq!(
-            expand(&VmStep::WaitTextOcr("login:".into())),
-            vec![VncCmd::WaitTextOcr("login:".to_string())]
+    fn macros_make_the_step_they_are_printed_for() {
+        macro_rules! check {
+            ($($cmd:expr),* $(,)?) => {$(
+                let VncCmd::Step(step) = $cmd else { panic!("not a step") };
+                assert_eq!(step.to_macro(), stringify!($cmd));
+            )*};
+        }
+        check!(
+            enter!("ls"),
+            enter!(),
+            input!("root"),
+            tab!("name"),
+            tab!(),
+            key!("f12"),
+            wait!(30),
+            wait_screen!("abc"),
+            wait_screen_rect!("abc", 1, 2, 3, 4),
+            wait_text_ocr!("login:"),
+            wait_text_serial!("login:"),
         );
-        assert_eq!(hold!(), vec![VncCmd::Hold]);
     }
 
     #[test]
