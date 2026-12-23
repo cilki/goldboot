@@ -17,7 +17,7 @@ use crate::{
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
     },
-    enter, screenshot, wait, wait_text_serial,
+    enter, screenshot, wait_text_ocr, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -201,8 +201,9 @@ impl BuildImage for AlpineLinux {
         // Send boot command
         #[rustfmt::skip]
 		qemu.vnc.run(vec![
-			// Initial wait
-			wait!(30),
+			// How long the ISO takes to boot depends on the host, and what's
+			// typed before the login prompt is up is lost
+			wait_text_ocr!("login:"),
 			// Root login
 			enter!("root"),
 			// Configure install
