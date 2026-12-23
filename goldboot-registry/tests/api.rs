@@ -344,7 +344,11 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let manifest = client.fetch_manifest("img", "v1")?;
     client.stream_write("img", "v1", &manifest, &deployed, |_, _| {})?;
     assert_eq!(std::fs::read(&deployed)?, blocks.concat());
-    let (protected, digest) = (manifest.protected_header, manifest.digest_table);
+    let (primary, protected, digest) = (
+        manifest.primary_header,
+        manifest.protected_header,
+        manifest.digest_table,
+    );
 
     let mismatches = std::cell::Cell::new(0);
     let count = |_, matched: Option<bool>| {
@@ -352,13 +356,13 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
             mismatches.set(mismatches.get() + 1);
         }
     };
-    ImageHandle::verify_with(&protected, &digest, &deployed, count)?;
+    ImageHandle::verify_with(&primary, &protected, &digest, &deployed, count)?;
     assert_eq!(mismatches.get(), 0);
 
     let mut drifted = blocks.concat();
     drifted[5000] ^= 0xff;
     std::fs::write(&deployed, drifted)?;
-    ImageHandle::verify_with(&protected, &digest, &deployed, count)?;
+    ImageHandle::verify_with(&primary, &protected, &digest, &deployed, count)?;
     assert_eq!(mismatches.get(), 1);
 
     client.delete_image("img", "v1")?;

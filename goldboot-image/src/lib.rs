@@ -1452,12 +1452,19 @@ impl ImageHandle {
             bail!("Image not loaded");
         };
 
-        Self::verify_with(protected_header, digest_table, dest, progress)
+        Self::verify_with(
+            &self.primary_header,
+            protected_header,
+            digest_table,
+            dest,
+            progress,
+        )
     }
 
     /// Like [`Self::verify`], but against headers obtained without the image
     /// file itself (e.g. a manifest fetched from a registry).
     pub fn verify_with<F: Fn(usize, Option<bool>)>(
+        primary_header: &PrimaryHeader,
         protected_header: &ProtectedHeader,
         digest_table: &DigestTable,
         dest: impl AsRef<Path>,
@@ -1470,8 +1477,14 @@ impl ImageHandle {
         for (i, entry) in digest_table.digest_table.iter().enumerate() {
             progress(i, None);
 
+            // The digest of a trailing partial block only covers the bytes up
+            // to the end of the image's disk
+            let remaining = primary_header.size.saturating_sub(entry.block_offset);
+            let len = remaining.min(block.len() as u64) as usize;
+            let block = &mut block[..len];
+
             dest.seek(SeekFrom::Start(entry.block_offset))?;
-            let hash: [u8; 32] = match dest.read_exact(&mut block) {
+            let hash: [u8; 32] = match dest.read_exact(block) {
                 Ok(_) => Sha256::new().chain_update(&block).finalize().into(),
                 Err(_) => [0u8; 32],
             };
@@ -2158,6 +2171,46 @@ mod tests {
             all_verified.get(),
             "all blocks must verify after a fresh write"
         );
+        Ok(())
+    }
+
+    /// The size of a disk needn't be a multiple of the block size ("16G"
+    /// isn't), which leaves its last block short.
+    #[test]
+    fn verify_trailing_partial_block() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+        let blocks = vec![vec![0xAAu8; 4096], vec![0xBBu8; 1000]];
+        build_synthetic_image(&img_path, &blocks, 4096, None, None)?;
+
+        let mut handle = ImageHandle::open(&img_path)?;
+        handle.load(None)?;
+        handle.write(&dest_path, |_, _| {})?;
+
+        let mismatches = || -> Result<Vec<usize>> {
+            let found = std::cell::RefCell::new(vec![]);
+            handle.verify(&dest_path, |i, matched| {
+                if matched == Some(false) {
+                    found.borrow_mut().push(i);
+                }
+            })?;
+            Ok(found.into_inner())
+        };
+        assert!(mismatches()?.is_empty());
+
+        // What a larger disk holds past the end of the image doesn't matter
+        let mut disk = blocks.concat();
+        disk.extend([0xCC; 5000]);
+        std::fs::write(&dest_path, &disk)?;
+        assert!(mismatches()?.is_empty());
+
+        // The short block is still checked, and has to be there
+        disk[4096 + 999] ^= 0xFF;
+        std::fs::write(&dest_path, &disk)?;
+        assert_eq!(mismatches()?, [1]);
+        std::fs::write(&dest_path, &blocks[0])?;
+        assert_eq!(mismatches()?, [1]);
         Ok(())
     }
 
