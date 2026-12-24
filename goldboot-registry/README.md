@@ -54,8 +54,9 @@ Requirements on the registry host:
   that use Ansible steps.
 
 Build state lives under `<data-dir>/.build/`: working disks with their UEFI
-variable stores and SSH keys (kept between builds of the same image so they
-can resume from a checkpoint) and downloaded install media. A build resumes
+variable stores and SSH keys (kept after a successful build only if they have a
+checkpoint the next build of the image can resume from) and downloaded install
+media. A build resumes
 its VM from the last checkpoint only while the image's configuration is
 unchanged; otherwise it starts over. Deleting it is always safe when no build
 is running.

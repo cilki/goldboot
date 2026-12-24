@@ -349,7 +349,7 @@ impl Builder {
                 .map(|state| Qcow3::open(&state.qcow))
                 .collect::<Result<Vec<_>>>()?;
             alloy::merge_qcows(&sources, &alloy_path, &goldboot_efi_path, arch)?;
-            self.qcow_path = alloy_path;
+            self.qcow_path = alloy_path.clone();
         }
 
         // Re-open qcow to pick up any new snapshots written during the build
@@ -399,6 +399,17 @@ impl Builder {
             |bytes, total| session.add_converted(bytes, total),
         )?;
 
+        // The image has everything now, and only a checkpoint gives the next
+        // build a use for the working disks
+        self.qcow = None;
+        let discarded = states
+            .iter()
+            .try_for_each(ElementState::discard_unless_checkpointed)
+            .and_then(|_| remove_if_exists(&alloy_path));
+        if let Err(e) = discarded {
+            warn!("Failed to delete the build's working disks: {e:#}");
+        }
+
         info!(duration = ?start_time.elapsed(), "Build completed");
 
         Ok(())
@@ -439,6 +450,14 @@ impl ElementState {
             ssh_dir: qcow.with_extension("ssh"),
             qcow,
         }
+    }
+
+    /// Delete the element's state unless it has a checkpoint to resume from.
+    fn discard_unless_checkpointed(&self) -> Result<()> {
+        if Qcow3::open(&self.qcow)?.snapshots.is_empty() {
+            self.discard()?;
+        }
+        Ok(())
     }
 
     /// Delete the element's state so it's built from scratch.
@@ -519,5 +538,32 @@ mod tests {
             alloy_qcow_path(work_dir, "alpine"),
             Path::new("/data/.build/qcow/alpine.alloy.qcow2")
         );
+    }
+
+    #[test]
+    fn only_checkpointed_state_is_kept() -> Result<()> {
+        let work_dir = tempfile::tempdir()?;
+        std::fs::create_dir(work_dir.path().join("qcow"))?;
+        let state = ElementState::new(work_dir.path(), "alpine", 0);
+        let create = || -> Result<()> {
+            Qcow3::create(&state.qcow, 1 << 20)?;
+            std::fs::write(&state.config, "config")?;
+            Ok(())
+        };
+
+        create()?;
+        let status = std::process::Command::new("qemu-img")
+            .args(["snapshot", "-c", "install"])
+            .arg(&state.qcow)
+            .status()?;
+        assert!(status.success());
+        state.discard_unless_checkpointed()?;
+        assert!(state.qcow.exists() && state.config.exists());
+
+        state.discard()?;
+        create()?;
+        state.discard_unless_checkpointed()?;
+        assert!(!state.qcow.exists() && !state.config.exists());
+        Ok(())
     }
 }
