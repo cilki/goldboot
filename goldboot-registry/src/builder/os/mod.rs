@@ -37,7 +37,6 @@ pub trait OsTrait: BuildImage + Prompt + Send + Sync {
     /// The name of the image the element is built into (its `name`)
     fn os_image_name(&self) -> &str;
     fn os_set_image_name(&mut self, name: String);
-    fn os_architectures(&self) -> &'static [ImageArch];
     fn os_alloy(&self) -> bool {
         false
     }

@@ -13,6 +13,5 @@ proc-macro = true
 
 [dependencies]
 darling = "0.24.1"
-proc-macro2 = "1.0"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full"] }

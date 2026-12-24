@@ -2760,7 +2760,6 @@ name = "goldboot-macros"
 version = "0.0.3"
 dependencies = [
  "darling 0.24.1",
- "proc-macro2",
  "quote",
  "syn 3.0.10",
 ]

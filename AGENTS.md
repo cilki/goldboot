@@ -78,8 +78,9 @@ a secret alone doesn't discard checkpoints.
    locale, timezone, ntp, packages, unix_users, iso, size, arch). The root
    password is that of the `root` entry of `UnixUsers`, which validation
    requires; create accounts from `UnixUsers::others()`.
-   Give it `cpus: Cpus` and `memory: Memory` (`options::vm`) for the size of
-   its build VM; the registry reduces them to what its machine can spare
+   `#[Os]` also reads `minimum_size: MinimumSize`, the size of its disk, and
+   `cpus: Cpus` and `memory: Memory` (`options::vm`), the size of its build
+   VM; the registry reduces them to what its machine can spare
    (`builder::resources`).
    Configs are read and written with `roniker::ron_options()`, the
    extensions `goldboot lsp` checks against, so a newtype is written as its

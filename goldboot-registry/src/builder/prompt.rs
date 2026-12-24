@@ -40,6 +40,16 @@ pub trait Prompt {
     }
 }
 
+/// An option that isn't set by default is left out without asking.
+impl<T: Prompt> Prompt for Option<T> {
+    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
+        match self {
+            Some(value) => value.prompt(prompter),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Ask the user to pick one of `items`, labelled by their `Display` form.
 pub fn select_from<T: ToString + Copy>(
     prompter: &mut dyn Prompter,
