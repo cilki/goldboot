@@ -38,6 +38,14 @@ const USER_AGENT: &str = concat!("goldboot/", env!("CARGO_PKG_VERSION"));
 /// Where the registry listens unless told otherwise.
 pub const DEFAULT_REGISTRY: &str = "http://127.0.0.1:3000";
 
+/// How long the registry may take to answer a request, and then to send the
+/// next part of its response. A download may take any time as long as it moves.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an upload (an image, install media, a build's context) may take as
+/// a whole. `TIMEOUT` would cut it off, since the answer only comes after it.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 12);
+
 /// A screenshot of a build's VM.
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -120,6 +128,14 @@ fn build_tls_config() -> Result<ClientConfig> {
 
 impl Client {
     pub fn new(address: &str, auth: Option<(String, String)>) -> Result<Self> {
+        Self::with_timeout(address, auth, TIMEOUT)
+    }
+
+    fn with_timeout(
+        address: &str,
+        auth: Option<(String, String)>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let base = registry_root(address)?;
         if base.scheme() == "http" && auth.is_some() {
             warn!(
@@ -132,7 +148,7 @@ impl Client {
 
         let http = ClientBuilder::new()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(60))
+            .timeout(timeout)
             .pool_idle_timeout(Some(Duration::from_secs(30)))
             .use_preconfigured_tls(tls)
             .build()
@@ -142,7 +158,8 @@ impl Client {
     }
 
     /// A request for `path` under the API root, carrying Basic Auth if
-    /// credentials are configured.
+    /// credentials are configured. A timeout set on it covers reading the
+    /// whole response, unlike the client's own.
     fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let rb = self.http.request(method, self.base.join(path)?);
         Ok(match &self.auth {
@@ -178,9 +195,7 @@ impl Client {
         check(rb.send()?)
     }
 
-    /// PUT `len` bytes read from `body`. Uploads (images, install media) run
-    /// to many gigabytes, so they get far longer than the client's default
-    /// timeout, which would cut them off after a minute.
+    /// PUT `len` bytes read from `body`.
     fn put_sized(
         &self,
         path: &str,
@@ -190,7 +205,7 @@ impl Client {
         check(
             self.request(Method::PUT, path)?
                 .body(reqwest::blocking::Body::sized(body, len))
-                .timeout(Duration::from_secs(60 * 60 * 12))
+                .timeout(UPLOAD_TIMEOUT)
                 .send()?,
         )
     }
@@ -226,11 +241,7 @@ impl Client {
     /// Open a streaming response over the cluster region. The returned
     /// `Response` implements `Read`.
     pub fn stream_clusters(&self, name: &str, tag: &str) -> Result<Response> {
-        check(
-            self.request(Method::GET, &format!("images/{name}/tags/{tag}/clusters"))?
-                .timeout(Duration::from_secs(60 * 30))
-                .send()?,
-        )
+        self.get(&format!("images/{name}/tags/{tag}/clusters"))
     }
 
     /// Fetch the PNG of an image's build VM's final screen, or `None` if the
@@ -365,6 +376,7 @@ impl Client {
             .request(Method::POST, &format!("builds?{}", query.finish()))?
             .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
             .body(context)
+            .timeout(UPLOAD_TIMEOUT)
             .send()?;
         Ok(check(resp)?.json::<BuildListResponse>()?.builds)
     }
@@ -554,11 +566,7 @@ impl Client {
 
     /// Download an image to a `.gb` file at `dest`, as the registry stores it.
     pub fn pull_to_file(&self, name: &str, tag: &str, dest: &std::path::Path) -> Result<()> {
-        let mut resp = check(
-            self.request(Method::GET, &format!("images/{name}/tags/{tag}"))?
-                .timeout(Duration::from_secs(60 * 30))
-                .send()?,
-        )?;
+        let mut resp = self.get(&format!("images/{name}/tags/{tag}"))?;
         std::io::copy(&mut resp, &mut File::create(dest)?)?;
 
         ImageHandle::open(dest)?;
@@ -590,6 +598,76 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Instant,
+    };
+
+    /// A client that waits half a second for a registry which answers its one
+    /// request with `respond`, once it has read the request's headers.
+    fn client_of(respond: impl FnOnce(BufReader<TcpStream>) + Send + 'static) -> Result<Client> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            let mut request = BufReader::new(listener.accept().unwrap().0);
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            respond(request);
+        });
+        Client::with_timeout(&address, None, Duration::from_millis(500))
+    }
+
+    #[test]
+    fn downloads_only_time_out_when_they_stall() -> Result<()> {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+
+        // Twice the timeout, but never silent for long
+        let client = client_of(move |request| {
+            let mut stream = request.into_inner();
+            stream.write_all(head).unwrap();
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                stream.write_all(b"x").unwrap();
+            }
+        })?;
+        let mut body = Vec::new();
+        client
+            .stream_clusters("img", "v1")?
+            .read_to_end(&mut body)?;
+        assert_eq!(body, b"xxxxxxxxxx");
+
+        let client = client_of(move |request| {
+            let mut stream = request.into_inner();
+            stream.write_all(head).unwrap();
+            stream.write_all(b"x").unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+        })?;
+        let start = Instant::now();
+        let mut stalled = client.stream_clusters("img", "v1")?;
+        assert!(stalled.read_to_end(&mut Vec::new()).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_context_may_take_longer_to_upload_than_the_timeout() -> Result<()> {
+        let context = vec![0u8; 4096];
+        let len = context.len();
+        let client = client_of(move |mut request| {
+            std::thread::sleep(Duration::from_secs(1));
+            request.read_exact(&mut vec![0; len]).unwrap();
+            request
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"builds\":[]}")
+                .unwrap();
+        })?;
+        let builds = client.start_build(None, None, false, false, None, context)?;
+        assert!(builds.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn registry_root_defaults_to_https() {
