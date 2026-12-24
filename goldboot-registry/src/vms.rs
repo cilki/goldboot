@@ -210,30 +210,17 @@ impl TestVm {
 /// The raw disks images are expanded into, shared by the VMs booting them.
 struct BaseCache {
     dir: PathBuf,
-    /// Number of VMs using (or preparing) each disk, which keeps it from
-    /// being pruned
-    users: Mutex<HashMap<PathBuf, usize>>,
-    /// Held while a disk is expanded, so that VMs of the same image wait for
-    /// one copy instead of each writing their own
-    locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// A lock for each disk, held while the disk is expanded, so that VMs of
+    /// the same image wait for one copy instead of each writing their own.
+    /// Every VM using (or preparing) a disk has a reference to its lock,
+    /// which keeps the disk from being pruned.
+    disks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
 /// A VM's claim on a cached disk.
-struct BaseLease<'a> {
-    cache: &'a BaseCache,
+struct BaseLease {
     path: PathBuf,
-}
-
-impl Drop for BaseLease<'_> {
-    fn drop(&mut self) {
-        let mut users = self.cache.users.lock().unwrap();
-        if let Some(count) = users.get_mut(&self.path) {
-            *count -= 1;
-            if *count == 0 {
-                users.remove(&self.path);
-            }
-        }
-    }
+    _lock: Arc<Mutex<()>>,
 }
 
 impl BaseCache {
@@ -252,18 +239,20 @@ impl BaseCache {
         name: &str,
         tag: &str,
         progress: impl Fn(u8),
-    ) -> Result<BaseLease<'_>> {
+    ) -> Result<BaseLease> {
         let path = self.path(name, tag, &image.id);
-        *self.users.lock().unwrap().entry(path.clone()).or_default() += 1;
-        let lease = BaseLease { cache: self, path };
-
         let lock = self
-            .locks
+            .disks
             .lock()
             .unwrap()
-            .entry(lease.path.clone())
+            .entry(path.clone())
             .or_default()
             .clone();
+        let lease = BaseLease {
+            path,
+            _lock: lock.clone(),
+        };
+
         let _expanding = lock.lock().unwrap();
         if lease.path.exists() {
             return Ok(lease);
@@ -309,7 +298,8 @@ impl BaseCache {
     /// is using, along with leftovers of interrupted expansions.
     fn prune(&self, wanted: &HashSet<PathBuf>) -> Result<()> {
         // Held throughout, so no VM can claim a disk while it's deleted
-        let users = self.users.lock().unwrap();
+        let mut disks = self.disks.lock().unwrap();
+        disks.retain(|_, lock| Arc::strong_count(lock) > 1);
         for name_entry in std::fs::read_dir(&self.dir)? {
             let name_dir = name_entry?.path();
             if !name_dir.is_dir() {
@@ -321,7 +311,7 @@ impl BaseCache {
                     Some("partial") => path.with_extension(""),
                     _ => path.clone(),
                 };
-                if users.contains_key(&disk) || (disk == path && wanted.contains(&path)) {
+                if disks.contains_key(&disk) || (disk == path && wanted.contains(&path)) {
                     continue;
                 }
                 info!(path = %path.display(), "Deleting cached test VM disk");
@@ -399,8 +389,7 @@ impl VmManager {
             run_dir,
             bases: BaseCache {
                 dir: base_dir,
-                users: Mutex::new(HashMap::new()),
-                locks: Mutex::new(HashMap::new()),
+                disks: Mutex::new(HashMap::new()),
             },
             storage,
             config,
