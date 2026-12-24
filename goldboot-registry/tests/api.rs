@@ -27,11 +27,14 @@ fn start_registry() -> Result<(TempDir, tokio::runtime::Runtime, Client)> {
 /// Start a registry and return a client for it along with its base URL.
 fn start_registry_with_url() -> Result<(TempDir, tokio::runtime::Runtime, Client, String)> {
     // Per-build logs are collected by a tracing layer, which the binary
-    // installs at startup
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-    let _ = tracing_subscriber::registry()
-        .with(goldboot_registry::builds::BuildLogLayer)
-        .try_init();
+    // installs at startup. `try_init` would also forward `log` records to it,
+    // and tests that log their first ones at the same time wait for each other
+    // with `thread::park`. That can swallow the wakeup reqwest is about to
+    // park for, and creating a client then never returns.
+    use tracing_subscriber::layer::SubscriberExt;
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(goldboot_registry::builds::BuildLogLayer),
+    );
 
     let dir = TempDir::new()?;
     let port = portpicker::pick_unused_port().expect("free tcp port");
