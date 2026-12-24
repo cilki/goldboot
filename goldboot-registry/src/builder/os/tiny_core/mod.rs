@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
@@ -13,12 +13,12 @@ use crate::{
             hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
             packages::Packages, unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{OsCategory, QemuBuilder},
     },
     enter, key, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, install_from_live_system};
 use crate::builder::prompt::{Prompt, Prompter, select_from};
 
 /// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images: a frugal
@@ -120,47 +120,18 @@ impl BuildImage for TinyCore {
             enter!("sudo -s"),
         ])?;
 
-        qemu.start_agent()?;
-        let mut agent = qemu.agent()?;
-
-        let users: Vec<String> = self
-            .users
-            .others()
-            .map(|u| {
-                format!(
-                    "{}:{}:{}",
-                    u.username,
-                    u.password.expose(),
-                    u8::from(u.sudo)
-                )
-            })
-            .collect();
-        let packages = self
-            .packages
-            .as_ref()
-            .map(|p| p.0.join(" "))
-            .unwrap_or_default();
         let gui = match self.edition {
             TinyCoreEdition::CorePure64 => "0",
             TinyCoreEdition::TinyCorePure64 => "1",
         };
-        agent
-            .upload_run(
-                include_bytes!("install.sh"),
-                vec![
-                    ("GB_HOSTNAME", &self.hostname.0),
-                    ("GB_ROOT_PASSWORD", self.users.root_password()),
-                    ("GB_GUI", gui),
-                    ("GB_PACKAGES", &packages),
-                    ("GB_USERS", &users.join("\n")),
-                ],
-            )
-            .context("Installation failed")?;
-
-        // The install ran from the live system, whose free space isn't the
-        // image's
-        qemu.shutdown_live(agent, "poweroff")?;
-        Ok(BuildOutput::default())
+        install_from_live_system(
+            qemu,
+            include_bytes!("install.sh"),
+            &self.hostname,
+            &self.users,
+            self.packages.as_ref().map_or(&[], |p| &p.0),
+            &[("GB_GUI", gui)],
+        )
     }
 }
 

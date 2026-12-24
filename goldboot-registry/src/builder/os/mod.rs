@@ -1,7 +1,9 @@
 use crate::builder::Builder;
+use crate::builder::options::{hostname::Hostname, unix_users::UnixUsers};
 use crate::builder::prompt::Prompt;
+use crate::builder::qemu::{GuestConnection, QemuProcess};
 use crate::builder::steps::{PostStep, PreStep};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use goldboot_image::ImageArch;
 use serde::{Serialize, ser::Serializer};
 
@@ -30,6 +32,43 @@ pub struct BuildOutput {
 pub trait BuildImage {
     /// Build an image.
     fn build(&self, builder: &Builder) -> Result<BuildOutput>;
+}
+
+/// Finish the build of an OS whose `install.sh` installs it from the live
+/// system: start the agent from the root shell on the screen, run the script,
+/// and shut down. Besides `env`, the script is given:
+///
+/// - `GB_HOSTNAME`
+/// - `GB_ROOT_PASSWORD`
+/// - `GB_USERS`: the users to create, as [`UnixUsers::script_lines`]
+/// - `GB_PACKAGES`: the packages to install, space separated
+fn install_from_live_system(
+    mut qemu: QemuProcess,
+    script: &[u8],
+    hostname: &Hostname,
+    users: &UnixUsers,
+    packages: &[String],
+    env: &[(&str, &str)],
+) -> Result<BuildOutput> {
+    qemu.start_agent()?;
+    let mut agent = qemu.agent()?;
+
+    let user_lines = users.script_lines();
+    let packages = packages.join(" ");
+    let mut vars = vec![
+        ("GB_HOSTNAME", hostname.0.as_str()),
+        ("GB_ROOT_PASSWORD", users.root_password()),
+        ("GB_USERS", &user_lines),
+        ("GB_PACKAGES", &packages),
+    ];
+    vars.extend_from_slice(env);
+    agent
+        .upload_run(script, vars)
+        .context("Installation failed")?;
+
+    // The free space is the live system's, not the image's
+    qemu.shutdown_live(agent, "poweroff")?;
+    Ok(BuildOutput::default())
 }
 
 /// Combined trait for OS types that can be used as image elements.

@@ -50,6 +50,22 @@ impl UnixUsers {
         self.0.iter().filter(|user| user.username != ROOT)
     }
 
+    /// The accounts to create as install scripts read them: one per line as
+    /// `name:password:sudo`, where sudo is 0 or 1.
+    pub fn script_lines(&self) -> String {
+        self.others()
+            .map(|u| {
+                format!(
+                    "{}:{}:{}",
+                    u.username,
+                    u.password.expose(),
+                    u8::from(u.sudo)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Every password, in the order the users are listed (and serialized).
     pub fn secrets(&self) -> Vec<&str> {
         self.0
@@ -127,6 +143,7 @@ mod tests {
             r#"[
                 (username: "alice", password: Plaintext("pw"), sudo: true),
                 (username: "root", password: Plaintext("toor"), sudo: false),
+                (username: "bob", password: Plaintext("pw2")),
             ]"#,
         )?;
         assert!(users.validate().is_ok());
@@ -136,9 +153,10 @@ mod tests {
                 .others()
                 .map(|u| u.username.as_str())
                 .collect::<Vec<_>>(),
-            ["alice"]
+            ["alice", "bob"]
         );
-        assert_eq!(users.secrets(), ["pw", "toor"]);
+        assert_eq!(users.script_lines(), "alice:pw:1\nbob:pw2:0");
+        assert_eq!(users.secrets(), ["pw", "toor", "pw2"]);
         Ok(())
     }
 

@@ -100,7 +100,9 @@ a secret alone doesn't discard checkpoints.
    `tee`, to the device `qemu::serial_tty(arch)` names); fall back to
    `wait_text_ocr!`, which OCRs the screen and is much more compute intensive.
    Either way, use `run(...)`, which fails the build on a nonzero exit;
-   `exec(...)` only returns the exit code.
+   `exec(...)` only returns the exit code. An OS installed by an `install.sh`
+   run in its live system (e.g. `tiny_core`) ends its `build()` with
+   `install_from_live_system(...)`, called once a root shell is on the screen.
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the

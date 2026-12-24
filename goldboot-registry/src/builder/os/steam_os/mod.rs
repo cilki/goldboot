@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use validator::Validate;
@@ -11,12 +11,12 @@ use crate::{
             hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
             pacman::Pacman, unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{OsCategory, QemuBuilder},
     },
     enter, key, wait, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, install_from_live_system};
 
 fn default_iso() -> Iso {
     Iso {
@@ -101,41 +101,13 @@ impl BuildImage for SteamOs {
             enter!("sudo -i"),
             wait!(5),
         ])?;
-        qemu.start_agent()?;
-        let mut agent = qemu.agent()?;
-
-        let users: Vec<String> = self
-            .users
-            .others()
-            .map(|u| {
-                format!(
-                    "{}:{}:{}",
-                    u.username,
-                    u.password.expose(),
-                    u8::from(u.sudo)
-                )
-            })
-            .collect();
-        let packages = self
-            .packages
-            .as_ref()
-            .map(|p| p.0.join(" "))
-            .unwrap_or_default();
-        agent
-            .upload_run(
-                include_bytes!("install.sh"),
-                vec![
-                    ("GB_HOSTNAME", &self.hostname.0),
-                    ("GB_ROOT_PASSWORD", self.users.root_password()),
-                    ("GB_USERS", &users.join("\n")),
-                    ("GB_PACKAGES", &packages),
-                ],
-            )
-            .context("Installation failed")?;
-
-        // The install ran from the recovery system, whose free space isn't
-        // the image's
-        qemu.shutdown_live(agent, "poweroff")?;
-        Ok(BuildOutput::default())
+        install_from_live_system(
+            qemu,
+            include_bytes!("install.sh"),
+            &self.hostname,
+            &self.users,
+            self.packages.as_ref().map_or(&[], |p| &p.0),
+            &[],
+        )
     }
 }

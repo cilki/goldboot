@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::{Display, EnumIter, IntoEnumIterator};
@@ -14,12 +14,12 @@ use crate::{
             minimum_size::MinimumSize, ntp::Ntp, packages::Packages, timezone::Timezone,
             unix_users::UnixUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder},
+        qemu::{OsCategory, QemuBuilder},
     },
     enter, key, wait, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, install_from_live_system};
 use crate::builder::prompt::{Prompt, Prompter, select_from};
 
 /// Pop!\_OS is a Linux distribution developed by System76, based on Ubuntu.
@@ -155,49 +155,22 @@ impl BuildImage for PopOs {
             enter!("sudo -i"),
             wait_text_ocr!("root@pop-os"),
         ])?;
-        qemu.start_agent()?;
-        let mut agent = qemu.agent()?;
-
-        let users: Vec<String> = self
-            .users
-            .others()
-            .map(|u| {
-                format!(
-                    "{}:{}:{}",
-                    u.username,
-                    u.password.expose(),
-                    u8::from(u.sudo)
-                )
-            })
-            .collect();
-        let packages = self
-            .packages
-            .as_ref()
-            .map(|p| p.0.join(" "))
-            .unwrap_or_default();
         let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
-        agent
-            .upload_run(
-                include_bytes!("install.sh"),
-                vec![
-                    ("GB_HOSTNAME", &self.hostname.0),
-                    ("GB_KEYBOARD", &self.locale.keyboard),
-                    ("GB_LANG", &lang),
-                    ("GB_TIMEZONE", &self.timezone.0),
-                    ("GB_USERNAME", &self.user.username),
-                    ("GB_PASSWORD", &self.user.password),
-                    ("GB_ROOT_PASSWORD", self.users.root_password()),
-                    ("GB_USERS", &users.join("\n")),
-                    ("GB_PACKAGES", &packages),
-                    ("GB_NTP", &self.ntp.0.to_string()),
-                ],
-            )
-            .context("Installation failed")?;
-
-        // The install ran from the live session, whose free space isn't the
-        // image's
-        qemu.shutdown_live(agent, "poweroff")?;
-        Ok(BuildOutput::default())
+        install_from_live_system(
+            qemu,
+            include_bytes!("install.sh"),
+            &self.hostname,
+            &self.users,
+            self.packages.as_ref().map_or(&[], |p| &p.0),
+            &[
+                ("GB_KEYBOARD", &self.locale.keyboard),
+                ("GB_LANG", &lang),
+                ("GB_TIMEZONE", &self.timezone.0),
+                ("GB_USERNAME", &self.user.username),
+                ("GB_PASSWORD", &self.user.password),
+                ("GB_NTP", &self.ntp.0.to_string()),
+            ],
+        )
     }
 }
 
