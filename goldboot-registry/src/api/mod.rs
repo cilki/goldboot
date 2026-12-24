@@ -14,6 +14,7 @@ use goldboot::registry::protocol::ErrorResponse;
 use tracing::warn;
 
 /// An error status with a message the client can show.
+#[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
 
 impl ApiError {

@@ -6,6 +6,7 @@
 
 use crate::builder::ovmf::Firmware;
 use crate::{
+    api::ApiError,
     builder::{
         BuildOptions, Builder, config,
         session::BuildSession,
@@ -67,25 +68,6 @@ pub struct BuildRequest {
     /// Path of the config in the context; defaults to `goldboot.ron` at the
     /// top of it
     pub config: Option<String>,
-}
-
-/// Why a build could not be started.
-#[derive(Debug)]
-pub enum StartError {
-    /// The request or the uploaded context is invalid.
-    Invalid(String),
-    /// An image with the same name is already being built.
-    Conflict(String),
-    Internal(anyhow::Error),
-}
-
-impl std::fmt::Display for StartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StartError::Invalid(message) | StartError::Conflict(message) => write!(f, "{message}"),
-            StartError::Internal(e) => write!(f, "{e:#}"),
-        }
-    }
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -278,7 +260,7 @@ impl BuildManager {
         self: &Arc<Self>,
         id: String,
         request: BuildRequest,
-    ) -> std::result::Result<Vec<Arc<Build>>, StartError> {
+    ) -> Result<Vec<Arc<Build>>, ApiError> {
         let mut context_dirs = vec![self.context_dir(&id)];
         let result = self.start_in(id, request, &mut context_dirs);
         if result.is_err() {
@@ -296,8 +278,8 @@ impl BuildManager {
         id: String,
         request: BuildRequest,
         context_dirs: &mut Vec<PathBuf>,
-    ) -> std::result::Result<Vec<Arc<Build>>, StartError> {
-        let invalid = |message: String| StartError::Invalid(message);
+    ) -> Result<Vec<Arc<Build>>, ApiError> {
+        let invalid = |message: String| ApiError::bad_request(message);
         let uploaded = context_dirs[0].clone();
 
         let config_file = PathBuf::from(request.config.as_deref().unwrap_or(CONFIG_FILE_NAME));
@@ -356,8 +338,7 @@ impl BuildManager {
                     let context_dir = self.context_dir(&id);
                     context_dirs.push(context_dir.clone());
                     copy_dir(&uploaded, &context_dir)
-                        .with_context(|| format!("copy the build context for '{}'", image.name))
-                        .map_err(StartError::Internal)?;
+                        .with_context(|| format!("copy the build context for '{}'", image.name))?;
                     id
                 }
             };
@@ -387,7 +368,7 @@ impl BuildManager {
                     .iter()
                     .find(|b| b.name == build.name && b.session.state().is_active())
                 {
-                    return Err(StartError::Conflict(format!(
+                    return Err(ApiError::conflict(format!(
                         "image '{}' is already being built by build {}",
                         build.name, active.id
                     )));
@@ -597,6 +578,7 @@ impl<S: Subscriber> Layer<S> for BuildLogLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use std::time::{Duration, Instant};
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -678,8 +660,8 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());
         let start = |id: &str, request: BuildRequest| match manager.start(id.into(), request) {
-            Err(StartError::Invalid(message)) => message,
-            Err(e) => panic!("expected an invalid context, got {e}"),
+            Err(ApiError(StatusCode::BAD_REQUEST, message)) => message,
+            Err(e) => panic!("expected an invalid context, got {e:?}"),
             Ok(_) => panic!("expected an invalid context, but builds started"),
         };
 
@@ -750,10 +732,7 @@ mod tests {
         let manager = manager(data_dir.path());
 
         write_context(&manager, "a", "goldboot.ron", &unbuildable("image"));
-        let builds = manager
-            .start("a".into(), BuildRequest::default())
-            .map_err(|e| e.to_string())
-            .unwrap();
+        let builds = manager.start("a".into(), BuildRequest::default()).unwrap();
         let [build] = builds.as_slice() else {
             panic!("expected one build, got {}", builds.len());
         };
@@ -772,7 +751,7 @@ mod tests {
         write_context(&manager, "b", "goldboot.ron", "NotAnOs()");
         assert!(matches!(
             manager.start("b".into(), BuildRequest::default()),
-            Err(StartError::Invalid(_))
+            Err(ApiError(StatusCode::BAD_REQUEST, _))
         ));
     }
 
@@ -794,7 +773,6 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .map_err(|e| e.to_string())
                 .unwrap()
         };
 
@@ -836,9 +814,7 @@ mod tests {
             )
         };
 
-        let builds = start("a", "hosts/one/image.ron")
-            .map_err(|e| e.to_string())
-            .unwrap();
+        let builds = start("a", "hosts/one/image.ron").unwrap();
         assert_eq!(builds[0].name, "image");
         wait_until_finished(&builds[0]);
         assert!(!manager.context_dir("a").exists());
@@ -850,8 +826,10 @@ mod tests {
             ("e", "", "doesn't stay"),
         ] {
             match start(id, config) {
-                Err(StartError::Invalid(error)) => assert!(error.contains(message), "{error}"),
-                Err(e) => panic!("expected an invalid context, got {e}"),
+                Err(ApiError(StatusCode::BAD_REQUEST, error)) => {
+                    assert!(error.contains(message), "{error}")
+                }
+                Err(e) => panic!("expected an invalid context, got {e:?}"),
                 Ok(_) => panic!("expected an invalid context, but builds started"),
             }
             assert!(!manager.context_dir(id).exists());

@@ -7,7 +7,7 @@ use crate::{
         qemu,
         session::{HoldRequest, VmHandle},
     },
-    builds::{Build, BuildManager, BuildRequest, StartError},
+    builds::{Build, BuildManager, BuildRequest},
 };
 use axum::{
     Json, Router,
@@ -92,22 +92,16 @@ pub async fn create(
             )));
         }
 
-        manager
-            .start(
-                id,
-                BuildRequest {
-                    name: params.name,
-                    tag: params.tag,
-                    hold: params.hold,
-                    clean: params.clean,
-                    config: params.config,
-                },
-            )
-            .map_err(|e| match e {
-                StartError::Invalid(message) => ApiError::bad_request(message),
-                StartError::Conflict(message) => ApiError::conflict(message),
-                StartError::Internal(e) => e.into(),
-            })
+        manager.start(
+            id,
+            BuildRequest {
+                name: params.name,
+                tag: params.tag,
+                hold: params.hold,
+                clean: params.clean,
+                config: params.config,
+            },
+        )
     })
     .await?;
 

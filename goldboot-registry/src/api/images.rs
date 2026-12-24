@@ -48,7 +48,11 @@ pub async fn list(storage: Extension<Arc<Storage>>) -> Result<Json<ImageListResp
 }
 
 /// The path of an image in the library, or why there's none.
-fn existing_image(storage: &Storage, name: &str, tag: &str) -> Result<PathBuf, ApiError> {
+pub(crate) fn existing_image(
+    storage: &Storage,
+    name: &str,
+    tag: &str,
+) -> Result<PathBuf, ApiError> {
     let path = storage
         .image_path(name, tag)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;

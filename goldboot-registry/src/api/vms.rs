@@ -4,7 +4,7 @@
 use super::{ApiError, blocking};
 use crate::{
     display,
-    vms::{StartError, TestVm, VmManager},
+    vms::{TestVm, VmManager},
 };
 use axum::{
     Json, Router,
@@ -43,16 +43,7 @@ pub async fn create(
     Json(request): Json<StartTestVmRequest>,
 ) -> Result<(StatusCode, Json<TestVmStatus>), ApiError> {
     let manager = manager.0.clone();
-    let vm = blocking(move || {
-        manager
-            .start(&request.name, &request.tag)
-            .map_err(|e| match e {
-                StartError::NotFound(message) => ApiError::not_found(message),
-                StartError::Invalid(message) => ApiError::bad_request(message),
-                StartError::Internal(e) => e.into(),
-            })
-    })
-    .await?;
+    let vm = blocking(move || manager.start(&request.name, &request.tag)).await?;
 
     info!(event = "vm.start", vm = %vm.id, image = %vm.name, tag = %vm.tag);
     Ok((StatusCode::CREATED, Json(vm.status())))

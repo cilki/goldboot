@@ -8,6 +8,7 @@
 //! cached disk is deleted once its image is no longer in the library.
 
 use crate::{
+    api::{ApiError, images::existing_image},
     builder::{
         find_open_port,
         ovmf::{self, Firmware},
@@ -52,27 +53,6 @@ pub struct TestVmConfig {
     /// UEFI firmware to use instead of what the system provides, by
     /// architecture
     pub firmware: Vec<(ImageArch, Firmware)>,
-}
-
-/// Why a VM could not be started.
-#[derive(Debug)]
-pub enum StartError {
-    /// There's no such image in the library.
-    NotFound(String),
-    /// The image can't be booted.
-    Invalid(String),
-    Internal(anyhow::Error),
-}
-
-impl std::fmt::Display for StartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StartError::NotFound(message) | StartError::Invalid(message) => {
-                write!(f, "{message}")
-            }
-            StartError::Internal(e) => write!(f, "{e:#}"),
-        }
-    }
 }
 
 /// How to reach a running VM from the registry host.
@@ -436,29 +416,16 @@ impl VmManager {
 
     /// Boot the given image from the library. Returns once the VM's thread
     /// is running; the VM itself starts once its disk is ready.
-    pub fn start(
-        self: &Arc<Self>,
-        name: &str,
-        tag: &str,
-    ) -> std::result::Result<Arc<TestVm>, StartError> {
-        let path = self
-            .storage
-            .image_path(name, tag)
-            .map_err(|e| StartError::Invalid(format!("{e:#}")))?;
-        if !path.exists() {
-            return Err(StartError::NotFound(format!(
-                "no image {name}:{tag} in the registry"
-            )));
-        }
+    pub fn start(self: &Arc<Self>, name: &str, tag: &str) -> Result<Arc<TestVm>, ApiError> {
+        let path = existing_image(&self.storage, name, tag)?;
         let image = ImageHandle::open(&path)
-            .map_err(|e| StartError::Invalid(format!("unreadable image: {e:#}")))?;
+            .map_err(|e| ApiError::bad_request(format!("unreadable image: {e:#}")))?;
         if image.primary_header.encryption_type != HeaderEncryptionType::None {
-            return Err(StartError::Invalid(
-                "encrypted images are not yet supported by the registry".into(),
+            return Err(ApiError::bad_request(
+                "encrypted images are not yet supported by the registry",
             ));
         }
-        let firmware = ovmf::resolve(image.primary_header.arch, &self.config.firmware)
-            .map_err(StartError::Internal)?;
+        let firmware = ovmf::resolve(image.primary_header.arch, &self.config.firmware)?;
 
         let vm = Arc::new(TestVm::new(
             BuildManager::new_id(),
@@ -476,8 +443,7 @@ impl VmManager {
         let thread_vm = vm.clone();
         std::thread::Builder::new()
             .name(format!("vm-{}", vm.id))
-            .spawn(move || manager.run(thread_vm, path, firmware))
-            .map_err(|e| StartError::Internal(e.into()))?;
+            .spawn(move || manager.run(thread_vm, path, firmware))?;
         Ok(vm)
     }
 
@@ -600,6 +566,7 @@ impl VmManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use goldboot_image::test_support::build_synthetic_image;
 
     fn manager(data_dir: &Path) -> Arc<VmManager> {
@@ -683,11 +650,11 @@ mod tests {
 
         assert!(matches!(
             manager.start("img", "v1"),
-            Err(StartError::NotFound(_))
+            Err(ApiError(StatusCode::NOT_FOUND, _))
         ));
         assert!(matches!(
             manager.start("..", "v1"),
-            Err(StartError::Invalid(_))
+            Err(ApiError(StatusCode::BAD_REQUEST, _))
         ));
 
         std::fs::create_dir_all(data_dir.path().join("img")).unwrap();
@@ -699,7 +666,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let Err(StartError::Invalid(message)) = manager.start("img", "v1") else {
+        let Err(ApiError(StatusCode::BAD_REQUEST, message)) = manager.start("img", "v1") else {
             panic!("expected encrypted images to be refused");
         };
         assert!(message.contains("encrypted"), "{message}");
