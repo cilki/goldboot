@@ -126,11 +126,27 @@ mod tests {
         Ok(())
     }
 
+    /// The example configs pass the checks a build starts with.
     #[test]
-    fn load_example_config() -> Result<()> {
-        let images = load_images(include_str!("../../../examples/alloy/goldboot.ron"))?;
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].elements[0].0.os_minimum_size(), 8_000_000_000);
+    fn example_configs_are_valid() -> Result<()> {
+        // The config of the README's walkthrough
+        let (_, walkthrough) = include_str!("../../../README.md")
+            .split_once("```ron\nArchLinux(")
+            .expect("the README has an ArchLinux config");
+        let (walkthrough, _) = walkthrough.split_once("```").unwrap();
+
+        for (config, elements) in [
+            (include_str!("../../../examples/alloy/goldboot.ron"), 2),
+            (include_str!("../../../examples/nixos/goldboot.ron"), 1),
+            (&format!("ArchLinux({walkthrough}"), 1),
+        ] {
+            let images = load_images(config)?;
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].elements.len(), elements);
+            for element in &images[0].elements {
+                element.0.os_validate()?;
+            }
+        }
         Ok(())
     }
 

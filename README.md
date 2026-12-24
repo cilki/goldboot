@@ -354,10 +354,9 @@ ArchLinux(
     name: "Test",
     arch: Amd64,
     minimum_size: "20 GiB",
-    iso: (
-        url: "http://mirrors.edge.kernel.org/archlinux/iso/latest/archlinux-2026.03.01-x86_64.iso",
-        checksum: None,
-    ),
+    users: [
+        UnixUser(username: "root", password: Plaintext("root")),
+    ],
 )
 ```
 

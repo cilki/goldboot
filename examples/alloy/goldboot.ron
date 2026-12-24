@@ -3,10 +3,16 @@
         name: "alpine-alloy",
         minimum_size: "8G",
         hostname: "alpine-one",
+        users: [
+            UnixUser(username: "root", password: Plaintext("root")),
+        ],
     ),
     AlpineLinux(
         name: "alpine-alloy",
         minimum_size: "8G",
         hostname: "alpine-two",
+        users: [
+            UnixUser(username: "root", password: Plaintext("root")),
+        ],
     ),
 ]
