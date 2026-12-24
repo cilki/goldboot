@@ -13,12 +13,8 @@ use tracing::{debug, error, warn};
 pub enum SelectedImage {
     /// A `.gb` file on this machine, identified by its SHA256 id.
     Local(String),
-    /// An image on a remote registry, identified by `host`, `name`, `tag`.
-    Registry {
-        host: String,
-        name: String,
-        tag: String,
-    },
+    /// An image on the registry the UI is connected to.
+    Registry { name: String, tag: String },
     /// An image the registry is still building, by build id. Nothing can be
     /// done with it until the build finishes.
     Build {
@@ -343,19 +339,23 @@ impl AppState {
         self.confirm_char = random_confirm_char();
     }
 
+    /// The local image with the given id.
+    pub fn local_image(&self, id: &str) -> Option<&ImageHandle> {
+        self.images.iter().find(|i| i.id == id)
+    }
+
+    /// The registry's image with the given name and tag.
+    pub fn registry_image(&self, name: &str, tag: &str) -> Option<&RegistryImageEntry> {
+        self.registry_images
+            .iter()
+            .find(|e| e.name == name && e.tag == tag)
+    }
+
     /// Return the expanded byte size of the currently selected image, if one is selected.
     pub fn selected_image_size(&self) -> Option<u64> {
         match self.selected_image.as_ref()? {
-            SelectedImage::Local(id) => self
-                .images
-                .iter()
-                .find(|i| &i.id == id)
-                .map(|i| i.primary_header.size),
-            SelectedImage::Registry { name, tag, .. } => self
-                .registry_images
-                .iter()
-                .find(|e| &e.name == name && &e.tag == tag)
-                .map(|e| e.size),
+            SelectedImage::Local(id) => self.local_image(id).map(|i| i.primary_header.size),
+            SelectedImage::Registry { name, tag } => self.registry_image(name, tag).map(|e| e.size),
             SelectedImage::Build { .. } => None,
         }
     }
@@ -363,12 +363,8 @@ impl AppState {
     /// The name the selected image is shown by.
     pub fn selected_image_label(&self) -> Option<String> {
         match self.selected_image.as_ref()? {
-            SelectedImage::Local(id) => self
-                .images
-                .iter()
-                .find(|i| &i.id == id)
-                .map(|i| i.primary_header.name_str()),
-            SelectedImage::Registry { name, tag, .. } | SelectedImage::Build { name, tag, .. } => {
+            SelectedImage::Local(id) => self.local_image(id).map(|i| i.primary_header.name_str()),
+            SelectedImage::Registry { name, tag } | SelectedImage::Build { name, tag, .. } => {
                 Some(format!("{name}:{tag}"))
             }
         }
@@ -390,7 +386,7 @@ impl AppState {
     pub fn start_write(&mut self) -> Result<(), String> {
         match self.selected_image.clone().ok_or("No image selected")? {
             SelectedImage::Local(id) => self.start_local_write(&id),
-            SelectedImage::Registry { host: _, name, tag } => self.start_stream_write(name, tag),
+            SelectedImage::Registry { name, tag } => self.start_stream_write(name, tag),
             SelectedImage::Build { .. } => Err("The image is still being built".to_string()),
         }
     }
@@ -465,13 +461,10 @@ impl AppState {
 
     /// Open and load the local image with the given id.
     fn load_local_image(&self, image_id: &str) -> Result<ImageHandle, String> {
-        let image_path = self
-            .images
-            .iter()
-            .find(|i| i.id == image_id)
-            .map(|i| i.path.clone())
+        let image = self
+            .local_image(image_id)
             .ok_or("Selected image not found")?;
-        let mut image = ImageHandle::open(&image_path).map_err(|e| e.to_string())?;
+        let mut image = ImageHandle::open(&image.path).map_err(|e| e.to_string())?;
         image.load(None).map_err(|e| e.to_string())?;
         Ok(image)
     }

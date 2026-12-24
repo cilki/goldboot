@@ -652,6 +652,10 @@ impl Controller {
         self.state.registry_client.clone()
     }
 
+    fn vm(&self, id: &str) -> Option<&TestVmStatus> {
+        self.vms.iter().find(|vm| vm.id == id)
+    }
+
     fn focus_main(&self) {
         if let Some(app) = self.app.upgrade() {
             app.invoke_focus_main();
@@ -909,14 +913,8 @@ impl Controller {
 
         // Only fetch the screens that are on show
         let show_builds = self.page == Page::Images;
-        let show_build = match (&self.page, &self.state.selected_image) {
-            (Page::Image, Some(SelectedImage::Build { id, .. })) => Some(id.clone()),
-            _ => None,
-        };
-        let show_vms = match (&self.page, &self.state.selected_image) {
-            (Page::Image, Some(SelectedImage::Registry { name, tag, .. })) => {
-                Some((name.clone(), tag.clone()))
-            }
+        let shown = match self.page {
+            Page::Image => self.state.selected_image.clone(),
             _ => None,
         };
         std::thread::spawn(move || {
@@ -930,7 +928,9 @@ impl Controller {
 
                 let mut build_screens = HashMap::new();
                 for build in builds.iter().filter(|b| {
-                    b.state.is_active() && (show_builds || show_build.as_ref() == Some(&b.id))
+                    b.state.is_active()
+                        && (show_builds
+                            || matches!(&shown, Some(SelectedImage::Build { id, .. }) if *id == b.id))
                 }) {
                     if let Some(pixels) = client
                         .screenshot(&build.id, None)
@@ -941,7 +941,7 @@ impl Controller {
                     }
                 }
                 let mut vm_screens = HashMap::new();
-                if let Some((name, tag)) = show_vms {
+                if let Some(SelectedImage::Registry { name, tag }) = shown {
                     for vm in vms.iter().filter(|vm| {
                         vm.state == TestVmState::Running && vm.name == name && vm.tag == tag
                     }) {
@@ -976,7 +976,7 @@ impl Controller {
     }
 
     fn start_vm(&mut self) {
-        let (Some(client), Some(SelectedImage::Registry { name, tag, .. })) =
+        let (Some(client), Some(SelectedImage::Registry { name, tag })) =
             (self.client(), self.state.selected_image.clone())
         else {
             return;
@@ -1023,7 +1023,7 @@ impl Controller {
         let Some(id) = self.pending_console.clone() else {
             return;
         };
-        match self.vms.iter().find(|vm| vm.id == id).map(|vm| vm.state) {
+        match self.vm(&id).map(|vm| vm.state) {
             Some(TestVmState::Running) => {
                 self.pending_console = None;
                 if self.page == Page::Image {
@@ -1038,9 +1038,7 @@ impl Controller {
 
     fn open_console(&mut self, id: String) {
         let Some(client) = self.client() else { return };
-        let Some(vm) = self.vms.iter().find(|vm| vm.id == id) else {
-            return;
-        };
+        let Some(vm) = self.vm(&id) else { return };
         self.console_title = format!("{}:{}", vm.name, vm.tag);
         self.console_status = "Connecting".into();
         if let Some(app) = self.app.upgrade() {
@@ -1199,9 +1197,7 @@ impl Controller {
             }
             "reboot" => self.question = Some(Question::Reboot),
             "delete-image" => {
-                if self.page == Page::Images
-                    && let Some(Row::Registry { name, tag }) = self.selected_row()
-                {
+                if let Some(Row::Registry { name, tag }) = self.selected_row() {
                     self.question = Some(Question::Delete { name, tag });
                 }
             }
@@ -1245,17 +1241,15 @@ impl Controller {
             #[cfg(feature = "debug-shell")]
             "shell" => self.open_shell(),
             "stop-vm" => {
-                if let Some(Row::Vm(id)) = self.action_row.clone()
-                    && self
-                        .vms
-                        .iter()
-                        .any(|vm| vm.id == id && vm.state.is_active())
+                if let Some(Row::Vm(id)) = self.selected_row()
+                    && self.vm(&id).is_some_and(|vm| vm.state.is_active())
                 {
                     self.stop_vm(id);
                 }
             }
             "verify-only" => {
-                if self.page == Page::Devices && self.selected_device() {
+                if let Some(Row::Device(name)) = self.selected_row() {
+                    self.select_device(&name);
                     match self.state.start_verify(true) {
                         Ok(()) => self.show_progress(),
                         Err(e) => self.show_error(e),
@@ -1407,11 +1401,7 @@ impl Controller {
         };
         match row {
             Row::Local(id) => self.show_image(SelectedImage::Local(id)),
-            Row::Registry { name, tag } => self.show_image(SelectedImage::Registry {
-                host: self.address.clone(),
-                name,
-                tag,
-            }),
+            Row::Registry { name, tag } => self.show_image(SelectedImage::Registry { name, tag }),
             Row::Build(id) => {
                 if let Some(build) = self.builds.iter().find(|b| b.id == id) {
                     self.show_image(SelectedImage::Build {
@@ -1431,16 +1421,14 @@ impl Controller {
             Row::Test => self.start_vm(),
             Row::Vm(id) => {
                 if self
-                    .vms
-                    .iter()
-                    .any(|vm| vm.id == id && vm.state == TestVmState::Running)
+                    .vm(&id)
+                    .is_some_and(|vm| vm.state == TestVmState::Running)
                 {
                     self.open_console(id);
                 }
             }
             Row::Device(name) => {
-                self.state.selected_device =
-                    self.state.devices.iter().find(|d| d.name == name).cloned();
+                self.select_device(&name);
                 self.state.reset_confirm();
                 self.page = Page::Confirm;
             }
@@ -1486,11 +1474,7 @@ impl Controller {
             return;
         };
         let succeeded = self.selected_build().map(|b| b.state) == Some(BuildState::Succeeded);
-        let stored = self
-            .state
-            .registry_images
-            .iter()
-            .any(|e| e.name == name && e.tag == tag);
+        let stored = self.state.registry_image(&name, &tag).is_some();
         if !succeeded || !stored {
             return;
         }
@@ -1502,11 +1486,7 @@ impl Controller {
         if self.image_row == Some(Row::Build(id)) {
             self.image_row = Some(row);
         }
-        let image = SelectedImage::Registry {
-            host: self.address.clone(),
-            name,
-            tag,
-        };
+        let image = SelectedImage::Registry { name, tag };
         if self.page == Page::Image {
             self.show_image(image);
         } else {
@@ -1590,14 +1570,9 @@ impl Controller {
         self.page = Page::Devices;
     }
 
-    /// Whether a device is selected, after making the selected row the one.
-    fn selected_device(&mut self) -> bool {
-        let rows = self.rows();
-        let Some(Row::Device(name)) = self.selected(&rows).map(|i| rows[i].0.clone()) else {
-            return false;
-        };
+    /// Make a listed device the one to write to or verify.
+    fn select_device(&mut self, name: &str) {
         self.state.selected_device = self.state.devices.iter().find(|d| d.name == name).cloned();
-        self.state.selected_device.is_some()
     }
 
     fn show_progress(&mut self) {
@@ -1842,8 +1817,7 @@ impl Controller {
                         ..item("Deploy")
                     },
                 ));
-                if let Some(SelectedImage::Registry { name, tag, .. }) = &self.state.selected_image
-                {
+                if let Some(SelectedImage::Registry { name, tag }) = &self.state.selected_image {
                     rows.push((
                         Row::Test,
                         ListItem {
@@ -1974,11 +1948,8 @@ impl Controller {
                     hotkey("Esc", "Back", "back"),
                     hotkey("Enter", "Select", "select"),
                 ];
-                if let Some(Row::Vm(id)) = &self.action_row
-                    && self
-                        .vms
-                        .iter()
-                        .any(|vm| &vm.id == id && vm.state.is_active())
+                if let Some(Row::Vm(id)) = self.selected_row()
+                    && self.vm(&id).is_some_and(|vm| vm.state.is_active())
                 {
                     hotkeys.push(hotkey("S", "Stop VM", "stop-vm"));
                 }
@@ -2074,7 +2045,7 @@ impl Controller {
     fn image_info(&self) -> (String, Vec<InfoRow>) {
         match &self.state.selected_image {
             Some(SelectedImage::Local(id)) => {
-                let Some(image) = self.state.images.iter().find(|i| &i.id == id) else {
+                let Some(image) = self.state.local_image(id) else {
                     return ("Image not found".into(), Vec::new());
                 };
                 let header = &image.primary_header;
@@ -2100,14 +2071,9 @@ impl Controller {
                     ],
                 )
             }
-            Some(SelectedImage::Registry { host, name, tag }) => {
-                let mut rows = vec![info("Source", format!("registry · {host}"))];
-                let entry = self
-                    .state
-                    .registry_images
-                    .iter()
-                    .find(|e| &e.name == name && &e.tag == tag);
-                if let Some(entry) = entry {
+            Some(SelectedImage::Registry { name, tag }) => {
+                let mut rows = vec![info("Source", format!("registry · {}", self.address))];
+                if let Some(entry) = self.state.registry_image(name, tag) {
                     if !entry.os.is_empty() {
                         rows.push(info("Elements", entry.os.join(", ")));
                     }
@@ -2285,11 +2251,9 @@ impl Controller {
                 // The build's VM screen, as of the last refresh
                 Some(SelectedImage::Build { id, .. }) => self.build_screens.get(id).cloned(),
                 Some(SelectedImage::Local(id)) => self.screenshot(id).cloned(),
-                Some(SelectedImage::Registry { name, tag, .. }) => self
+                Some(SelectedImage::Registry { name, tag }) => self
                     .state
-                    .registry_images
-                    .iter()
-                    .find(|e| &e.name == name && &e.tag == tag)
+                    .registry_image(name, tag)
                     .and_then(|e| self.screenshot(&e.id).cloned()),
                 None => None,
             };
