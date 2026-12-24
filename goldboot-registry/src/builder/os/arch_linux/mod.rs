@@ -7,7 +7,7 @@ use crate::builder::options::iso::Iso;
 use crate::builder::options::locale::Locale;
 use crate::builder::options::minimum_size::MinimumSize;
 use crate::builder::options::ntp::Ntp;
-use crate::builder::options::packages::Packages;
+use crate::builder::options::pacman::Pacman;
 use crate::builder::options::partition_layout::PartitionLayout;
 use crate::builder::options::timezone::Timezone;
 use crate::builder::options::unix_users::UnixUsers;
@@ -79,7 +79,12 @@ pub struct ArchLinux {
     #[serde(default)]
     pub hostname: Hostname,
     pub mirrorlist: Option<ArchLinuxMirrorlist>,
-    pub packages: Option<Packages>,
+
+    /// Packages to install with pacman
+    // Not None, which `goldboot init` wouldn't ask about
+    #[validate(nested)]
+    #[default(Some(Pacman::default()))]
+    pub packages: Option<Pacman>,
 
     /// User accounts: `root`, whose password is set, and any others to create
     #[serde(default)]

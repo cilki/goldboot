@@ -1,10 +1,11 @@
 use anyhow::Result;
 use anyhow::bail;
+use bzip2::bufread::MultiBzDecoder;
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha512};
 use std::{
     fs::File,
-    io::Write,
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 use tracing::{debug, info};
@@ -91,17 +92,59 @@ impl SourceCache {
                 Self::verify_checksum(file.path().to_string_lossy().to_string(), &checksum)
                     .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
             }
-            // Temporary files are private, unlike the rest of the cache
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-            }
-            file.persist(&path)?;
+            Self::persist(file, &path)?;
         }
 
         Ok(path.to_string_lossy().to_string())
+    }
+
+    /// The raw contents of a file compressed with bzip2, decompressed into the
+    /// cache the first time. Any other file is returned as it is.
+    pub fn decompress(&self, path: &Path) -> Result<PathBuf> {
+        let mut magic = Vec::new();
+        File::open(path)?.take(3).read_to_end(&mut magic)?;
+        if magic != b"BZh" {
+            return Ok(path.to_path_buf());
+        }
+
+        let id = hex::encode(
+            Sha1::new()
+                .chain_update(path.to_string_lossy().as_bytes())
+                .finalize(),
+        );
+        let raw = self.directory.join(format!("{id}.raw"));
+
+        // The compressed file may have been replaced since
+        let modified = std::fs::metadata(path)?.modified()?;
+        if std::fs::metadata(&raw)
+            .and_then(|m| m.modified())
+            .is_ok_and(|decompressed| decompressed > modified)
+        {
+            return Ok(raw);
+        }
+
+        info!(path = %path.display(), "Decompressing install media");
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        let bytes = std::io::copy(
+            &mut MultiBzDecoder::new(BufReader::new(File::open(path)?)),
+            &mut file,
+        )?;
+        info!(bytes, "Decompressed install media");
+        Self::persist(file, &raw)?;
+        Ok(raw)
+    }
+
+    /// Move a finished temporary file to its place in the cache.
+    fn persist(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+        // Temporary files are private, unlike the rest of the cache
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        file.persist(path)?;
+        Ok(())
     }
 
     pub(crate) fn verify_checksum(path: String, checksum: &str) -> Result<()> {
@@ -146,6 +189,36 @@ impl SourceCache {
             bail!("Hash mismatch");
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bzip2_files_are_decompressed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = SourceCache::open(dir.path().join("sources"))?;
+
+        let raw = dir.path().join("disk.img");
+        std::fs::write(&raw, b"a disk")?;
+        assert_eq!(cache.decompress(&raw)?, raw);
+
+        // Parallel compressors write a stream for each block
+        let compressed = dir.path().join("disk.img.bz2");
+        let mut content = Vec::new();
+        for part in [b"a di", b"sk\0\0"] {
+            let mut encoder =
+                bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            encoder.write_all(part)?;
+            content.extend(encoder.finish()?);
+        }
+        std::fs::write(&compressed, content)?;
+        let decompressed = cache.decompress(&compressed)?;
+        assert_eq!(std::fs::read(&decompressed)?, b"a disk\0\0");
+        assert_eq!(cache.decompress(&compressed)?, decompressed);
         Ok(())
     }
 }

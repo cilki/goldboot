@@ -790,6 +790,19 @@ impl QemuArgs {
         Ok(())
     }
 
+    /// Attach a raw disk image as a USB drive the VM can write to, without
+    /// changing the image: writes go to a temporary file.
+    pub fn attach_usb_scratch(&mut self, path: &Path) {
+        let id = format!("usb{}", self.drive.len());
+        self.drive.push(format!(
+            "file={},if=none,id={id},format=raw,snapshot=on",
+            path.display()
+        ));
+        let usb = self.usb_bus(DriveBus::UsbXhci);
+        self.device
+            .push(format!("usb-storage,bus={usb},drive={id},removable=on"));
+    }
+
     /// Attach an ISO as a CD-ROM drive.
     pub fn attach_cdrom(&mut self, arch: ImageArch, path: &str) {
         match arch {
@@ -924,18 +937,40 @@ impl QemuBuilder {
         }
     }
 
-    /// Attach an ISO from the registry's library or the download cache.
-    pub fn with_iso(mut self, iso: &Iso) -> Result<Self> {
-        let path = match IsoRef::from_url(&iso.url) {
-            Some(r) => self
+    /// Find install media in the registry's library or the download cache.
+    fn resolve_media(&self, iso: &Iso) -> Result<String> {
+        match IsoRef::from_url(&iso.url) {
+            Some(r) => Ok(self
                 .isos
                 .resolve(&r?, iso.checksum.as_deref())?
                 .to_string_lossy()
-                .to_string(),
+                .to_string()),
             None => SourceCache::open(self.sources_dir.clone())?
-                .get(iso.url.clone().to_string(), iso.checksum.clone())?,
-        };
+                .get(iso.url.clone().to_string(), iso.checksum.clone()),
+        }
+    }
+
+    /// Attach an ISO from the registry's library or the download cache.
+    pub fn with_iso(mut self, iso: &Iso) -> Result<Self> {
+        let path = self.resolve_media(iso)?;
         self.args.attach_cdrom(self.arch, &path);
+
+        Ok(self)
+    }
+
+    /// Attach install media that's a raw disk image, possibly compressed with
+    /// bzip2, as a USB drive. The VM can write to it, but what it writes is
+    /// lost when it stops, so builds that use it can't have checkpoints.
+    pub fn with_disk_image(mut self, media: &Iso) -> Result<Self> {
+        if let Some(checkpoint) = &self.args.loadvm {
+            bail!(
+                "Can't resume from checkpoint '{checkpoint}' because the install media doesn't \
+                 have it; build again with --clean"
+            );
+        }
+        let path = self.resolve_media(media)?;
+        let path = SourceCache::open(self.sources_dir.clone())?.decompress(Path::new(&path))?;
+        self.args.attach_usb_scratch(&path);
 
         Ok(self)
     }
@@ -1349,6 +1384,7 @@ mod tests {
         args.attach_read_only(Path::new("/x2.img"), DriveBus::UsbXhci)?;
         args.add_tablet();
         args.attach_ide(ImageArch::Amd64, Path::new("/i.qcow2"))?;
+        args.attach_usb_scratch(Path::new("/s.img"));
         let args: Vec<String> = args.into();
 
         let drives = flag(&args, "-drive");
@@ -1356,6 +1392,7 @@ mod tests {
         assert!(drives.contains(&"file=/x.img,if=none,id=usb2,format=raw,read-only=on"));
         assert!(drives.contains(&"file=/e.img,if=none,id=usb3,format=raw,read-only=on"));
         assert!(drives.contains(&"file=/i.qcow2,if=ide,format=qcow2"));
+        assert!(drives.contains(&"file=/s.img,if=none,id=usb6,format=raw,snapshot=on"));
 
         // One controller of each kind, and every device names its bus
         let devices = flag(&args, "-device");

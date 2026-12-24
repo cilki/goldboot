@@ -1,0 +1,139 @@
+#!/bin/bash
+# Install SteamOS onto /dev/vda with the recovery image's own installer, then
+# configure the installed system from a chroot. Run as root from the recovery
+# system. Takes:
+#   GB_HOSTNAME
+#   GB_ROOT_PASSWORD  root's password
+#   GB_USERS          more users, one per line as name:password:sudo
+#   GB_PACKAGES       packages to install with pacman, space separated
+set -euo pipefail
+
+DISK=/dev/vda
+TOOLS=/home/deck/tools
+INSTALLER="$TOOLS/goldboot_device.sh"
+
+# The installer reads TERM without a default
+export TERM=dumb
+export NOPROMPT=1
+
+cp "$TOOLS/repair_device.sh" "$INSTALLER"
+
+# Edit the installer, failing if a later release no longer has what's edited
+edit() {
+	grep -qE -- "$1" "$INSTALLER" || {
+		echo "The installer has nothing matching '$1'" >&2
+		exit 1
+	}
+	sed -i -E "s@$1@$2@" "$INSTALLER"
+}
+
+edit '^DISK=.*' "DISK=$DISK"
+edit '^DISK_SUFFIX=.*' 'DISK_SUFFIX='
+# Fill the disk with the home partition rather than leaving it at 100M
+edit 'size= *\$\{PART_SIZE_HOME\}MiB, *' ''
+# Fail rather than keep an error on the screen
+edit 'sleep infinity' 'exit 1'
+# The disk is blank, and can't be sanitized like a real NVMe drive
+edit '^  sanitize_all$' '  :'
+# Firmware updates are for the machine the installer runs on
+edit '/usr/bin/jupiter-biosupdate$' '/usr/bin/true'
+edit '"/usr/bin/jupiter-controller-update"' '/usr/bin/true'
+# There's more to do before shutting down
+edit '^  prompt_reboot .*' '  :'
+
+"$INSTALLER" all
+
+# Installs the packages it's given, from inside the installed system
+PACMAN_INSTALL=$(
+	cat <<-'EOF'
+		# Only for the install, because it has a private key that every
+		# machine the image is deployed to would share
+		keyring=/tmp/goldboot-gnupg
+		cache=/home/.goldboot-pacman
+		db=$(pacman-conf DBPath)
+
+		steamos-readonly disable
+		mount --bind /run/goldboot-resolv.conf /etc/resolv.conf
+		# /var is too small for the downloads
+		mount /dev/disk/by-partlabel/home /home
+		mkdir -p "$cache"
+
+		# At boot, SteamOS covers /opt, /var/log and others with directories
+		# on the home partition, which would hide what packages put there
+		offloads=()
+		overwrite=()
+		for unit in /usr/lib/systemd/system/steamos-offload.target.wants/*.mount; do
+			what=$(sed -n 's/^What=//p' "$unit")
+			where=$(sed -n 's/^Where=//p' "$unit")
+			case "$where" in
+			/var/*) mkdir -p "$where" ;;
+			*) [ -d "$where" ] || continue ;;
+			esac
+			mkdir -p "$what"
+			mount --bind "$what" "$where"
+			offloads+=("$where")
+			# The other copy of the system may have put the same files there
+			overwrite+=(--overwrite "${where#/}/*")
+		done
+
+		pacman-key --gpgdir "$keyring" --init
+		pacman-key --gpgdir "$keyring" --populate
+		# Not -u, which would replace the kernel and the rest of the release
+		pacman -Sy --needed --noconfirm --noprogressbar \
+			--gpgdir "$keyring" --cachedir "$cache" "${overwrite[@]}" -- "$@"
+
+		# The agent would keep the system from being unmounted
+		gpgconf --homedir "$keyring" --kill all
+		rm -rf "$db/sync"
+		umount "${offloads[@]}" /home /etc/resolv.conf
+		steamos-readonly enable
+	EOF
+)
+cp -L /etc/resolv.conf /run/goldboot-resolv.conf
+
+# SteamOS updates itself by switching between two copies of the system, each
+# with its own /etc, so configure both
+for partset in A B; do
+	in_target() {
+		steamos-chroot --disk "$DISK" --partset "$partset" -- "$@"
+	}
+
+	printf '%s\n' "$GB_HOSTNAME" | in_target tee /etc/hostname >/dev/null
+	printf '%s\n' "root:$GB_ROOT_PASSWORD" | in_target chpasswd
+
+	# Homes are on a partition the copies share, so IDs have to match
+	uid=1001
+	while IFS=: read -r name password sudo; do
+		[ -n "$name" ] || continue
+		if ! in_target id "$name" >/dev/null 2>&1; then
+			in_target useradd -M -U -u "$uid" -s /bin/bash "$name"
+			uid=$((uid + 1))
+		fi
+		printf '%s\n' "$name:$password" | in_target chpasswd
+		if [ "$sudo" = 1 ]; then
+			in_target usermod -aG wheel "$name"
+		fi
+	done <<<"$GB_USERS"
+
+	if [ -n "$GB_PACKAGES" ]; then
+		# shellcheck disable=SC2086
+		in_target bash -euxo pipefail -c "$PACMAN_INSTALL" -- $GB_PACKAGES
+	fi
+done
+
+# SteamOS makes deck's home itself on first boot
+mkdir -p /tmp/goldboot-home
+mount "${DISK}8" /tmp/goldboot-home
+rm -rf /tmp/goldboot-home/.goldboot-pacman
+uid=1001
+while IFS=: read -r name _; do
+	if [ -z "$name" ] || id "$name" >/dev/null 2>&1; then
+		continue
+	fi
+	cp -rT /etc/skel "/tmp/goldboot-home/$name"
+	chown -R "$uid:$uid" "/tmp/goldboot-home/$name"
+	chmod 700 "/tmp/goldboot-home/$name"
+	uid=$((uid + 1))
+done <<<"$GB_USERS"
+umount /tmp/goldboot-home
+sync

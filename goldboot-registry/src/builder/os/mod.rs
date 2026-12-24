@@ -12,6 +12,7 @@ pub mod tiny_core;
 // pub mod goldboot;
 pub mod nix;
 pub mod pop_os;
+pub mod steam_os;
 pub mod ubuntu;
 pub mod windows_10;
 pub mod windows_11;
@@ -168,6 +169,7 @@ mod tests {
             "Debian",
             "NixOs",
             "PopOs",
+            "SteamOs",
             "TinyCore",
             "Ubuntu",
         ] {
@@ -175,6 +177,69 @@ mod tests {
                 Ok(config) => assert_eq!(config.0.os_image_name(), "image"),
                 Err(e) => panic!("{name}: {e:#}"),
             }
+        }
+    }
+
+    /// The names end up in commands, so they're checked before a build.
+    #[test]
+    fn pacman_packages_are_validated() {
+        for name in ["ArchLinux", "SteamOs"] {
+            let validate = |packages: &str| {
+                os_config_from_ron(&format!(
+                    r#"{name}(
+                        name: "image",
+                        users: [UnixUser(username: "root", password: Plaintext("root"))],
+                        packages: {packages},
+                    )"#
+                ))
+                .unwrap()
+                .0
+                .os_validate()
+            };
+            for packages in ["None", "[]", r#"["htop"]"#, r#"Some(["htop"])"#] {
+                if let Err(e) = validate(packages) {
+                    panic!("{name} with {packages}: {e:#}");
+                }
+            }
+            let e = validate(r#"["htop; reboot"]"#).unwrap_err();
+            assert!(e.to_string().contains("not a pacman package"), "{e:#}");
+        }
+    }
+
+    /// `goldboot init` only asks for options that have a value by default.
+    #[test]
+    fn pacman_packages_are_asked_for() {
+        use crate::builder::prompt::Prompter;
+
+        /// Accepts every default, and names a package when asked for one.
+        #[derive(Default)]
+        struct Packager(Vec<&'static str>);
+        impl Prompter for Packager {
+            fn input(&mut self, prompt: &str, default: Option<&str>, _: bool) -> Result<String> {
+                if prompt.starts_with("Pacman package") {
+                    return Ok(self.0.pop().unwrap_or_default().to_string());
+                }
+                Ok(default.unwrap_or("https://example.com").to_string())
+            }
+            fn password(&mut self, _: &str, _: bool) -> Result<String> {
+                Ok("root".to_string())
+            }
+            fn confirm(&mut self, _: &str, default: bool) -> Result<bool> {
+                Ok(default)
+            }
+            fn select(&mut self, _: &str, _: &[String], default: usize) -> Result<usize> {
+                Ok(default)
+            }
+            fn notify(&mut self, _: &str) {}
+        }
+
+        for name in ["ArchLinux", "SteamOs"] {
+            let mut os = (os_iter().find(|d| d.name == name).unwrap().default)();
+            os.prompt(&mut Packager(vec!["", "htop"])).unwrap();
+            let ron = os
+                .serialize_ron(&ron::ser::PrettyConfig::default())
+                .unwrap();
+            assert!(ron.contains("\"htop\""), "{ron}");
         }
     }
 

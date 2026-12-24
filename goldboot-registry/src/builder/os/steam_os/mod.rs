@@ -1,92 +1,141 @@
-use crate::{
-    build::BuildWorker,
-    cache::{MediaCache, MediaFormat},
-    provisioners::*,
-    qemu::QemuArgs,
-    templates::*,
-};
+use crate::builder::options::vm::{Cpus, Memory};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::error::Error;
+use smart_default::SmartDefault;
 use validator::Validate;
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub enum SteamOsVersion {
-    Brewmaster2_195,
-}
+use crate::{
+    builder::{
+        Builder,
+        options::{
+            hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
+            pacman::Pacman, unix_users::UnixUsers,
+        },
+        qemu::{GuestConnection, OsCategory, QemuBuilder},
+    },
+    enter, key, wait, wait_text_ocr,
+};
 
-#[derive(Clone, Serialize, Deserialize, Validate, Debug)]
-pub struct SteamOsTemplate {
-    pub id: TemplateId,
-    pub version: SteamOsVersion,
+use super::{BuildImage, BuildOutput};
 
-    pub iso: IsoSource,
-    pub hostname: HostnameProvisioner,
-
-    pub root_password: String,
-
-    pub ansible: Option<Vec<AnsibleProvisioner>>,
-}
-
-impl Default for SteamOsTemplate {
-    fn default() -> Self {
-        Self {
-			iso: IsoContainer {
-				url: String::from(
-					"https://repo.steampowered.com/download/brewmaster/2.195/SteamOSDVD.iso",
-				),
-				checksum: String::from("sha512:0ce55048d2c5e8a695f309abe22303dded003c93386ad28c6daafc977b3d5b403ed94d7c38917c8c837a2b1fe560184cf3cc12b9f2c4069fd70ed0deab47eb7c"),
-			},
-			root_password: String::from("root"),
-			version: SteamOsVersion::Brewmaster2_195,
-			general: GeneralContainer{
-				base: TemplateBase::SteamOs,
-				storage_size: String::from("15 GiB"),
-				.. Default::default()
-			},
-			provisioners: ProvisionersContainer::default(),
-		}
+fn default_iso() -> Iso {
+    Iso {
+        url: "https://steamdeck-images.steamos.cloud/recovery/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2"
+            .parse()
+            .unwrap(),
+        // Valve publishes no checksums, so this is of the file as downloaded
+        checksum: Some(
+            "sha256:4254ee02ec34ae8add9aceef1881a2ce675a9d0176171df92e0eaa1bf014c594".to_string(),
+        ),
     }
 }
 
-impl Template for SteamOsTemplate {
-    fn build(&self, context: &BuildWorker) -> Result<()> {
-        let mut qemuargs = QemuArgs::new(&context);
+/// SteamOS is Valve's Arch-based Linux distribution for gaming. The same image
+/// is for the Steam Deck, the Steam Machine, and other PCs with AMD graphics.
+///
+/// Its interface needs a GPU with Vulkan, so the screen of a test VM stays
+/// black even though the system is running.
+///
+/// Upstream: https://store.steampowered.com/steamos
+/// Maintainer: cilki
+#[goldboot_macros::Os(architectures(Amd64))]
+#[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
+#[serde(default)]
+pub struct SteamOs {
+    /// Name of the image this element is built into. Elements that share a
+    /// name become one multiboot image.
+    pub name: ImageName,
 
-        qemuargs.drive.push(format!(
-            "file={},if=virtio,cache=writeback,discard=ignore,format=qcow2",
-            context.image_path
-        ));
-        qemuargs.drive.push(format!(
-            "file={},media=cdrom",
-            MediaCache::get(self.iso.url.clone(), &self.iso.checksum, MediaFormat::Iso)?
-        ));
+    /// The system takes 11G, which leaves the rest for `/home`
+    pub minimum_size: MinimumSize,
 
-        // Start VM
-        let mut qemu = qemuargs.start_process()?;
+    /// Virtual CPUs of the VM that builds the image
+    #[serde(default)]
+    pub cpus: Cpus,
 
-        // Send boot command
+    /// Memory of the VM that builds the image
+    #[serde(default)]
+    pub memory: Memory,
+
+    #[serde(default)]
+    pub hostname: Hostname,
+
+    /// User accounts: `root`, whose password is set, and any others to create.
+    /// SteamOS already has the `deck` account its desktop runs as, so listing
+    /// it only sets its password.
+    #[serde(default)]
+    #[validate(nested)]
+    #[default(UnixUsers::with_root("root"))]
+    pub users: UnixUsers,
+
+    /// Packages to install with pacman. A SteamOS update replaces the whole
+    /// system, so it removes them, and there's only about 800M for them.
+    // Not None, which `goldboot init` wouldn't ask about
+    #[validate(nested)]
+    #[default(Some(Pacman::default()))]
+    pub packages: Option<Pacman>,
+
+    /// Install media: a SteamOS recovery image, which can be compressed with
+    /// bzip2
+    #[serde(default = "default_iso")]
+    #[default(_code = "default_iso()")]
+    pub iso: Iso,
+}
+
+impl BuildImage for SteamOs {
+    fn build(&self, worker: &Builder) -> Result<BuildOutput> {
+        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
+            .with_disk_image(&self.iso)?
+            .prepare_agent()?
+            .start()?;
+
         #[rustfmt::skip]
-		qemu.vnc.boot_command(vec![
-			// Wait for bootloader
-			wait_screen!("28fe084e08242584908114a5d21960fdf072adf9"),
-			// Start automated install
-			enter!(),
-			// Wait for completion
-			wait_screen!(""),
-		])?;
+        qemu.vnc.run(vec![
+            wait!(90),
+            // The kernel only puts text consoles on tty4 to tty6
+            key!("ctrl+alt+f4"),
+            wait_text_ocr!("login:"),
+            // Neither the login nor sudo asks for deck's empty password
+            enter!("deck"),
+            wait!(5),
+            enter!("sudo -i"),
+            wait!(5),
+        ])?;
+        qemu.start_agent()?;
+        let mut agent = qemu.agent()?;
 
-        // Wait for SSH
-        let mut ssh = qemu.ssh_wait(context.ssh_port, "root", &self.root_password)?;
+        let users: Vec<String> = self
+            .users
+            .others()
+            .map(|u| {
+                format!(
+                    "{}:{}:{}",
+                    u.username,
+                    u.password.expose(),
+                    u8::from(u.sudo)
+                )
+            })
+            .collect();
+        let packages = self
+            .packages
+            .as_ref()
+            .map(|p| p.0.join(" "))
+            .unwrap_or_default();
+        agent
+            .upload_run(
+                include_bytes!("install.sh"),
+                vec![
+                    ("GB_HOSTNAME", &self.hostname.0),
+                    ("GB_ROOT_PASSWORD", self.users.root_password()),
+                    ("GB_USERS", &users.join("\n")),
+                    ("GB_PACKAGES", &packages),
+                ],
+            )
+            .context("Installation failed")?;
 
-        // Run provisioners
-        self.provisioners.run(&mut ssh)?;
-
-        // Shutdown
-        qemu.shutdown(ssh, "poweroff")?;
-        Ok(())
-    }
-
-    fn general(&self) -> GeneralContainer {
-        self.general.clone()
+        // The install ran from the recovery system, whose free space isn't
+        // the image's
+        qemu.shutdown_live(agent, "poweroff")?;
+        Ok(BuildOutput::default())
     }
 }

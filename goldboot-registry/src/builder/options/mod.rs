@@ -8,6 +8,7 @@ pub mod minimum_size;
 pub mod netboot;
 pub mod ntp;
 pub mod packages;
+pub mod pacman;
 pub mod partition_layout;
 pub mod product_key;
 pub mod timezone;

@@ -24,7 +24,7 @@ the registry over HTTP and never launches it.
   registry
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
-  `Timezone`, `Ntp`, `Packages`, `UnixUsers`, `WindowsUsers`, etc.)
+  `Timezone`, `Ntp`, `Packages`, `Pacman`, `UnixUsers`, `WindowsUsers`, etc.)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 
@@ -237,6 +237,10 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   SHA256. ISOs copied there by hand are hashed the first time it's needed.
 - `QemuBuilder::with_iso` resolves `registry:` URLs through the library; other
   URLs go through the download cache (`builder/sources.rs`).
+- `QemuBuilder::with_disk_image` does the same for install media that's a raw
+  disk image (e.g. `steam_os`), which it attaches as a USB drive. Media
+  compressed with bzip2 is decompressed into the download cache. What the VM
+  writes to the drive isn't kept, so these builds can't use checkpoints.
 
 ## Updating for a new upstream OS release
 
