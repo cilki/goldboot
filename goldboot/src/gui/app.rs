@@ -52,9 +52,7 @@ const KEY_END: &str = "\u{f72b}";
 const KEY_F5: &str = "\u{f708}";
 #[cfg(feature = "debug-shell")]
 const KEY_F9: &str = "\u{f70c}";
-#[cfg(feature = "uki")]
 const KEY_F10: &str = "\u{f70d}";
-#[cfg(not(feature = "uki"))]
 const KEY_F12: &str = "\u{f70f}";
 
 thread_local! {
@@ -169,16 +167,11 @@ enum Next {
 
 impl Next {
     fn hotkey(self) -> Hotkey {
-        let (key, label, action) = match self {
-            Next::Verify => ("V", "Verify written data", "post-verify"),
-            Next::InstallEntry => ("E", "Install boot entry", "post-entry"),
-            Next::InstallUki => ("U", "Install goldboot UKI", "post-uki"),
-            Next::Back => ("B", "Back to the images", "post-back"),
-        };
-        Hotkey {
-            key: key.into(),
-            label: label.into(),
-            action: action.into(),
+        match self {
+            Next::Verify => hotkey("V", "Verify written data", "post-verify"),
+            Next::InstallEntry => hotkey("E", "Install boot entry", "post-entry"),
+            Next::InstallUki => hotkey("U", "Install goldboot UKI", "post-uki"),
+            Next::Back => hotkey("B", "Back to the images", "post-back"),
         }
     }
 }
@@ -568,7 +561,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
 }
 
 fn connect_callbacks(app: &App) {
-    app.on_key(|text, control, alt, shift| ask(false, |c| c.key(&text, control, alt, shift)));
+    app.on_key(|text, control| ask(false, |c| c.key(&text, control)));
     app.on_action(|name| with(move |c| c.action(&name)));
     app.on_list_select(|index| with(move |c| c.select_index(index)));
     app.on_list_activate(|index| {
@@ -1117,8 +1110,9 @@ impl Controller {
     // ── Input ───────────────────────────────────────────────────────────
 
     /// A key pressed outside of text fields, the console, and the debug
-    /// shell. Returns whether it did something.
-    fn key(&mut self, text: &str, control: bool, _alt: bool, _shift: bool) -> bool {
+    /// shell: moves the selection, or does what the page's hotkey for it
+    /// stands for. Returns whether it did something.
+    fn key(&mut self, text: &str, control: bool) -> bool {
         if self.error.is_some() {
             if text == KEY_ESCAPE || text == KEY_RETURN {
                 self.action("error-close");
@@ -1156,42 +1150,38 @@ impl Controller {
             return true;
         }
 
-        let lower = text.to_lowercase();
-        let action = match (self.page, text) {
-            (Page::Apply, KEY_UP) => return self.move_choice(-1),
-            (Page::Apply, KEY_DOWN) => return self.move_choice(1),
-            (_, KEY_UP) => return self.move_selection(-1),
-            (_, KEY_DOWN) => return self.move_selection(1),
-            (_, KEY_PAGE_UP) => return self.move_selection(-10),
-            (_, KEY_PAGE_DOWN) => return self.move_selection(10),
-            (_, KEY_HOME) => return self.move_selection(-10_000),
-            (_, KEY_END) => return self.move_selection(10_000),
-            (Page::Images, KEY_ESCAPE) => "quit",
-            (Page::Images, KEY_F5) => "login",
-            (Page::Images, KEY_DELETE) => "delete-image",
-            #[cfg(not(feature = "uki"))]
-            (Page::Images, KEY_F12) => "reboot",
-            (Page::Image, "s" | "S" | KEY_DELETE) => "stop-vm",
-            (Page::Devices, "v" | "V") => "verify-only",
-            #[cfg(feature = "uki")]
-            (Page::BootTargets, KEY_ESCAPE) => "quit",
-            #[cfg(feature = "uki")]
-            (Page::BootTargets, KEY_F10) => "deploy-images",
-            (Page::Confirm, KEY_ESCAPE) => "back",
-            (Page::Confirm, _) if lower == self.state.confirm_char.to_string() => "confirm-press",
-            (Page::Apply, _) => match lower.as_str() {
-                "v" => "post-verify",
-                "e" => "post-entry",
-                "u" => "post-uki",
-                "b" => "post-back",
-                KEY_RETURN => "post-select",
-                _ => return false,
-            },
-            (_, KEY_ESCAPE) => "back",
-            (_, KEY_RETURN) => "select",
-            _ => return false,
+        // What hotkeys call the key
+        let key = match text {
+            KEY_UP if self.page == Page::Apply => return self.move_choice(-1),
+            KEY_DOWN if self.page == Page::Apply => return self.move_choice(1),
+            KEY_UP => return self.move_selection(-1),
+            KEY_DOWN => return self.move_selection(1),
+            KEY_PAGE_UP => return self.move_selection(-10),
+            KEY_PAGE_DOWN => return self.move_selection(10),
+            KEY_HOME => return self.move_selection(-10_000),
+            KEY_END => return self.move_selection(10_000),
+            KEY_ESCAPE => "Esc",
+            KEY_RETURN => "Enter",
+            // Also stops the selected VM
+            KEY_DELETE if self.page == Page::Image => "S",
+            KEY_DELETE => "Del",
+            KEY_F5 => "F5",
+            KEY_F10 => "F10",
+            KEY_F12 => "F12",
+            _ => text,
         };
-        self.action(action);
+        let mut hotkeys = self.hotkeys();
+        if self.next.is_some() {
+            hotkeys.extend(self.next_choices().into_iter().map(Next::hotkey));
+        }
+        let Some(hotkey) = hotkeys
+            .iter()
+            // The key to confirm with is shown in quotes
+            .find(|h| h.key.trim_matches('\'').eq_ignore_ascii_case(key))
+        else {
+            return false;
+        };
+        self.action(&hotkey.action);
         true
     }
 
@@ -1295,14 +1285,10 @@ impl Controller {
                 let Some(selected) = self.next else {
                     return;
                 };
-                let next = match name {
-                    "post-verify" => Next::Verify,
-                    "post-entry" => Next::InstallEntry,
-                    "post-uki" => Next::InstallUki,
-                    "post-back" => Next::Back,
-                    _ => selected,
-                };
-                if self.next_choices().contains(&next) {
+                let next = self.next_choices().into_iter().find(|&choice| {
+                    choice.hotkey().action == name || (name == "post-select" && choice == selected)
+                });
+                if let Some(next) = next {
                     self.next = Some(next);
                     self.finish(next);
                 }
@@ -1941,6 +1927,8 @@ impl Controller {
         rows
     }
 
+    /// The keys the page on show responds to, other than those that move the
+    /// selection.
     fn hotkeys(&self) -> Vec<Hotkey> {
         match self.page {
             #[cfg(feature = "uki")]
@@ -2016,8 +2004,10 @@ impl Controller {
             ],
             Page::Apply if self.next.is_some() => vec![
                 hotkey("↑↓", "Navigate", "none"),
-                hotkey("Enter", "Select", "select"),
+                hotkey("Enter", "Select", "post-select"),
             ],
+            // Works while the console doesn't have the keyboard, but isn't shown
+            Page::Console => vec![hotkey("Esc", "Back", "back")],
             _ => Vec::new(),
         }
     }
@@ -2171,7 +2161,7 @@ impl Controller {
     }
 
     /// Show the progress of the write or verification, and the grid of its
-    /// blocks.
+    /// blocks. [`Self::sync`] shows the rest of the page.
     fn sync_apply(&mut self) {
         self.last_progress = Some(Instant::now());
         let (Some(app), Some(progress)) = (self.app.upgrade(), self.state.write_progress.clone())
@@ -2242,19 +2232,11 @@ impl Controller {
             }
             self.next = Some(self.default_choice());
         }
-        let choices = self.next_choices();
-        app.set_apply_finished(self.next.is_some());
         app.set_apply_status(self.boot.status.clone().into());
         app.set_apply_busy(self.boot.busy);
         update(
             &self.models.apply_choices,
-            choices.iter().map(|c| c.hotkey()).collect(),
-        );
-        app.set_apply_choice(
-            self.next
-                .and_then(|next| choices.iter().position(|&c| c == next))
-                .map(|i| i as i32)
-                .unwrap_or(-1),
+            self.next_choices().into_iter().map(Next::hotkey).collect(),
         );
     }
 

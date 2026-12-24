@@ -257,9 +257,8 @@ export component App inherits Window {
     in property <bool> show-addresses;
 
     // A key pressed outside of text fields, the console, and the terminal,
-    // with whether Control, Alt, and Shift were held. Returns whether it did
-    // something.
-    callback key(string, bool, bool, bool) -> bool;
+    // with whether Control was held. Returns whether it did something.
+    callback key(string, bool) -> bool;
     // A hotkey or button was clicked
     callback action(string);
     callback list-select(int);
@@ -303,7 +302,7 @@ export component App inherits Window {
             self.focus();
         }
         key-pressed(event) => {
-            root.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift) ? EventResult.accept : EventResult.reject
+            root.key(event.text, event.modifiers.control) ? EventResult.accept : EventResult.reject
         }
 
         VerticalLayout {
