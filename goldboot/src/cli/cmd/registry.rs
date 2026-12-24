@@ -82,11 +82,21 @@ impl RemoteImage {
             tag,
         })
     }
+
+    /// The size of the image's `.gb` file.
+    pub fn file_size(&self) -> Result<u64> {
+        self.client
+            .list_images()?
+            .into_iter()
+            .find(|e| e.name == self.name && e.tag == self.tag)
+            .map(|e| e.file_size)
+            .with_context(|| format!("no image {}:{} in the registry", self.name, self.tag))
+    }
 }
 
 /// Create the file at `output` with `write`, or replace it, only once `write`
 /// has succeeded. Until then, whatever was there stays as it was.
-fn write_file(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+pub(super) fn write_file(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let dir = match output.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
