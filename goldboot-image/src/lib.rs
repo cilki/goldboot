@@ -1,7 +1,7 @@
 use crate::qcow::Qcow3;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
 use anyhow::{Context, Result, bail};
-use binrw::{BinRead, BinReaderExt, BinWrite};
+use binrw::{BinRead, BinReaderExt, BinWrite, binrw};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,28 +86,6 @@ pub fn validate_ref_segment(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a host segment. Looser than `validate_ref_segment` — also
-/// allows `:` (so `localhost:8080` round-trips) but still rejects path
-/// separators, NULs, and reserved names.
-pub fn validate_host_segment(s: &str) -> Result<()> {
-    if s.is_empty() {
-        bail!("empty host");
-    }
-    if s.len() > 253 {
-        bail!("host '{}' too long", s);
-    }
-    if s == "." || s == ".." {
-        bail!("reserved host: '{}'", s);
-    }
-    for (i, b) in s.bytes().enumerate() {
-        let ok = b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':');
-        if !ok {
-            bail!("invalid byte 0x{:02x} at position {} in host '{}'", b, i, s);
-        }
-    }
-    Ok(())
-}
-
 /// Strip any `http://` or `https://` prefix from a host string.
 pub fn host_without_scheme(host: &str) -> &str {
     host.strip_prefix("https://")
@@ -124,8 +102,7 @@ pub fn host_without_scheme(host: &str) -> &str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
     /// Host, including any `http://` / `https://` scheme prefix if the
-    /// user typed one. Use [`Self::host_bare`] for the scheme-free form
-    /// and [`Self::host_or_local`] for library lookups.
+    /// user typed one. [`host_without_scheme`] removes it.
     pub host: Option<String>,
     pub name: String,
     pub tag: Option<String>,
@@ -206,24 +183,6 @@ impl ImageRef {
             name: name.to_string(),
             tag,
         })
-    }
-
-    /// Host with any `http://` / `https://` prefix removed.
-    pub fn host_bare(&self) -> Option<&str> {
-        self.host.as_deref().map(host_without_scheme)
-    }
-
-    /// Validate that `name` (and `tag`, when present) are well-formed.
-    /// `host`, when present, is checked with [`validate_host_segment`].
-    pub fn validate(&self) -> Result<()> {
-        validate_ref_segment(&self.name).context("invalid image name")?;
-        if let Some(tag) = &self.tag {
-            validate_ref_segment(tag).context("invalid image tag")?;
-        }
-        if let Some(host) = self.host_bare() {
-            validate_host_segment(host).context("invalid image host")?;
-        }
-        Ok(())
     }
 }
 
@@ -337,18 +296,21 @@ pub enum HeaderEncryptionType {
 }
 
 /// Metadata about an element within this image.
-#[derive(BinRead, BinWrite, Debug, Eq, PartialEq)]
+#[binrw]
+#[derive(Debug, Eq, PartialEq)]
 #[brw(big)]
 pub struct ElementHeader {
-    /// Length of the os field in bytes
-    pub os_length: u8,
+    #[br(temp)]
+    #[bw(try_calc = u8::try_from(os.len()))]
+    os_length: u8,
 
     /// Element OS type
     #[br(count = os_length)]
     pub os: Vec<u8>,
 
-    /// Length of the name field in bytes
-    pub name_length: u8,
+    #[br(temp)]
+    #[bw(try_calc = u8::try_from(name.len()))]
+    name_length: u8,
 
     /// Element name
     #[br(count = name_length)]
@@ -364,20 +326,19 @@ impl ElementHeader {
         String::from_utf8_lossy(&self.os).into_owned()
     }
 
-    pub fn new(os: &str, name: &str) -> Result<ElementHeader> {
-        Ok(ElementHeader {
-            os_length: u8::try_from(os.len()).context("OS string too long")?,
+    pub fn new(os: &str, name: &str) -> ElementHeader {
+        ElementHeader {
             os: os.as_bytes().to_vec(),
-            name_length: u8::try_from(name.len()).context("Name string too long")?,
             name: name.as_bytes().to_vec(),
-        })
+        }
     }
 }
 
 /// Contains metadata which is always plaintext. Anything potentially useful to
 /// an attacker should instead reside in the protected header unless the user
 /// may want to read it without decrypting the image first.
-#[derive(BinRead, BinWrite, Debug, Eq, PartialEq)]
+#[binrw]
+#[derive(Debug, Eq, PartialEq)]
 #[brw(magic = b"\xc0\x1d\xb0\x01", big)]
 pub struct PrimaryHeader {
     /// Format version
@@ -393,8 +354,9 @@ pub struct PrimaryHeader {
     /// The encryption type for metadata
     pub encryption_type: HeaderEncryptionType,
 
-    /// Number of elements in this image
-    pub element_count: u8,
+    #[br(temp)]
+    #[bw(try_calc = u8::try_from(elements.len()))]
+    element_count: u8,
 
     #[br(count = element_count)]
     pub elements: Vec<ElementHeader>,
@@ -402,16 +364,18 @@ pub struct PrimaryHeader {
     /// System architecture
     pub arch: ImageArch,
 
-    /// Length of the name field in bytes
-    pub name_length: u8,
+    #[br(temp)]
+    #[bw(try_calc = u8::try_from(name.len()))]
+    name_length: u8,
 
     /// Image name. Part of the `<host>/<name>:<tag>` reference; intrinsic
     /// to the image's identity.
     #[br(count = name_length)]
     pub name: Vec<u8>,
 
-    /// Length of the tag field in bytes
-    pub tag_length: u8,
+    #[br(temp)]
+    #[bw(try_calc = u8::try_from(tag.len()))]
+    tag_length: u8,
 
     /// Image tag. Part of the `<host>/<name>:<tag>` reference; intrinsic
     /// to the image's identity.
@@ -479,25 +443,17 @@ impl PrimaryHeader {
     /// Byte range `(offset, size)` of the netboot section, or `None` if the
     /// image has none (v2 image, or v3 built without netboot data).
     pub fn netboot_region(&self) -> Option<(u64, u64)> {
-        let offset = self.netboot_offset.unwrap_or(0);
-        let size = self.netboot_size.unwrap_or(0);
-        if offset == 0 || size == 0 {
-            None
-        } else {
-            Some((offset, size))
-        }
+        self.netboot_offset
+            .zip(self.netboot_size)
+            .filter(|&(offset, size)| offset != 0 && size != 0)
     }
 
     /// Byte range `(offset, size)` of the screenshot section, or `None` if
     /// the image has none (pre-v4 image, or built without a screenshot).
     pub fn screenshot_region(&self) -> Option<(u64, u64)> {
-        let offset = self.screenshot_offset.unwrap_or(0);
-        let size = self.screenshot_size.unwrap_or(0);
-        if offset == 0 || size == 0 {
-            None
-        } else {
-            Some((offset, size))
-        }
+        self.screenshot_offset
+            .zip(self.screenshot_size)
+            .filter(|&(offset, size)| offset != 0 && size != 0)
     }
 }
 
@@ -556,14 +512,15 @@ pub struct Directory {
 }
 
 /// Mapping of blocks to clusters within the image.
-#[derive(BinRead, BinWrite, Debug, Eq, PartialEq, Clone)]
+#[binrw]
+#[derive(Debug, Eq, PartialEq, Clone)]
 #[brw(big)]
 pub struct DigestTable {
-    /// Number of digests. This is the same as the number of blocks, but not necessarily
-    /// the same as the number of clusters.
-    pub digest_count: u32,
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(digest_table.len()))]
+    digest_count: u32,
 
-    /// Entry for each block
+    /// Entry for each block that isn't zero. Several can share a cluster.
     #[br(count = digest_count)]
     pub digest_table: Vec<DigestTableEntry>,
 }
@@ -600,25 +557,29 @@ pub struct Cluster {
 /// system during the build. Stored after the directory, always plaintext
 /// (netboot data is only written for unencrypted images), with kernel and
 /// initrd zstd-compressed individually.
-#[derive(BinRead, BinWrite, Debug, Eq, PartialEq, Clone)]
+#[binrw]
+#[derive(Debug, Eq, PartialEq, Clone)]
 #[brw(magic = b"GBNB", big)]
 pub struct NetbootSection {
-    /// Length of the cmdline field in bytes
-    pub cmdline_length: u16,
+    #[br(temp)]
+    #[bw(try_calc = u16::try_from(cmdline.len()))]
+    cmdline_length: u16,
 
     /// Kernel command line (UTF-8)
     #[br(count = cmdline_length)]
     pub cmdline: Vec<u8>,
 
-    /// Size of the compressed kernel in bytes
-    pub kernel_size: u32,
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(kernel.len()))]
+    kernel_size: u32,
 
     /// zstd-compressed kernel image
     #[br(count = kernel_size)]
     pub kernel: Vec<u8>,
 
-    /// Size of the compressed initrd in bytes
-    pub initrd_size: u32,
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(initrd.len()))]
+    initrd_size: u32,
 
     /// zstd-compressed initrd
     #[br(count = initrd_size)]
@@ -642,16 +603,10 @@ pub struct NetbootAssets {
 impl NetbootSection {
     /// Compress assets into their on-disk section form.
     pub fn from_assets(assets: &NetbootAssets) -> Result<Self> {
-        let kernel = zstd::encode_all(Cursor::new(assets.kernel.as_slice()), 0)?;
-        let initrd = zstd::encode_all(Cursor::new(assets.initrd.as_slice()), 0)?;
         Ok(Self {
-            cmdline_length: u16::try_from(assets.cmdline.len())
-                .context("kernel cmdline too long")?,
             cmdline: assets.cmdline.as_bytes().to_vec(),
-            kernel_size: u32::try_from(kernel.len()).context("kernel too large")?,
-            kernel,
-            initrd_size: u32::try_from(initrd.len()).context("initrd too large")?,
-            initrd,
+            kernel: zstd::encode_all(assets.kernel.as_slice(), 0)?,
+            initrd: zstd::encode_all(assets.initrd.as_slice(), 0)?,
         })
     }
 
@@ -669,24 +624,17 @@ impl NetbootSection {
 /// just before it was shut down. Stored after the directory (and netboot
 /// section, if any), always plaintext, so it's only written for unencrypted
 /// images.
-#[derive(BinRead, BinWrite, Debug, Eq, PartialEq, Clone)]
+#[binrw]
+#[derive(Debug, Eq, PartialEq, Clone)]
 #[brw(magic = b"GBSS", big)]
 pub struct ScreenshotSection {
-    /// Size of the PNG in bytes
-    pub png_size: u32,
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(png.len()))]
+    png_size: u32,
 
     /// PNG-encoded screenshot
     #[br(count = png_size)]
     pub png: Vec<u8>,
-}
-
-impl ScreenshotSection {
-    pub fn new(png: Vec<u8>) -> Result<Self> {
-        Ok(Self {
-            png_size: u32::try_from(png.len()).context("screenshot too large")?,
-            png,
-        })
-    }
 }
 
 /// Build an encryption key from the given password.
@@ -874,6 +822,17 @@ where
     })
 }
 
+/// Write a plaintext section at the end of a file and return its offset and
+/// size.
+fn append_section<T>(file: &mut File, section: &T) -> Result<(u64, u64)>
+where
+    T: for<'a> BinWrite<Args<'a> = ()>,
+{
+    let offset = file.stream_position()?;
+    section.write_be(file)?;
+    Ok((offset, file.stream_position()? - offset))
+}
+
 /// Read `size` bytes at `offset` of a file.
 fn read_region(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; size as usize];
@@ -991,51 +950,27 @@ impl ImageHandle {
     /// Load all sections into memory except the cluster table. If the image is
     /// encrypted, the sections will be decrypted.
     pub fn load(&mut self, password: Option<String>) -> Result<()> {
-        let mut file = File::open(&self.path)?;
-        let cipher = new_key(password.unwrap_or_default());
-        let header = &self.primary_header;
-        let enc = &header.encryption_type;
+        // The directory tells where the other sections are. open() already read
+        // it unless it's encrypted.
+        if self.directory.is_none() {
+            let header = &self.primary_header;
+            let bytes = read_region(
+                &mut File::open(&self.path)?,
+                header.directory_offset,
+                header.directory_size.into(),
+            )?;
+            self.directory = Some(decode_section(
+                &new_key(password.clone().unwrap_or_default()),
+                &header.encryption_type,
+                &bytes,
+                &header.directory_nonce,
+                "directory",
+            )?);
+        }
 
-        // The directory holds the nonces and sizes of the other sections, so
-        // it must be decoded first
-        let bytes = read_region(
-            &mut file,
-            header.directory_offset,
-            header.directory_size.into(),
-        )?;
-        let directory: Directory =
-            decode_section(&cipher, enc, &bytes, &header.directory_nonce, "directory")?;
-
-        // The protected header sits immediately after the primary header
-        let bytes = read_region(
-            &mut file,
-            self.primary_header_len()?,
-            directory.protected_size.into(),
-        )?;
-        let protected_header: ProtectedHeader = decode_section(
-            &cipher,
-            enc,
-            &bytes,
-            &directory.protected_nonce,
-            "protected",
-        )?;
-
-        let bytes = read_region(
-            &mut file,
-            directory.digest_table_offset,
-            directory.digest_table_size.into(),
-        )?;
-        let digest_table: DigestTable = decode_section(
-            &cipher,
-            enc,
-            &bytes,
-            &directory.digest_table_nonce,
-            "digest_table",
-        )?;
-
-        self.directory = Some(directory);
-        self.protected_header = Some(protected_header);
-        self.digest_table = Some(digest_table);
+        let manifest = parse_manifest(&self.read_manifest_blob()?, password)?;
+        self.protected_header = Some(manifest.protected_header);
+        self.digest_table = Some(manifest.digest_table);
         Ok(())
     }
 
@@ -1054,34 +989,25 @@ impl ImageHandle {
         // already stored in the primary header.
         let id = primary_header.content_id_hex();
 
-        if primary_header.encryption_type == HeaderEncryptionType::None {
-            // Read protected header
-            let protected_header: ProtectedHeader = file.read_be()?;
+        let (protected_header, directory) = match primary_header.encryption_type {
+            HeaderEncryptionType::None => {
+                // The protected header sits immediately after the primary header
+                let protected_header: ProtectedHeader = file.read_be()?;
+                file.seek(SeekFrom::Start(primary_header.directory_offset))?;
+                (Some(protected_header), Some(file.read_be()?))
+            }
+            HeaderEncryptionType::Aes256 => (None, None),
+        };
 
-            // Read directory
-            file.seek(SeekFrom::Start(primary_header.directory_offset))?;
-            let directory: Directory = file.read_be()?;
-
-            Ok(Self {
-                id,
-                primary_header,
-                protected_header: Some(protected_header),
-                digest_table: None,
-                directory: Some(directory),
-                path: path.to_path_buf(),
-                file_size: std::fs::metadata(path)?.len(),
-            })
-        } else {
-            Ok(Self {
-                id,
-                primary_header,
-                protected_header: None,
-                digest_table: None,
-                directory: None,
-                path: path.to_path_buf(),
-                file_size: std::fs::metadata(path)?.len(),
-            })
-        }
+        Ok(Self {
+            id,
+            primary_header,
+            protected_header,
+            digest_table: None,
+            directory,
+            path: path.to_path_buf(),
+            file_size: file.metadata()?.len(),
+        })
     }
 
     /// Compute the byte length of the primary header as serialised on
@@ -1222,15 +1148,6 @@ impl ImageHandle {
             );
         }
         Ok((start, end))
-    }
-
-    /// Modify the password and re-encrypt all encrypted sections. This doesn't
-    /// re-encrypt the clusters because they are encrypted with the cluster key.
-    pub fn change_password(&self, _old_password: String, new_password: String) -> Result<()> {
-        // Create the cipher and a RNG for the nonces
-        let _cipher = new_key(new_password);
-
-        todo!()
     }
 
     /// Write the image contents out to disk.
@@ -1602,11 +1519,8 @@ impl ImageWriter {
             } else {
                 HeaderEncryptionType::None
             },
-            element_count: u8::try_from(metadata.len()).context("Too many elements")?,
             elements: metadata,
-            name_length: u8::try_from(name.len()).context("name too long")?,
             name: name.into_bytes(),
-            tag_length: u8::try_from(tag.len()).context("tag too long")?,
             tag: tag.into_bytes(),
             content_id: [0u8; 32],
             netboot_offset: Some(0),
@@ -1666,7 +1580,6 @@ impl ImageWriter {
             protected_header,
             directory,
             digest_table: DigestTable {
-                digest_count: 0,
                 digest_table: vec![],
             },
             cluster_offsets: HashMap::new(),
@@ -1739,7 +1652,6 @@ impl ImageWriter {
         let encryption = self.primary_header.encryption_type.clone();
         self.primary_header.content_id = self.content_hasher.finalize().into();
 
-        self.digest_table.digest_count = self.digest_table.digest_table.len() as u32;
         let digest_table_bytes = encode_section(
             &self.header_cipher,
             &encryption,
@@ -1764,26 +1676,20 @@ impl ImageWriter {
 
         // The netboot and screenshot sections are always plaintext, so they
         // are skipped (with a warning) for encrypted images
-        let encrypted = encryption != HeaderEncryptionType::None;
-        if let Some(assets) = &self.netboot {
-            if encrypted {
-                warn!("netboot data cannot be stored in an encrypted image; skipping");
-            } else {
-                let offset = self.file.stream_position()?;
-                NetbootSection::from_assets(assets)?.write(&mut self.file)?;
+        if encryption == HeaderEncryptionType::None {
+            if let Some(assets) = &self.netboot {
+                let section = NetbootSection::from_assets(assets)?;
+                let (offset, size) = append_section(&mut self.file, &section)?;
                 self.primary_header.netboot_offset = Some(offset);
-                self.primary_header.netboot_size = Some(self.file.stream_position()? - offset);
+                self.primary_header.netboot_size = Some(size);
             }
-        }
-        if let Some(png) = self.screenshot.take() {
-            if encrypted {
-                warn!("a screenshot cannot be stored in an encrypted image; skipping");
-            } else {
-                let offset = self.file.stream_position()?;
-                ScreenshotSection::new(png)?.write(&mut self.file)?;
+            if let Some(png) = self.screenshot.take() {
+                let (offset, size) = append_section(&mut self.file, &ScreenshotSection { png })?;
                 self.primary_header.screenshot_offset = Some(offset);
-                self.primary_header.screenshot_size = Some(self.file.stream_position()? - offset);
+                self.primary_header.screenshot_size = Some(size);
             }
+        } else if self.netboot.is_some() || self.screenshot.is_some() {
+            warn!("netboot data and screenshots cannot be stored in an encrypted image; skipping");
         }
 
         self.file.seek(SeekFrom::Start(0))?;
@@ -1831,7 +1737,7 @@ pub mod test_support {
                 name: "synthetic".to_string(),
                 tag: "test".to_string(),
                 arch: ImageArch::Amd64,
-                metadata: vec![ElementHeader::new("test", "synthetic")?],
+                metadata: vec![ElementHeader::new("test", "synthetic")],
                 password: password.map(str::to_string),
                 netboot: netboot.cloned(),
                 screenshot: screenshot.map(<[u8]>::to_vec),
@@ -2058,7 +1964,6 @@ mod tests {
         assert_eq!(r.host.as_deref(), Some("localhost:8080"));
         assert_eq!(r.name, "archlinux");
         assert_eq!(r.tag.as_deref(), Some("v1"));
-        assert_eq!(r.host_bare(), Some("localhost:8080"));
     }
 
     #[test]
@@ -2073,7 +1978,10 @@ mod tests {
     fn image_ref_parse_scheme_attached_to_host() {
         let r = ImageRef::parse("https://reg.example.com/archlinux:v1").unwrap();
         assert_eq!(r.host.as_deref(), Some("https://reg.example.com"));
-        assert_eq!(r.host_bare(), Some("reg.example.com"));
+        assert_eq!(
+            r.host.as_deref().map(host_without_scheme),
+            Some("reg.example.com")
+        );
         assert_eq!(r.name, "archlinux");
         assert_eq!(r.tag.as_deref(), Some("v1"));
     }
@@ -2081,20 +1989,6 @@ mod tests {
     #[test]
     fn image_ref_parse_scheme_without_host_rejected() {
         assert!(ImageRef::parse("https://archlinux").is_err());
-    }
-
-    #[test]
-    fn image_ref_validate_accepts_well_formed() {
-        ImageRef::parse("registry.example.com/archlinux:v1.2.3")
-            .unwrap()
-            .validate()
-            .unwrap();
-    }
-
-    #[test]
-    fn image_ref_validate_rejects_bad_name() {
-        let r = ImageRef::parse("registry.example.com/arch linux").unwrap();
-        assert!(r.validate().is_err());
     }
 
     /// `PrimaryHeader.content_id` (populated during build) must match the
@@ -2211,7 +2105,7 @@ mod tests {
                 name: "sparse".to_string(),
                 tag: "test".to_string(),
                 arch: ImageArch::Amd64,
-                metadata: vec![ElementHeader::new("test", "sparse")?],
+                metadata: vec![ElementHeader::new("test", "sparse")],
                 password: Some("pw".to_string()),
                 netboot: None,
                 screenshot: None,
@@ -2223,7 +2117,7 @@ mod tests {
 
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("pw".to_string()))?;
-        assert_eq!(handle.digest_table.as_ref().unwrap().digest_count, 2);
+        assert_eq!(handle.digest_table.as_ref().unwrap().digest_table.len(), 2);
         handle.write(&dest_path, |_, _| {})?;
 
         assert_eq!(std::fs::read(&dest_path)?, expected);
@@ -2329,12 +2223,9 @@ mod tests {
             size: 8192,
             timestamp: 0,
             encryption_type: HeaderEncryptionType::None,
-            element_count: 0,
             elements: vec![],
             arch: ImageArch::Amd64,
-            name_length: 1,
             name: b"a".to_vec(),
-            tag_length: 1,
             tag: b"b".to_vec(),
             content_id: [0u8; 32],
             directory_nonce: [0u8; 12],

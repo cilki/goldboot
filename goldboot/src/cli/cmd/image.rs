@@ -82,7 +82,7 @@ fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
             None => "no".to_string(),
         }
     );
-    println!("Elements:    {}", primary_header.element_count);
+    println!("Elements:    {}", primary_header.elements.len());
     for (i, element) in primary_header.elements.iter().enumerate() {
         println!("  [{}] os={} name={}", i, element.os(), element.name());
     }

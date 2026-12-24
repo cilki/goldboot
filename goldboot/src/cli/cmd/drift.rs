@@ -30,7 +30,7 @@ pub fn run(image: &str, device: &str, registry: &super::RegistryArgs) -> Result<
 
     let progress = cluster_progress(
         ClusterPass::Verify,
-        digest_table.digest_count as usize,
+        digest_table.digest_table.len(),
         protected_header.block_size as u64,
     );
     ImageHandle::verify_with(&protected_header, &digest_table, device_path, progress)

@@ -359,7 +359,7 @@ impl Builder {
             .elements
             .iter()
             .map(|e| ElementHeader::new(e.0.os_name(), e.0.os_name()))
-            .collect::<Result<_>>()?;
+            .collect();
 
         // Multiboot disks have no single boot element, so a netboot
         // payload would be ambiguous.

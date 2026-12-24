@@ -420,7 +420,7 @@ impl AppState {
             .fetch_manifest(&name, &tag)
             .map_err(|e| e.to_string())?;
         let progress = self.new_progress((
-            manifest.digest_table.digest_count as usize,
+            manifest.digest_table.digest_table.len(),
             manifest.protected_header.block_size as u64,
         ));
         spawn_write(device, progress, move |device_path, record| {

@@ -68,7 +68,7 @@ impl Source {
                 dest,
                 cluster_progress(
                     ClusterPass::Write,
-                    manifest.digest_table.digest_count as usize,
+                    manifest.digest_table.digest_table.len(),
                     manifest.protected_header.block_size as u64,
                 ),
             ),
