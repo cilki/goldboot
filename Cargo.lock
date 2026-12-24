@@ -6360,9 +6360,9 @@ dependencies = [
 
 [[package]]
 name = "roniker"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2407327908696a9712ca62264827aa125a44423dad636370d22a4ca859d3c0f0"
+checksum = "b24799f448f922b7c0b7d4e0a161e91bc127f5adb094bc0b0b57ff56588a1b2e"
 dependencies = [
  "age",
  "anyhow",

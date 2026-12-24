@@ -222,9 +222,13 @@ impl BuildImage for NixOs {
                         "tar -xf /goldboot/flake.tar -C /tmp/flake".into(),
                     ],
                     // A system that comes from a flake has no use for the
-                    // channel of the install media
+                    // channel of the install media. Unlike for a
+                    // configuration.nix, build logs are only printed on
+                    // request, and without them a long build looks like a
+                    // stuck one to the serial wait.
                     format!(
-                        "nixos-install --no-root-passwd --no-channel-copy --flake {}",
+                        "nixos-install --no-root-passwd --no-channel-copy \
+                         --log-format raw-with-logs --flake {}",
                         shell_quote(&format!("/tmp/flake#{name}"))
                     ),
                 )
