@@ -1,13 +1,14 @@
 //! Shared `ansible-playbook` invocation for the ansible pre/post steps.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tracing::info;
 
-use crate::builder::ssh::SshConnection;
+use crate::builder::{qemu::LineLog, ssh::SshConnection};
 
 /// How ansible reaches its target: `Local` runs the playbook on the host
 /// itself; `Ssh` runs it against the VM's forwarded SSH port.
@@ -29,13 +30,40 @@ pub fn run_playbook(
 ) -> Result<()> {
     info!(%playbook, "Running ansible playbook");
 
-    let mut cmd = playbook_command(cwd, playbook, inventory, vars_files, extra_vars, connection)?;
+    run_logged(playbook_command(
+        cwd, playbook, inventory, vars_files, extra_vars, connection,
+    )?)
+}
 
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("failed to launch ansible-playbook: {e}"))?;
+/// Run a command on the registry host with its output in the build's log,
+/// failing if it exits with a nonzero code.
+fn run_logged(mut cmd: Command) -> Result<()> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+
+    // One pipe for both, so errors stay in order with the rest
+    let (mut output, writer) = std::io::pipe()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()
+        .with_context(|| format!("failed to launch {program}"))?;
+    // It holds the writing ends, and the output only ends once they're closed
+    drop(cmd);
+
+    let mut log = LineLog::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        match output.read(&mut buf)? {
+            0 => break,
+            n => log.push(&buf[..n]),
+        }
+    }
+    log.flush();
+
+    let status = child.wait()?;
     if !status.success() {
-        bail!("ansible-playbook exited with {status}");
+        bail!("{program} exited with {status}");
     }
     Ok(())
 }
@@ -60,15 +88,21 @@ fn playbook_command(
             // playbooks should target `hosts: all`.
             cmd.arg("-i")
                 .arg(inventory.unwrap_or("127.0.0.1,"))
-                .arg("--ssh-common-args")
-                .arg("-oStrictHostKeyChecking=no");
+                // One argument, or ansible-playbook takes the value for an
+                // option of its own
+                .arg("--ssh-common-args=-oStrictHostKeyChecking=no");
 
             let mut vars = serde_json::Map::new();
             vars.insert("ansible_port".into(), ssh.port.into());
             vars.insert("ansible_user".into(), ssh.username.clone().into());
             vars.insert(
                 "ansible_ssh_private_key_file".into(),
-                ssh.private_key.display().to_string().into(),
+                // Relative to the registry's directory when its --data-dir
+                // is, and ansible runs in another one
+                std::path::absolute(&ssh.private_key)?
+                    .display()
+                    .to_string()
+                    .into(),
             );
             vars.insert("ansible_connection".into(), "ssh".into());
             cmd.arg("-e")
@@ -92,6 +126,7 @@ fn playbook_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::qemu::OsCategory;
     use std::ffi::OsStr;
 
     fn args(cmd: &Command) -> Vec<&OsStr> {
@@ -129,5 +164,68 @@ mod tests {
         );
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
         Ok(())
+    }
+
+    #[test]
+    fn ssh_command_args() -> Result<()> {
+        let ssh = SshConnection {
+            username: "root".to_string(),
+            private_key: "data/id".into(),
+            port: 10022,
+            session: ssh2::Session::new()?,
+            os: OsCategory::Linux,
+        };
+        let cmd = playbook_command(
+            Path::new("/tmp"),
+            "post.yml",
+            None,
+            &None,
+            &None,
+            Connection::Ssh(&ssh),
+        )?;
+
+        let vars = serde_json::json!({
+            "ansible_connection": "ssh",
+            "ansible_port": 10022,
+            "ansible_ssh_private_key_file": std::env::current_dir()?.join("data/id"),
+            "ansible_user": "root",
+        })
+        .to_string();
+        assert_eq!(
+            args(&cmd),
+            vec![
+                "-i",
+                "127.0.0.1,",
+                "--ssh-common-args=-oStrictHostKeyChecking=no",
+                "-e",
+                &vars,
+                "post.yml",
+            ]
+        );
+        Ok(())
+    }
+
+    /// Whoever started the build only sees its log, so that has to say why a
+    /// playbook failed.
+    #[test]
+    fn output_is_logged() {
+        use crate::builder::session::BuildSession;
+        use crate::builds::{BuildLogLayer, capture_log};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let session = BuildSession::new(false);
+        let subscriber = tracing_subscriber::registry().with(BuildLogLayer);
+        let error = tracing::subscriber::with_default(subscriber, || {
+            let _capture = capture_log(session.clone());
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg("echo task; echo reason >&2; exit 2");
+            run_logged(cmd).unwrap_err()
+        });
+
+        assert_eq!(error.to_string(), "sh exited with exit status: 2");
+        assert_eq!(
+            session.logs(0).0,
+            ["DEBUG (step) task", "DEBUG (step) reason"]
+        );
     }
 }
