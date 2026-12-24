@@ -1,6 +1,5 @@
-use crate::boot::{
-    EspInfo, UKI_EFI_PATH, describe_boot_entry, goldboot_efi_path, register_boot_entry,
-};
+use crate::boot::{UKI_EFI_PATH, describe_boot_entry, goldboot_efi_path, register_boot_entry};
+use crate::gpt::PartitionEntry;
 use anyhow::{Context, Result, anyhow, bail};
 use dialoguer::Confirm;
 use indicatif::BinaryBytes;
@@ -265,11 +264,11 @@ pub fn run(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Build an [`EspInfo`] for the partition currently mounted at `/boot`. Used
-/// by the `install` command, which writes goldboot.efi onto the running
-/// system's ESP rather than a freshly-deployed disk. The partition is found
-/// through sysfs and read from its disk's GPT, like the ESPs of deployed disks.
-fn esp_from_boot_mount() -> Result<EspInfo> {
+/// Find the partition currently mounted at `/boot`. Used by the `install`
+/// command, which writes goldboot.efi onto the running system's ESP rather
+/// than a freshly-deployed disk. The partition is found through sysfs and read
+/// from its disk's GPT, like the ESPs of deployed disks.
+fn esp_from_boot_mount() -> Result<PartitionEntry> {
     use std::os::unix::fs::MetadataExt;
 
     let dev = std::fs::metadata("/boot")?.dev();
@@ -296,12 +295,10 @@ fn esp_from_boot_mount() -> Result<EspInfo> {
 
     let gpt = crate::gpt::read_gpt(&mut std::fs::File::open(&disk)?)?
         .with_context(|| format!("{} has no GPT", disk.display()))?;
-    let entry = gpt
-        .entries
-        .iter()
+    gpt.entries
+        .into_iter()
         .find(|e| e.index == number)
-        .with_context(|| format!("{} has no partition {number}", disk.display()))?;
-    Ok(entry.into())
+        .with_context(|| format!("{} has no partition {number}", disk.display()))
 }
 
 /// The available space of the filesystem mounted at `path` if it's `vfat`, the

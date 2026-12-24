@@ -19,9 +19,9 @@
 //! ([`GOLDBOOT_ESP_NAME`]). If all of these miss, the worst case is goldboot
 //! appearing in its own menu, which merely re-enters the menu when chosen.
 
-use crate::boot::{EspInfo, open_esp};
+use crate::boot::open_esp;
 use crate::fs::partition_device_path;
-use crate::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, Gpt};
+use crate::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, Gpt, PartitionEntry};
 use anyhow::Result;
 use std::{
     collections::HashSet,
@@ -114,7 +114,7 @@ impl BootTarget {
 #[derive(Debug, Clone)]
 pub struct DiskLoader {
     /// The ESP holding the loader, ready for `register_boot_entry`
-    pub esp: EspInfo,
+    pub esp: PartitionEntry,
     /// Loader path in EFI notation, e.g. "\\EFI\\alpine\\grubx64.efi"
     pub efi_path: String,
     /// Human-readable menu label, e.g. "alpine (vda2)"
@@ -346,7 +346,7 @@ fn build_menu(
         .filter(|loader| {
             !listed
                 .iter()
-                .any(|(_, option)| option.points_at(loader.esp.partition_guid, &loader.efi_path))
+                .any(|(_, option)| option.points_at(loader.esp.unique_guid, &loader.efi_path))
         })
         .collect();
 
@@ -461,7 +461,7 @@ pub fn scan_disk<S: Read + Write + Seek>(
         };
         for (loader_dir, file_name) in scan_esp_loaders(&fs) {
             loaders.push(DiskLoader {
-                esp: entry.into(),
+                esp: entry.clone(),
                 efi_path: format!("\\EFI\\{loader_dir}\\{file_name}"),
                 label: if loader_dir.eq_ignore_ascii_case("BOOT") {
                     format!("fallback ({part_dev})")
@@ -514,7 +514,7 @@ fn scan_esp_loaders<T: fatfs::ReadWriteSeek>(fs: &fatfs::FileSystem<T>) -> Vec<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpt::{PartitionEntry, read_gpt, write_gpt};
+    use crate::gpt::{read_gpt, write_gpt};
     use std::io::{Cursor, SeekFrom};
 
     const SECTOR: u64 = 512;
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(targets[0].label, "alpine (vda1)");
         assert_eq!(targets[1].efi_path, "\\EFI\\BOOT\\BOOTX64.EFI");
         assert_eq!(targets[1].label, "fallback (vda1)");
-        assert_eq!(targets[0].esp.partition_number, 1);
+        assert_eq!(targets[0].esp.index, 1);
         Ok(())
     }
 
@@ -743,11 +743,14 @@ mod tests {
 
     fn loader(partition: Uuid, dir: &str, file: &str) -> DiskLoader {
         DiskLoader {
-            esp: EspInfo {
-                partition_number: 2,
-                partition_start_lba: 2048,
-                partition_size_lba: 4096,
-                partition_guid: partition,
+            esp: PartitionEntry {
+                index: 2,
+                type_guid: ESP_TYPE_GUID,
+                unique_guid: partition,
+                first_lba: 2048,
+                last_lba: 6143,
+                attributes: 0,
+                name: "esp".into(),
             },
             efi_path: format!("\\EFI\\{dir}\\{file}"),
             label: format!("{dir} (vda2)"),

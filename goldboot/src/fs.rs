@@ -114,7 +114,7 @@ pub fn resize_partition_fs(parent: &Path, extended: &PartitionEntry) -> Result<(
     // size. Without this guard, a stale kernel size silently turns the resize
     // into a no-op (the filesystem is "already" the partition size as far as
     // the kernel knows), and the disk reboots with the same small FS.
-    let expected_size = (extended.last_lba - extended.first_lba + 1) * 512;
+    let expected_size = extended.sectors() * 512;
     let kernel_size = File::open(&partition_path)?.seek(SeekFrom::End(0))?;
     if kernel_size != expected_size {
         return Err(anyhow!(

@@ -46,6 +46,11 @@ impl PartitionEntry {
     pub fn is_used(&self) -> bool {
         self.type_guid != Uuid::nil()
     }
+
+    /// Its size in sectors.
+    pub fn sectors(&self) -> u64 {
+        self.last_lba - self.first_lba + 1
+    }
 }
 
 /// Parsed GPT: primary header, entries (only used ones), and the raw entries blob.

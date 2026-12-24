@@ -16,7 +16,7 @@
 //!   from its own ESP.
 
 use anyhow::{Context, Result, bail};
-use goldboot::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, Gpt, PartitionEntry, read_gpt, write_gpt};
+use goldboot::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, PartitionEntry, read_gpt, write_gpt};
 use goldboot_image::{ImageArch, qcow::Qcow3};
 use std::{
     fs::File,
@@ -86,14 +86,6 @@ pub fn merge_qcows(
     result
 }
 
-/// A planned copy of one source partition into the merged disk.
-struct PartitionCopy {
-    source: usize,
-    source_first_lba: u64,
-    dest_first_lba: u64,
-    sectors: u64,
-}
-
 /// Merge multiple single-OS GPT disks into one raw disk image at `dest_path`.
 /// `goldboot_efi` is written to `EFI/BOOT/<boot_file_name>` on a fresh ESP
 /// leading the disk. Returns the size of the merged disk in bytes.
@@ -103,71 +95,48 @@ pub fn merge_disks<S: Read + Seek>(
     goldboot_efi: &[u8],
     boot_file_name: &str,
 ) -> Result<u64> {
-    let mut disks: Vec<Gpt> = Vec::new();
-    for (i, source) in sources.iter_mut().enumerate() {
-        let gpt =
-            read_gpt(source)?.with_context(|| format!("element {i} has no GPT partition table"))?;
-        if !gpt.entries.iter().any(|e| e.type_guid == ESP_TYPE_GUID) {
-            bail!("element {i} has no EFI system partition");
-        }
-        disks.push(gpt);
-    }
-
-    // Plan the merged layout: a fresh goldboot ESP first, then every
-    // partition of every element in element order.
-    let mut entries: Vec<PartitionEntry> = Vec::new();
-    let mut copies: Vec<PartitionCopy> = Vec::new();
-    let mut next_lba = ALIGN_SECTORS;
-
-    let place = |entries: &mut Vec<PartitionEntry>,
-                 copies: &mut Vec<PartitionCopy>,
-                 next_lba: &mut u64,
-                 source: usize,
-                 entry: &PartitionEntry| {
-        let sectors = entry.last_lba - entry.first_lba + 1;
-        let first = *next_lba;
-        entries.push(PartitionEntry {
-            index: entries.len() as u32 + 1,
-            first_lba: first,
-            last_lba: first + sectors - 1,
-            ..entry.clone()
-        });
-        copies.push(PartitionCopy {
-            source,
-            source_first_lba: entry.first_lba,
-            dest_first_lba: first,
-            sectors,
-        });
-        *next_lba = (first + sectors).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
-    };
-
     // Size the goldboot ESP for the EFI binary plus FAT overhead and slack.
     let esp_bytes = (goldboot_efi.len() as u64 + goldboot_efi.len() as u64 / 20 + 4 * 1024 * 1024)
         .max(16 * 1024 * 1024);
-    let esp_sectors = esp_bytes.div_ceil(SECTOR).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
+    let esp_sectors = esp_bytes.div_ceil(SECTOR).next_multiple_of(ALIGN_SECTORS);
+    let mut next_lba = ALIGN_SECTORS + esp_sectors;
     let goldboot_esp = PartitionEntry {
         index: 1,
         type_guid: ESP_TYPE_GUID,
         unique_guid: Uuid::new_v4(),
-        first_lba: next_lba,
-        last_lba: next_lba + esp_sectors - 1,
+        first_lba: ALIGN_SECTORS,
+        last_lba: next_lba - 1,
         attributes: 0,
         name: GOLDBOOT_ESP_NAME.into(),
     };
-    entries.push(goldboot_esp.clone());
-    next_lba = (goldboot_esp.last_lba + 1).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
 
-    for (i, disk) in disks.iter().enumerate() {
-        let mut parts: Vec<PartitionEntry> = disk.entries.to_vec();
-        parts.sort_by_key(|e| e.first_lba);
-        for entry in parts {
-            place(&mut entries, &mut copies, &mut next_lba, i, &entry);
+    // Plan the merged layout: the goldboot ESP first, then every partition of
+    // every element in element order.
+    let mut entries = vec![goldboot_esp.clone()];
+    // The element each of those partitions is from, and its first LBA there
+    let mut origins = Vec::new();
+    for (i, source) in sources.iter_mut().enumerate() {
+        let mut gpt =
+            read_gpt(source)?.with_context(|| format!("element {i} has no GPT partition table"))?;
+        if !gpt.entries.iter().any(|e| e.type_guid == ESP_TYPE_GUID) {
+            bail!("element {i} has no EFI system partition");
+        }
+        gpt.entries.sort_by_key(|e| e.first_lba);
+        for entry in gpt.entries {
+            origins.push((i, entry.first_lba));
+            let first_lba = next_lba;
+            next_lba = (first_lba + entry.sectors()).next_multiple_of(ALIGN_SECTORS);
+            entries.push(PartitionEntry {
+                index: entries.len() as u32 + 1,
+                first_lba,
+                last_lba: first_lba + entry.sectors() - 1,
+                ..entry
+            });
         }
     }
 
     // Room for the backup GPT (33 sectors) after the last partition.
-    let total_sectors =
-        (entries.last().unwrap().last_lba + 34).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
+    let total_sectors = (entries.last().unwrap().last_lba + 34).next_multiple_of(ALIGN_SECTORS);
     let disk_size = total_sectors * SECTOR;
 
     info!(
@@ -187,20 +156,20 @@ pub fn merge_disks<S: Read + Seek>(
 
     write_gpt(&mut dest, disk_size, &entries)?;
 
-    for copy in &copies {
+    for (entry, (source, source_first_lba)) in entries[1..].iter().zip(origins) {
         debug!(
-            source = copy.source,
-            source_first_lba = copy.source_first_lba,
-            dest_first_lba = copy.dest_first_lba,
-            sectors = copy.sectors,
+            source,
+            source_first_lba,
+            dest_first_lba = entry.first_lba,
+            sectors = entry.sectors(),
             "Copying partition"
         );
         copy_range(
-            &mut sources[copy.source],
+            &mut sources[source],
             &mut dest,
-            copy.source_first_lba * SECTOR,
-            copy.dest_first_lba * SECTOR,
-            copy.sectors * SECTOR,
+            source_first_lba * SECTOR,
+            entry.first_lba * SECTOR,
+            entry.sectors() * SECTOR,
         )?;
     }
 
@@ -242,9 +211,7 @@ fn write_goldboot_esp(
     {
         let boot_dir = fs.root_dir().create_dir("EFI")?.create_dir("BOOT")?;
         let mut file = boot_dir.create_file(boot_file_name)?;
-        for chunk in goldboot_efi.chunks(1 << 20) {
-            file.write_all(chunk)?;
-        }
+        file.write_all(goldboot_efi)?;
     }
 
     // Flush eagerly so write errors surface here instead of being swallowed
@@ -359,7 +326,7 @@ mod tests {
 
         // Fill the root partition with a recognizable pattern
         disk.seek(SeekFrom::Start(root.first_lba * SECTOR))?;
-        let pattern = vec![fill; ((root.last_lba - root.first_lba + 1) * SECTOR) as usize];
+        let pattern = vec![fill; (root.sectors() * SECTOR) as usize];
         disk.write_all(&pattern)?;
 
         disk.seek(SeekFrom::Start(0))?;
@@ -434,7 +401,7 @@ mod tests {
         assert_eq!(gpt.entries[4].type_guid, LINUX_FS_GUID);
         assert_ne!(gpt.entries[2].unique_guid, gpt.entries[4].unique_guid);
         for entry in [&gpt.entries[2], &gpt.entries[4]] {
-            assert_eq!(entry.last_lba - entry.first_lba + 1, 4096);
+            assert_eq!(entry.sectors(), 4096);
         }
 
         // Partition contents were copied to their new locations
@@ -528,7 +495,7 @@ mod tests {
             (&gpt.entries[0], FAKE_UKI),
             (&gpt.entries[1], b"bootloader 0".as_slice()),
         ] {
-            let mut esp = vec![0u8; ((entry.last_lba - entry.first_lba + 1) * SECTOR) as usize];
+            let mut esp = vec![0u8; (entry.sectors() * SECTOR) as usize];
             reader.seek(SeekFrom::Start(entry.first_lba * SECTOR))?;
             reader.read_exact(&mut esp)?;
             assert!(esp.windows(needle.len()).any(|w| w == needle));

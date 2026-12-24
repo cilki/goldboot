@@ -7,7 +7,6 @@ use efivar::{
 };
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
-use uuid::Uuid;
 
 use crate::gpt::{PartitionEntry, find_esp};
 
@@ -23,40 +22,18 @@ pub const DEFAULT_EFI_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 /// Where goldboot.efi goes on an ESP, next to the images it boots.
 pub const UKI_EFI_PATH: &str = "\\goldboot\\goldboot.efi";
 
-/// Everything the firmware needs to address a single GPT partition (the ESP)
-/// via an EFI_DEVICE_PATH HARD_DRIVE node.
-///
-/// `partition_start_lba` and `partition_size_lba` are both in logical blocks
-/// (UEFI spec §10.3.5.1), not bytes.
-#[derive(Clone, Debug)]
-pub struct EspInfo {
-    pub partition_number: u32,
-    pub partition_start_lba: u64,
-    pub partition_size_lba: u64,
-    pub partition_guid: Uuid,
-}
-
-impl From<&PartitionEntry> for EspInfo {
-    fn from(entry: &PartitionEntry) -> Self {
-        Self {
-            partition_number: entry.index,
-            partition_start_lba: entry.first_lba,
-            partition_size_lba: entry.last_lba - entry.first_lba + 1,
-            partition_guid: entry.unique_guid,
-        }
-    }
-}
-
-fn build_file_path_list(esp: &EspInfo, efi_path: &str) -> FilePathList {
+/// The device path firmware finds `efi_path` on the partition `esp` by. Its
+/// start and size are in sectors (UEFI spec §10.3.5.1), not bytes.
+fn build_file_path_list(esp: &PartitionEntry, efi_path: &str) -> FilePathList {
     FilePathList {
         file_path: FilePath {
             path: efi_path.to_owned(),
         },
         hard_drive: EFIHardDrive {
-            partition_number: esp.partition_number,
-            partition_start: esp.partition_start_lba,
-            partition_size: esp.partition_size_lba,
-            partition_sig: esp.partition_guid,
+            partition_number: esp.index,
+            partition_start: esp.first_lba,
+            partition_size: esp.sectors(),
+            partition_sig: esp.unique_guid,
             format: 0x02,
             sig_type: EFIHardDriveType::Gpt,
         },
@@ -112,7 +89,7 @@ fn pick_boot_id(manager: &dyn efivar::VarManager, description: &str) -> Result<(
 ///
 /// Returns the boot entry ID that was written.
 pub fn register_boot_entry(
-    esp: &EspInfo,
+    esp: &PartitionEntry,
     description: &str,
     efi_path: &str,
     boot_next: bool,
@@ -181,9 +158,7 @@ pub fn add_to_boot_order(boot_id: u16) -> Result<()> {
 pub fn register_deployed_boot_entry(device: &Path) {
     match find_esp(device) {
         Ok(Some(esp)) => {
-            if let Err(err) =
-                register_boot_entry(&(&esp).into(), "goldboot", DEFAULT_EFI_PATH, true)
-            {
+            if let Err(err) = register_boot_entry(&esp, "goldboot", DEFAULT_EFI_PATH, true) {
                 warn!(error = ?err, "Failed to register EFI boot entry");
             }
         }
@@ -194,7 +169,7 @@ pub fn register_deployed_boot_entry(device: &Path) {
 
 /// Describe what [`register_boot_entry`] would do, without writing anything.
 pub fn describe_boot_entry(
-    esp: &EspInfo,
+    esp: &PartitionEntry,
     description: &str,
     efi_path: &str,
     boot_next: bool,
@@ -233,7 +208,7 @@ fn esp_of(device: &Path) -> Result<PartitionEntry> {
 /// alone.
 pub fn install_boot_entry(device: &Path, description: &str) -> Result<u16> {
     let esp = esp_of(device)?;
-    let boot_id = register_boot_entry(&(&esp).into(), description, DEFAULT_EFI_PATH, false)?;
+    let boot_id = register_boot_entry(&esp, description, DEFAULT_EFI_PATH, false)?;
     add_to_boot_order(boot_id)?;
     Ok(boot_id)
 }
@@ -329,7 +304,7 @@ pub fn install_uki(device: &Path, source: &UkiSource) -> Result<u16> {
     write_to_esp(&mut disk, &esp, UKI_EFI_PATH, &data)?;
     disk.sync_all()?;
     drop(disk);
-    let boot_id = register_boot_entry(&(&esp).into(), "goldboot", UKI_EFI_PATH, true)?;
+    let boot_id = register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true)?;
     add_to_boot_order(boot_id)?;
     Ok(boot_id)
 }
@@ -422,6 +397,7 @@ mod tests {
     use super::*;
     use crate::gpt::{ESP_TYPE_GUID, write_gpt};
     use std::io::Cursor;
+    use uuid::Uuid;
 
     const MIB: u64 = 1024 * 1024;
 
