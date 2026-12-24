@@ -4,7 +4,7 @@
 # system. Takes:
 #   GB_HOSTNAME
 #   GB_ROOT_PASSWORD  root's password
-#   GB_USERS          more users, one per line as name:password:sudo
+#   GB_USERS          more users, one per line as name:sudo:password
 #   GB_PACKAGES       packages to install with pacman, space separated
 set -euo pipefail
 
@@ -103,7 +103,10 @@ for partset in A B; do
 
 	# Homes are on a partition the copies share, so IDs have to match
 	uid=1001
-	while IFS=: read -r name password sudo; do
+	while IFS= read -r user; do
+		# Not split by read, which can drop a colon the password ends in
+		name=${user%%:*} user=${user#*:}
+		sudo=${user%%:*} password=${user#*:}
 		[ -n "$name" ] || continue
 		if ! in_target id "$name" >/dev/null 2>&1; then
 			in_target useradd -M -U -u "$uid" -s /bin/bash "$name"

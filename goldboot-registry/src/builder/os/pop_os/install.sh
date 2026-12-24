@@ -5,7 +5,7 @@
 #   GB_HOSTNAME, GB_KEYBOARD, GB_LANG, GB_TIMEZONE
 #   GB_USERNAME, GB_PASSWORD  the primary user, which distinst creates
 #   GB_ROOT_PASSWORD          root's password
-#   GB_USERS                  more users, one per line as name:password:sudo
+#   GB_USERS                  more users, one per line as name:sudo:password
 #   GB_PACKAGES               packages to install, space separated
 #   GB_NTP                    "true" to keep time synchronization enabled
 set -eux
@@ -53,7 +53,10 @@ printf '%s\n' "$GB_TIMEZONE" >"$TARGET/etc/timezone"
 
 printf '%s\n' "root:$GB_ROOT_PASSWORD" | in_target chpasswd
 
-printf '%s\n' "$GB_USERS" | while IFS=: read -r name password sudo; do
+printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
+	# Not split by read, which can drop a colon the password ends in
+	name=${user%%:*} user=${user#*:}
+	sudo=${user%%:*} password=${user#*:}
 	[ -n "$name" ] || continue
 	in_target useradd -m -s /bin/bash "$name"
 	printf '%s\n' "$name:$password" | in_target chpasswd

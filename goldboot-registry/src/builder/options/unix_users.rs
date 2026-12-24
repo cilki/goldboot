@@ -51,15 +51,16 @@ impl UnixUsers {
     }
 
     /// The accounts to create as install scripts read them: one per line as
-    /// `name:password:sudo`, where sudo is 0 or 1.
+    /// `name:sudo:password`, where sudo is 0 or 1. The password is last because
+    /// it can contain colons.
     pub fn script_lines(&self) -> String {
         self.others()
             .map(|u| {
                 format!(
                     "{}:{}:{}",
                     u.username,
-                    u.password.expose(),
-                    u8::from(u.sudo)
+                    u8::from(u.sudo),
+                    u.password.expose()
                 )
             })
             .collect::<Vec<_>>()
@@ -85,6 +86,34 @@ impl Validate for UnixUsers {
                     "A user named 'root' is required; its password is the root password".into(),
                 ),
             );
+        }
+        // Accounts are given to the installed system as lines of fields
+        // separated by colons (see `script_lines`, and chpasswd's input)
+        for user in &self.0 {
+            if user.username.contains([':', '\n']) {
+                errors.add(
+                    "users",
+                    ValidationError::new("username").with_message(
+                        format!(
+                            "User name {:?} can't contain a colon or a line break",
+                            user.username
+                        )
+                        .into(),
+                    ),
+                );
+            }
+            if user.password.expose().contains('\n') {
+                errors.add(
+                    "users",
+                    ValidationError::new("password").with_message(
+                        format!(
+                            "The password of user {:?} can't contain a line break",
+                            user.username
+                        )
+                        .into(),
+                    ),
+                );
+            }
         }
 
         if errors.is_empty() {
@@ -155,8 +184,59 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alice", "bob"]
         );
-        assert_eq!(users.script_lines(), "alice:pw:1\nbob:pw2:0");
+        assert_eq!(users.script_lines(), "alice:1:pw\nbob:0:pw2");
         assert_eq!(users.secrets(), ["pw", "toor", "pw2"]);
+        Ok(())
+    }
+
+    fn alice(username: &str, password: &str) -> UnixUsers {
+        let mut users = UnixUsers::with_root("toor");
+        users.0.push(UnixUser {
+            username: username.to_string(),
+            password: Secret::new(password.to_string()),
+            sudo: true,
+        });
+        users
+    }
+
+    #[test]
+    fn users_have_to_fit_on_a_line() {
+        assert!(alice("alice", ":pa:ss:").validate().is_ok());
+        assert!(alice("al:ice", "pw").validate().is_err());
+        assert!(alice("al\nice", "pw").validate().is_err());
+        let e = alice("alice", "pa\nss").validate().unwrap_err();
+        assert!(e.to_string().contains("\"alice\""), "{e}");
+        assert!(UnixUsers::with_root("to\nor").validate().is_err());
+    }
+
+    /// Runs the lines of each `install.sh` that split up a user.
+    #[test]
+    fn install_scripts_read_script_lines() -> Result<()> {
+        for (os, script) in [
+            ("pop_os", include_str!("../os/pop_os/install.sh")),
+            ("steam_os", include_str!("../os/steam_os/install.sh")),
+            ("tiny_core", include_str!("../os/tiny_core/install.sh")),
+        ] {
+            let start = script.find("while IFS= read -r user").expect(os);
+            let len = script[start..].find("[ -n \"$name\" ]").expect(os);
+            let split = &script[start..start + len];
+
+            for password in ["pw", "pa:ss", "pass:", ":pa::ss::", " a\\b ", ""] {
+                let output = std::process::Command::new("sh")
+                    .arg("-euc")
+                    .arg(format!(
+                        "printf '%s\\n' \"$GB_USERS\" | {split}\n\
+                         printf '%s\\n' \"$name\" \"$sudo\" \"$password\"; done"
+                    ))
+                    .env("GB_USERS", alice("alice", password).script_lines())
+                    .output()?;
+                assert_eq!(
+                    String::from_utf8(output.stdout)?,
+                    format!("alice\n1\n{password}\n"),
+                    "{os}"
+                );
+            }
+        }
         Ok(())
     }
 

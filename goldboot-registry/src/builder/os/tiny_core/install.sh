@@ -5,7 +5,7 @@
 #   GB_ROOT_PASSWORD root's password
 #   GB_GUI           "1" to install the ISO's X/GUI extensions (cde)
 #   GB_PACKAGES      extensions to install, space separated
-#   GB_USERS         users, one per line as name:password:sudo (sudo is 0 or 1)
+#   GB_USERS         users, one per line as name:sudo:password (sudo is 0 or 1)
 set -eux
 
 DISK=/dev/vda
@@ -67,7 +67,10 @@ fi
 # Users and passwords live in /etc, which the initrd recreates at every boot,
 # so they're kept in the backup that Tiny Core restores from the tce directory
 set_password root "$GB_ROOT_PASSWORD"
-printf '%s\n' "$GB_USERS" | while IFS=: read -r name password sudo; do
+printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
+	# Not split by read, which can drop a colon the password ends in
+	name=${user%%:*} user=${user#*:}
+	sudo=${user%%:*} password=${user#*:}
 	[ -n "$name" ] || continue
 	adduser -D -G staff "$name"
 	set_password "$name" "$password"
