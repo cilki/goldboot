@@ -100,6 +100,7 @@ pub fn build_detail(build: &BuildStatus) -> String {
             }
             (BuildPhase::Converting, None) => "Converting the image".into(),
             (BuildPhase::Merging, _) => "Merging the elements".into(),
+            (BuildPhase::Reorganizing, _) => "Laying it out like the previous image".into(),
             (BuildPhase::Storing, _) => "Storing the image".into(),
             _ if build.vm.is_none() => "Preparing".into(),
             _ if build.command > 0 => format!("Running command {}", build.command),

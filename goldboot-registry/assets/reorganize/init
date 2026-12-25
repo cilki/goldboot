@@ -1,0 +1,153 @@
+#!/bin/sh
+# The init of the VM that lays out a new image like the previous one (see
+# builder/reorganize.rs). Its drives are found by their serial numbers:
+#
+#   new      the disk of the new image, which this changes
+#   old      the disk of the previous image, which this changes too
+#   modloop  Alpine's kernel modules
+#
+# The files of each filesystem in $goldboot_partitions (set on the kernel's
+# command line) are synced from the new disk onto the old one, where files that
+# didn't change keep their blocks. The result then replaces the filesystem on
+# the new disk.
+
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+if [ "$1" != run ]; then
+    /bin/busybox --install -s
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs dev /dev
+    sh -e /init run </dev/null
+    echo "goldboot: exit $?"
+    poweroff -f
+fi
+
+disk() {
+    for serial in /sys/block/*/serial; do
+        if [ "$(cat "$serial")" = "$1" ]; then
+            basename "$(dirname "$serial")"
+            return
+        fi
+    done
+    echo "there is no drive '$1'" >&2
+    return 1
+}
+
+# How often each file is linked
+links() {
+    (cd "$1" && find . -xdev ! -type d -exec stat -c '%h %n' {} + | sort)
+}
+
+# The attributes (chattr) of the files that have any that can be set
+attributes() {
+    lsattr -Ra "$1" 2>/dev/null | awk -v root="$1" '
+        /^[-A-Za-z]+ / {
+            flags = $1
+            gsub(/[^aAdDijsStTu]/, "", flags)
+            sub(/^[^ ]+ /, "")
+            if (flags != "") print flags, substr($0, length(root) + 1)
+        }' | sort
+}
+
+# Add (+) or remove (-) the attributes listed on stdin
+change_attributes() {
+    while IFS= read -r line; do
+        chattr "$1${line%% *}" "$2${line#* }" || return 1
+    done
+}
+
+# What has to be the same for one filesystem to take the place of the other:
+# a bootloader may not support features the previous image had
+shape() {
+    dumpe2fs -h "$1" 2>/dev/null |
+        grep -E '^(Filesystem features|Inode count|Block count|Reserved block count|Block size|Blocks per group|Inode size|Default mount options):'
+}
+
+field() {
+    dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^$2: *//p"
+}
+
+# Replay the journal and check the filesystem. Exits with 1 if it corrected
+# something, which is fine.
+check() {
+    e2fsck -fp "$1" || [ $? -eq 1 ]
+}
+
+sync_files() {
+    rsync -aHAX --numeric-ids --checksum --delete-before "$@" /new/ /old/
+}
+
+reorganize() {
+    new=/dev/$1 old=/dev/$2
+    check "$new"
+    check "$old"
+    if [ "$(shape "$new")" != "$(shape "$old")" ]; then
+        echo "goldboot: $1 was made with other options than before; leaving it as it is"
+        return
+    fi
+
+    mount -t ext4 -o ro "$new" /new
+    mount -t ext4 -o noatime "$old" /old
+
+    # Attributes like immutable get in the way of changing files
+    attributes /old >/tmp/attributes
+    change_attributes - /old </tmp/attributes
+
+    # rsync adds missing links but keeps extra ones, so files that were linked
+    # to others than they are now have to be copied again
+    links /new >/tmp/new
+    links /old >/tmp/old
+    comm -13 /tmp/new /tmp/old | cut -d' ' -f2- | while IFS= read -r file; do
+        rm -f "/old/$file"
+    done
+
+    sync_files
+    attributes /new >/tmp/attributes
+    change_attributes + /old </tmp/attributes
+
+    # Trust nothing: read both back
+    sync
+    echo 3 >/proc/sys/vm/drop_caches
+    sync_files --dry-run --itemize-changes >/tmp/differences
+    links /old >/tmp/old
+    attributes /old >/tmp/old-attributes
+    if [ -s /tmp/differences ] || ! cmp /tmp/new /tmp/old ||
+        ! cmp /tmp/attributes /tmp/old-attributes; then
+        head /tmp/differences
+        echo "the files on $2 differ from those on $1" >&2
+        return 1
+    fi
+
+    umount /new /old
+    check "$old"
+    tune2fs -L "$(field "$new" 'Filesystem volume name' | sed 's/^<none>$//')" \
+        -U "$(field "$new" 'Filesystem UUID')" "$old"
+
+    # Only copies blocks in use, so nothing of the deleted files gets into the
+    # new image
+    blkdiscard "$new"
+    e2image -ra "$old" "$new"
+    e2fsck -fn "$new"
+    echo "goldboot: reorganized $1"
+}
+
+for module in virtio_pci virtio_blk virtio_net af_packet loop squashfs; do
+    modprobe -q $module || true
+done
+mkdir -p /modloop /new /old /tmp
+mount -t squashfs -o ro "/dev/$(disk modloop)" /modloop
+mount -o bind /modloop/modules /lib/modules
+modprobe ext4
+
+ip link set lo up
+ip link set eth0 up
+udhcpc -i eth0 -n -q
+apk add --no-progress --no-cache --initdb --repository "$goldboot_repository" \
+    e2fsprogs e2fsprogs-extra rsync
+
+new_disk=$(disk new)
+old_disk=$(disk old)
+for partition in $(echo "$goldboot_partitions" | tr , ' '); do
+    reorganize "$new_disk$partition" "$old_disk$partition"
+done

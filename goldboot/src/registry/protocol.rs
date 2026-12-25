@@ -289,6 +289,8 @@ pub enum BuildPhase {
     Running,
     /// Combining the elements' disks into one multiboot disk.
     Merging,
+    /// Laying out the finished disk like the previous image's.
+    Reorganizing,
     /// Converting the finished disk into a goldboot image.
     Converting,
     /// Moving the finished image into the library.
