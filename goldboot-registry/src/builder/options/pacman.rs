@@ -10,18 +10,20 @@ use validator::{Validate, ValidationError, ValidationErrors};
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Pacman(pub Vec<String>);
 
+/// Whether pacman could have a package (or repository) with the given name.
+pub(super) fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c))
+}
+
 /// Check that pacman could have a package with the given name, which may start
 /// with its repository.
 fn check_name(name: &str) -> std::result::Result<(), String> {
-    let valid = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with(['-', '.'])
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c))
-    };
     let (repository, package) = name.split_once('/').unwrap_or(("extra", name));
-    if valid(repository) && valid(package) {
+    if is_valid_name(repository) && is_valid_name(package) {
         Ok(())
     } else {
         Err(format!(
@@ -31,41 +33,60 @@ fn check_name(name: &str) -> std::result::Result<(), String> {
     }
 }
 
-impl Validate for Pacman {
-    fn validate(&self) -> std::result::Result<(), ValidationErrors> {
-        let mut errors = ValidationErrors::new();
-        for message in self.0.iter().filter_map(|name| check_name(name).err()) {
-            errors.add(
-                "name",
-                ValidationError::new("pacman").with_message(message.into()),
-            );
+/// Validate every name in a list of packages.
+pub(super) fn validate_names(
+    names: &[String],
+    check_name: fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), ValidationErrors> {
+    let mut errors = ValidationErrors::new();
+    for message in names.iter().filter_map(|name| check_name(name).err()) {
+        errors.add(
+            "name",
+            ValidationError::new("package").with_message(message.into()),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Ask for packages to add to a list until a blank answer.
+pub(super) fn prompt_names(
+    names: &mut Vec<String>,
+    prompter: &mut dyn Prompter,
+    prompt: &str,
+    check_name: fn(&str) -> std::result::Result<(), String>,
+) -> Result<()> {
+    loop {
+        let name = prompter.input(prompt, None, true)?;
+        if name.is_empty() {
+            return Ok(());
         }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        match check_name(&name) {
+            Ok(()) => names.push(name),
+            Err(e) => prompter.notify(&e),
         }
+    }
+}
+
+impl Validate for Pacman {
+    fn validate(&self) -> std::result::Result<(), ValidationErrors> {
+        validate_names(&self.0, check_name)
     }
 }
 
 impl Prompt for Pacman {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        loop {
-            let name = prompter.input(
-                "Pacman package to install (leave blank to finish)",
-                None,
-                true,
-            )?;
-            if name.is_empty() {
-                return Ok(());
-            }
-
-            match check_name(&name) {
-                Ok(()) => self.0.push(name),
-                Err(e) => prompter.notify(&e),
-            }
-        }
+        prompt_names(
+            &mut self.0,
+            prompter,
+            "Pacman package to install (leave blank to finish)",
+            check_name,
+        )
     }
 }
 

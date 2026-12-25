@@ -1,6 +1,7 @@
 use super::{BuildImage, BuildOutput};
 use crate::builder::http::HttpServer;
 use crate::builder::options::arch::Arch;
+use crate::builder::options::aur::Aur;
 use crate::builder::options::hostname::Hostname;
 use crate::builder::options::image_name::ImageName;
 use crate::builder::options::iso::Iso;
@@ -85,6 +86,11 @@ pub struct ArchLinux {
     #[validate(nested)]
     #[default(Some(Pacman::default()))]
     pub packages: Option<Pacman>,
+
+    /// Packages to build from the AUR and install
+    #[validate(nested)]
+    #[default(Some(Aur::default()))]
+    pub aur: Option<Aur>,
 
     /// User accounts: `root`, whose password is set, and any others to create
     #[serde(default)]
@@ -195,6 +201,21 @@ impl BuildImage for ArchLinux {
             .context("Installation failed")?;
 
             qemu.checkpoint("install")?;
+        }
+
+        // After the checkpoint, so a package that fails to build doesn't cost
+        // the whole install. archinstall leaves the system mounted.
+        if let Some(Aur(packages)) = &self.aur
+            && !packages.is_empty()
+        {
+            info!(?packages, "Installing packages from the AUR");
+            ssh.upload(Aur::INSTALL_SCRIPT.as_bytes(), "/mnt/root/goldboot-aur.sh")?;
+            ssh.run(&format!(
+                "arch-chroot /mnt /root/goldboot-aur.sh {}",
+                packages.join(" ")
+            ))
+            .context("Failed to install packages from the AUR")?;
+            ssh.run("rm /mnt/root/goldboot-aur.sh")?;
         }
 
         // The install ran from the live ISO, whose free space isn't the image's

@@ -24,7 +24,7 @@ the registry over HTTP and never launches it.
   registry
 - `goldboot-registry/src/builder/os/` — one module per supported OS
 - `goldboot-registry/src/builder/options/` — shared config types (`Locale`,
-  `Timezone`, `Ntp`, `Packages`, `Pacman`, `UnixUsers`, `WindowsUsers`, etc.)
+  `Timezone`, `Ntp`, `Packages`, `Pacman`, `Aur`, `UnixUsers`, `WindowsUsers`, etc.)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
 
@@ -285,3 +285,7 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   build without the TPM and without the skipped checks, so check that Setup
   gets through the out-of-box experience unattended to the first logon, and
   `debloat`, which runs Win11Debloat's defaults for Windows 11.
+- `aur` (`options::aur`) hasn't been through a real build yet; its script was
+  tried in an Arch Linux ARM chroot. For `steam_os`, check that a system can be
+  installed from SteamOS' repositories to build in, and that what's built fits
+  in both copies of the system.

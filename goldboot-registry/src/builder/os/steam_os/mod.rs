@@ -8,8 +8,8 @@ use crate::{
     builder::{
         Builder,
         options::{
-            hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
-            pacman::Pacman, unix_users::UnixUsers,
+            aur::Aur, hostname::Hostname, image_name::ImageName, iso::Iso,
+            minimum_size::MinimumSize, pacman::Pacman, unix_users::UnixUsers,
         },
         qemu::{OsCategory, QemuBuilder},
     },
@@ -75,6 +75,11 @@ pub struct SteamOs {
     #[default(Some(Pacman::default()))]
     pub packages: Option<Pacman>,
 
+    /// Packages to build from the AUR and install, which has the same limits
+    #[validate(nested)]
+    #[default(Some(Aur::default()))]
+    pub aur: Option<Aur>,
+
     /// Install media: a SteamOS recovery image, which can be compressed with
     /// bzip2
     #[serde(default = "default_iso")]
@@ -101,13 +106,14 @@ impl BuildImage for SteamOs {
             enter!("sudo -i"),
             wait!(5),
         ])?;
+        let aur = self.aur.as_ref().map_or(String::new(), |p| p.0.join(" "));
         install_from_live_system(
             qemu,
             include_bytes!("install.sh"),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
-            &[],
+            &[("GB_AUR", &aur), ("GB_AUR_SCRIPT", Aur::INSTALL_SCRIPT)],
         )
     }
 }

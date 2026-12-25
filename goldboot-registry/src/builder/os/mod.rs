@@ -242,6 +242,13 @@ mod tests {
             }
             let e = validate(r#"["htop; reboot"]"#).unwrap_err();
             assert!(e.to_string().contains("not a pacman package"), "{e:#}");
+
+            assert!(validate(r#"[], aur: ["yay"]"#).is_ok());
+            // Unlike pacman's, these have no repository
+            for bad in ["yay; reboot", "aur/yay"] {
+                let e = validate(&format!(r#"[], aur: ["{bad}"]"#)).unwrap_err();
+                assert!(e.to_string().contains("not an AUR package"), "{e:#}");
+            }
         }
     }
 
@@ -252,11 +259,14 @@ mod tests {
 
         /// Accepts every default, and names a package when asked for one.
         #[derive(Default)]
-        struct Packager(Vec<&'static str>);
+        struct Packager(Vec<&'static str>, Vec<&'static str>);
         impl Prompter for Packager {
             fn input(&mut self, prompt: &str, default: Option<&str>, _: bool) -> Result<String> {
                 if prompt.starts_with("Pacman package") {
                     return Ok(self.0.pop().unwrap_or_default().to_string());
+                }
+                if prompt.starts_with("AUR package") {
+                    return Ok(self.1.pop().unwrap_or_default().to_string());
                 }
                 Ok(default.unwrap_or("https://example.com").to_string())
             }
@@ -274,11 +284,11 @@ mod tests {
 
         for name in ["ArchLinux", "SteamOs"] {
             let mut os = (os_iter().find(|d| d.name == name).unwrap().default)();
-            os.prompt(&mut Packager(vec!["", "htop"])).unwrap();
+            os.prompt(&mut Packager(vec!["", "htop"], vec!["", "yay"])).unwrap();
             let ron = os
                 .serialize_ron(&ron::ser::PrettyConfig::default())
                 .unwrap();
-            assert!(ron.contains("\"htop\""), "{ron}");
+            assert!(ron.contains("\"htop\"") && ron.contains("\"yay\""), "{ron}");
         }
     }
 

@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod aur;
 pub mod hostname;
 pub mod image_name;
 pub mod iso;

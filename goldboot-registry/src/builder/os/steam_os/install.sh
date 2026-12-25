@@ -6,6 +6,8 @@
 #   GB_ROOT_PASSWORD  root's password
 #   GB_USERS          more users, one per line as name:sudo:password
 #   GB_PACKAGES       packages to install with pacman, space separated
+#   GB_AUR            packages to install from the AUR, space separated
+#   GB_AUR_SCRIPT     the script that builds those
 set -euo pipefail
 
 DISK=/dev/vda
@@ -43,7 +45,8 @@ edit '^  prompt_reboot .*' '  :'
 
 "$INSTALLER" all
 
-# Installs the packages it's given, from inside the installed system
+# Installs the packages it's given, from inside the installed system, and those
+# in /run/goldboot-aur from the AUR
 PACMAN_INSTALL=$(
 	cat <<-'EOF'
 		# Only for the install, because it has a private key that every
@@ -79,8 +82,47 @@ PACMAN_INSTALL=$(
 		pacman-key --gpgdir "$keyring" --init
 		pacman-key --gpgdir "$keyring" --populate
 		# Not -u, which would replace the kernel and the rest of the release
-		pacman -Sy --needed --noconfirm --noprogressbar \
-			--gpgdir "$keyring" --cachedir "$cache" "${overwrite[@]}" -- "$@"
+		pacman -Sy --gpgdir "$keyring"
+		if [ $# -gt 0 ]; then
+			pacman -S --needed --noconfirm --noprogressbar \
+				--gpgdir "$keyring" --cachedir "$cache" "${overwrite[@]}" -- "$@"
+		fi
+
+		if [ -s /run/goldboot-aur/packages ]; then
+			# SteamOS leaves headers out of its image and has no room for a
+			# compiler, so build in a new system made from its repositories.
+			# Both copies of the system get what's built for the first one.
+			if [ ! -e "$cache/aur" ]; then
+				root=$cache/aur-root
+				mkdir -p "$root$db" "$root"/{dev,proc,sys,run,etc}
+				mount -t proc proc "$root/proc"
+				mount --rbind /sys "$root/sys"
+				mount --rbind /dev "$root/dev"
+				mount --make-rslave "$root/sys"
+				mount --make-rslave "$root/dev"
+				pacman -Sy --noconfirm --noprogressbar --root "$root" --dbpath "$root$db" \
+					--gpgdir "$keyring" --cachedir "$cache" -- base base-devel git
+
+				gpgconf --homedir "$keyring" --kill all
+				gpgdir=$(pacman-conf GPGDir)
+				rm -rf "$root$gpgdir"
+				mkdir -p "$root${gpgdir%/}"
+				cp -a "$keyring/." "$root$gpgdir"
+				cp /etc/pacman.conf "$root/etc/"
+				cp -r /etc/pacman.d/mirrorlist* "$root/etc/pacman.d/"
+				cp /etc/resolv.conf "$root/etc/resolv.conf"
+				cp /run/goldboot-aur/build.sh "$root/build.sh"
+
+				GB_AUR_OUT=/built chroot "$root" /bin/bash /build.sh \
+					$(cat /run/goldboot-aur/packages)
+				gpgconf --homedir "$root$gpgdir" --kill all
+				umount -R "$root/dev" "$root/sys" "$root/proc"
+				mv "$root/built" "$cache/aur"
+				rm -rf "$root"
+			fi
+			pacman -U --needed --noconfirm --noprogressbar \
+				--gpgdir "$keyring" --cachedir "$cache" "${overwrite[@]}" -- "$cache"/aur/*
+		fi
 
 		# The agent would keep the system from being unmounted
 		gpgconf --homedir "$keyring" --kill all
@@ -90,6 +132,9 @@ PACMAN_INSTALL=$(
 	EOF
 )
 cp -L /etc/resolv.conf /run/goldboot-resolv.conf
+mkdir -p /run/goldboot-aur
+printf '%s' "$GB_AUR" >/run/goldboot-aur/packages
+printf '%s' "$GB_AUR_SCRIPT" >/run/goldboot-aur/build.sh
 
 # SteamOS updates itself by switching between two copies of the system, each
 # with its own /etc, so configure both
@@ -118,7 +163,7 @@ for partset in A B; do
 		fi
 	done <<<"$GB_USERS"
 
-	if [ -n "$GB_PACKAGES" ]; then
+	if [ -n "$GB_PACKAGES$GB_AUR" ]; then
 		# shellcheck disable=SC2086
 		in_target bash -euxo pipefail -c "$PACMAN_INSTALL" -- $GB_PACKAGES
 	fi
