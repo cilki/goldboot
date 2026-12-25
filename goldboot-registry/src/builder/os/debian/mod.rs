@@ -110,6 +110,10 @@ impl Debian {
 
         let extra_packages = {
             let mut pkgs = vec!["openssh-server".to_string()];
+            // The installer leaves it out when root has a password
+            if self.users.others().any(|user| user.sudo) {
+                pkgs.push("sudo".to_string());
+            }
             if let Some(packages) = &self.packages {
                 pkgs.extend(packages.0.iter().cloned());
             }
@@ -319,10 +323,32 @@ pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::options::unix_users::UnixUser;
+    use roniker::Secret;
 
     #[test]
     fn default_edition_uses_the_pinned_iso() -> Result<()> {
         assert_eq!(Debian::default().iso()?.url, default_iso().url);
         Ok(())
+    }
+
+    #[test]
+    fn sudo_is_installed_for_the_users_who_get_it() {
+        let included = |sudo| {
+            let mut os = Debian::default();
+            os.users.0.push(UnixUser {
+                username: "alice".into(),
+                password: Secret::new("pw".into()),
+                sudo,
+            });
+            let preseed = os.generate_preseed("key");
+            preseed
+                .lines()
+                .find_map(|line| line.strip_prefix("d-i pkgsel/include string "))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(included(true), "openssh-server sudo");
+        assert_eq!(included(false), "openssh-server");
     }
 }
