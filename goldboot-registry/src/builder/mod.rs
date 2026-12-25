@@ -1,5 +1,5 @@
 use self::ovmf::Firmware;
-use self::qemu::{Accel, OsCategory, detect_accel};
+use self::qemu::{Accel, DiskBus, OsCategory, detect_accel};
 use self::resources::VmResources;
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
@@ -121,6 +121,9 @@ pub struct Builder {
     /// Working qcow2 of the element being built
     pub qcow_path: PathBuf,
 
+    /// How that disk is attached to the element's VM
+    pub disk_bus: DiskBus,
+
     /// Where the element's goldboot-agent drive is kept when it's attached
     /// over IDE, which makes it writable and so part of every checkpoint
     pub agent_drive: PathBuf,
@@ -169,6 +172,7 @@ impl Builder {
             resources: VmResources::default_for(OsCategory::Linux),
             resume_from: None,
             qcow_path: first.qcow,
+            disk_bus: DiskBus::Virtio,
             agent_drive: first.agent,
             ssh_dir: first.ssh_dir,
             vnc_port: find_open_port(5900, 5999),
@@ -290,6 +294,7 @@ impl Builder {
             std::fs::write(&state.config, &config)?;
 
             self.qcow_path = state.qcow.clone();
+            self.disk_bus = DiskBus::for_os(self.elements[i].0.os_name());
             self.agent_drive = state.agent.clone();
             self.ssh_dir = state.ssh_dir.clone();
             self.resources = resources;

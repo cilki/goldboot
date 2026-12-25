@@ -114,6 +114,11 @@ a secret alone doesn't discard checkpoints.
    guest may already have blanked the screen.
 5. Register the module in `goldboot-registry/src/builder/os/mod.rs`.
 
+The disk is on virtio, or on NVMe for an OS without virtio drivers
+(`DiskBus::for_os` in `builder/qemu.rs`, which test VMs go by too). NixOS is one
+of those: its initrd only has the drivers of its configuration and a default
+set, which includes NVMe but not virtio.
+
 Build VMs boot UEFI firmware from the host (see "Firmware" below) and keep
 their EFI variables between reboots, but a deployed image starts out on
 hardware with empty NVRAM. Install the bootloader to the removable-media path

@@ -27,6 +27,9 @@ use crate::{
 use super::{BuildImage, BuildOutput};
 use crate::builder::prompt::{Prompt, Prompter};
 
+/// The disk of the build VM, which is on NVMe (see `DiskBus::for_os`).
+const DISK: &str = "/dev/nvme0n1";
+
 /// Printed to the serial console once the install has succeeded.
 const INSTALL_DONE: &str = "goldboot: nixos install complete";
 
@@ -127,7 +130,8 @@ pub struct NixOs {
     /// Nothing is generated for a flake, so its configuration has to mount
     /// the filesystems the build makes, by their labels (`boot_label` at
     /// `/boot` and `root_label` at `/`), and nothing is written to
-    /// `/etc/nixos`.
+    /// `/etc/nixos`. The VMs that build and test images have an NVMe disk,
+    /// which the initrd's default modules support.
     pub flake: Option<FlakeRef>,
 
     /// Label of the filesystem of the EFI system partition
@@ -198,7 +202,7 @@ impl BuildImage for NixOs {
             .forward_ssh(22);
         let public_key = qemu_builder.ssh_public_key()?;
 
-        // The config drive (/dev/vdb) carries the configuration, the secrets,
+        // The config drive (/dev/vda) carries the configuration, the secrets,
         // and the goldboot public key used to reach the installed system over
         // SSH.
         let mut files = HashMap::from([("public_key".to_string(), public_key)]);
@@ -265,10 +269,10 @@ impl BuildImage for NixOs {
 
         let mut install = vec![
             "mkdir /goldboot".to_string(),
-            "mount /dev/vdb /goldboot".into(),
+            "mount /dev/vda /goldboot".into(),
         ];
         install.extend(self.partition_layout.mount_commands(
-            "/dev/vda",
+            DISK,
             &self.boot_label.0,
             &self.root_label.0,
         ));
@@ -321,7 +325,7 @@ impl BuildImage for NixOs {
             _ => "BOOTX64.EFI",
         };
         qemu.vnc.run(vec![enter!(format!(
-            "efibootmgr -n $(efibootmgr -c -d /dev/vda -p 1 -L goldboot -l '\\EFI\\BOOT\\{loader}' \
+            "efibootmgr -n $(efibootmgr -c -d {DISK} -p 1 -L goldboot -l '\\EFI\\BOOT\\{loader}' \
              | awk '/ goldboot/{{print substr($1,5,4)}}'); reboot"
         ))])?;
 

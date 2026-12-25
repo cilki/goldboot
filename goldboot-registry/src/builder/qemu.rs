@@ -121,6 +121,29 @@ impl DriveBus {
     }
 }
 
+/// How the disk an image is built on (or booted from) is attached to its VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskBus {
+    Virtio,
+    Nvme,
+}
+
+impl DiskBus {
+    /// The bus for an OS by its name, as recorded in an image's element
+    /// headers (e.g. `Windows11`).
+    pub fn for_os(os: &str) -> Self {
+        match OsCategory::from_os_name(os) {
+            // No virtio drivers out of the box, but NVMe ones
+            OsCategory::Windows => DiskBus::Nvme,
+            // The initrd only has the drivers its configuration asks for and
+            // a default set, which has NVMe but not virtio. A configuration
+            // written for real hardware would never find a virtio disk.
+            _ if os == "NixOs" => DiskBus::Nvme,
+            _ => DiskBus::Virtio,
+        }
+    }
+}
+
 /// Detect the best acceleration type for the current hardware. The kernel
 /// only provides `/dev/kvm` where the CPU can virtualize, whatever its
 /// architecture.
@@ -628,6 +651,7 @@ pub struct Hardware<'a> {
     pub vars_path: Option<&'a Path>,
     /// The qcow2 the VM boots from and writes to
     pub disk: &'a Path,
+    pub disk_bus: DiskBus,
     pub vnc_port: u16,
     pub qmp_socket: &'a Path,
     pub resources: VmResources,
@@ -635,10 +659,9 @@ pub struct Hardware<'a> {
 
 impl QemuArgs {
     pub fn new(hardware: Hardware) -> Self {
-        // Windows has no virtio drivers out of the box, but it has NVMe ones
-        let (disk_interface, disk_device) = match hardware.os_category {
-            OsCategory::Darwin | OsCategory::FreeBsd | OsCategory::Linux => ("virtio", None),
-            OsCategory::Windows => (
+        let (disk_interface, disk_device) = match hardware.disk_bus {
+            DiskBus::Virtio => ("virtio", None),
+            DiskBus::Nvme => (
                 "none,id=disk0",
                 Some(String::from("nvme,drive=disk0,serial=goldboot")),
             ),
@@ -917,6 +940,7 @@ impl QemuBuilder {
                 .expect("firmware is resolved before building"),
             vars_path: worker.vars_path.as_deref(),
             disk: &worker.qcow_path,
+            disk_bus: worker.disk_bus,
             vnc_port: worker.vnc_port,
             qmp_socket: &qmp_socket,
             resources: worker.resources,
@@ -1339,7 +1363,7 @@ impl QemuBuilder {
 mod tests {
     use super::*;
 
-    fn args(os_category: OsCategory, resources: VmResources) -> Vec<String> {
+    fn args(os: &str, resources: VmResources) -> Vec<String> {
         let firmware = Firmware {
             code: PathBuf::from("/fw/OVMF.fd"),
             vars_template: None,
@@ -1347,10 +1371,11 @@ mod tests {
         QemuArgs::new(Hardware {
             arch: ImageArch::Amd64,
             accel: Accel::Tcg,
-            os_category,
+            os_category: OsCategory::from_os_name(os),
             firmware: &firmware,
             vars_path: None,
             disk: Path::new("/disk.qcow2"),
+            disk_bus: DiskBus::for_os(os),
             vnc_port: 5901,
             qmp_socket: Path::new("/qmp.sock"),
             resources,
@@ -1369,7 +1394,7 @@ mod tests {
     #[test]
     fn cpus_and_memory() {
         let args = args(
-            OsCategory::Linux,
+            "AlpineLinux",
             VmResources {
                 cpus: 6,
                 memory_mib: 6144,
@@ -1390,6 +1415,7 @@ mod tests {
             },
             vars_path: None,
             disk: Path::new("/disk.qcow2"),
+            disk_bus: DiskBus::Virtio,
             vnc_port: 5901,
             qmp_socket: Path::new("/qmp.sock"),
             resources: VmResources::default_for(OsCategory::Linux),
@@ -1509,13 +1535,15 @@ mod tests {
     }
 
     #[test]
-    fn windows_disk_is_nvme() {
-        let resources = VmResources::default_for(OsCategory::Windows);
-        let windows = args(OsCategory::Windows, resources);
-        assert!(flag(&windows, "-drive")[0].contains("if=none,id=disk0"));
-        assert!(flag(&windows, "-device").contains(&"nvme,drive=disk0,serial=goldboot"));
+    fn disk_is_on_a_bus_the_os_has_drivers_for() {
+        let resources = VmResources::default_for(OsCategory::Linux);
+        for os in ["Windows11", "NixOs"] {
+            let nvme = args(os, resources);
+            assert!(flag(&nvme, "-drive")[0].contains("if=none,id=disk0"));
+            assert!(flag(&nvme, "-device").contains(&"nvme,drive=disk0,serial=goldboot"));
+        }
 
-        let linux = args(OsCategory::Linux, resources);
+        let linux = args("AlpineLinux", resources);
         assert!(flag(&linux, "-drive")[0].contains("if=virtio"));
         assert!(
             !flag(&linux, "-device")

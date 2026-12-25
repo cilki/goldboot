@@ -31,36 +31,41 @@ impl PartitionLayout {
     /// before isn't detected yet, and mount then only tries the types
     /// already loaded.
     pub fn mount_commands(&self, device: &str, boot_label: &str, root_label: &str) -> Vec<String> {
+        // A disk whose name ends in a digit has its partitions after a `p`
+        let partition = match device.ends_with(|c: char| c.is_ascii_digit()) {
+            true => format!("{device}p"),
+            false => device.to_string(),
+        };
         match self {
             PartitionLayout::Uefi => vec![
                 format!("sgdisk -n1:0:+512M -t1:ef00 -n2:0:0 -t2:8300 {device}"),
-                format!("mkfs.fat -F32 -n {boot_label} {device}1"),
-                format!("mkfs.ext4 -L {root_label} {device}2"),
-                format!("mount -t ext4 {device}2 /mnt"),
+                format!("mkfs.fat -F32 -n {boot_label} {partition}1"),
+                format!("mkfs.ext4 -L {root_label} {partition}2"),
+                format!("mount -t ext4 {partition}2 /mnt"),
                 "mkdir -p /mnt/boot".into(),
-                format!("mount -t vfat {device}1 /mnt/boot"),
+                format!("mount -t vfat {partition}1 /mnt/boot"),
             ],
             PartitionLayout::UefiWithSwap { swap_size_mib } => vec![
                 format!(
                     "sgdisk -n1:0:+512M -t1:ef00 -n2:0:+{swap_size_mib}M -t2:8200 -n3:0:0 -t3:8300 {device}"
                 ),
-                format!("mkfs.fat -F32 -n {boot_label} {device}1"),
-                format!("mkswap -L swap {device}2"),
-                format!("swapon {device}2"),
-                format!("mkfs.ext4 -L {root_label} {device}3"),
-                format!("mount -t ext4 {device}3 /mnt"),
+                format!("mkfs.fat -F32 -n {boot_label} {partition}1"),
+                format!("mkswap -L swap {partition}2"),
+                format!("swapon {partition}2"),
+                format!("mkfs.ext4 -L {root_label} {partition}3"),
+                format!("mount -t ext4 {partition}3 /mnt"),
                 "mkdir -p /mnt/boot".into(),
-                format!("mount -t vfat {device}1 /mnt/boot"),
+                format!("mount -t vfat {partition}1 /mnt/boot"),
             ],
             PartitionLayout::UefiLuks { passphrase } => vec![
                 format!("sgdisk -n1:0:+512M -t1:ef00 -n2:0:0 -t2:8309 {device}"),
-                format!("mkfs.fat -F32 -n {boot_label} {device}1"),
-                format!("echo -n '{passphrase}' | cryptsetup luksFormat {device}2 -"),
-                format!("echo -n '{passphrase}' | cryptsetup luksOpen {device}2 root -"),
+                format!("mkfs.fat -F32 -n {boot_label} {partition}1"),
+                format!("echo -n '{passphrase}' | cryptsetup luksFormat {partition}2 -"),
+                format!("echo -n '{passphrase}' | cryptsetup luksOpen {partition}2 root -"),
                 format!("mkfs.ext4 -L {root_label} /dev/mapper/root"),
                 "mount -t ext4 /dev/mapper/root /mnt".into(),
                 "mkdir -p /mnt/boot".into(),
-                format!("mount -t vfat {device}1 /mnt/boot"),
+                format!("mount -t vfat {partition}1 /mnt/boot"),
             ],
         }
     }
@@ -94,5 +99,23 @@ impl Prompt for PartitionLayout {
         };
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_are_named_after_the_disk() {
+        for (device, root) in [
+            ("/dev/vda", "/dev/vda2"),
+            ("/dev/nvme0n1", "/dev/nvme0n1p2"),
+        ] {
+            let commands = PartitionLayout::Uefi.mount_commands(device, "boot", "nixos");
+            assert!(commands[0].ends_with(&format!(" {device}")), "{commands:?}");
+            assert!(commands.contains(&format!("mkfs.ext4 -L nixos {root}")));
+            assert!(commands.contains(&format!("mount -t ext4 {root} /mnt")));
+        }
     }
 }

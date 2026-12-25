@@ -12,7 +12,7 @@ use crate::{
     builder::{
         find_open_port,
         ovmf::{self, Firmware},
-        qemu::{self, Hardware, OsCategory, QemuArgs},
+        qemu::{self, DiskBus, Hardware, OsCategory, QemuArgs},
         resources::VmResources,
         vnc::{self, VncScreenshot},
     },
@@ -477,12 +477,13 @@ impl VmManager {
         let arch = image.primary_header.arch;
 
         // The same hardware the image was built on, so it boots the same way
-        let os_category = image
+        let os = image
             .primary_header
             .elements
             .first()
-            .map(|element| OsCategory::from_os_name(&element.os()))
-            .unwrap_or(OsCategory::Linux);
+            .map(|element| element.os())
+            .unwrap_or_default();
+        let os_category = OsCategory::from_os_name(&os);
 
         let base = self.bases.acquire(&image, &vm.name, &vm.tag, |percent| {
             vm.set_progress(percent)
@@ -514,6 +515,7 @@ impl VmManager {
             firmware,
             vars_path: vars_path.as_deref(),
             disk: &overlay,
+            disk_bus: DiskBus::for_os(&os),
             vnc_port,
             qmp_socket: &qmp_socket,
             // Images don't record the CPUs and memory they were built with
