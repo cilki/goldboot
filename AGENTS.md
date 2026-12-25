@@ -91,7 +91,7 @@ a secret alone doesn't discard checkpoints.
    (`prepare_agent()` attaches its drive, `qemu.start_agent()` starts it from a
    root shell, `qemu.agent()` connects) or, once an installed system runs its
    own SSH server, over SSH (`forward_ssh(22)`, `qemu.ssh(user)`). The agent's
-   drive goes on virtio for Linux and USB 3 for Windows; for a guest without
+   drive goes on virtio for Linux and FreeBSD, and USB 3 for Windows; for a guest without
    drivers for those, pick another `DriveBus` with `prepare_agent_on(bus)`
    (`UsbEhci` for USB 2, or `Ide` on x86, which keeps the drive with the
    element's build state because QEMU can't make IDE disks read-only). To wait for
@@ -103,6 +103,9 @@ a secret alone doesn't discard checkpoints.
    `exec(...)` only returns the exit code. An OS installed by an `install.sh`
    run in its live system (e.g. `tiny_core`) ends its `build()` with
    `install_from_live_system(...)`, called once a root shell is on the screen.
+   An installer that reads its answers from a labeled drive (e.g. Fedora's, with
+   `labeled_drive_files`) needs no agent and nothing typed. Installers can leave
+   a copy of their answers in the image, so check that no passwords are in it.
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the

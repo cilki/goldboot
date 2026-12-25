@@ -37,6 +37,7 @@ use super::{options::iso::Iso, resources::VmResources, sources::SourceCache};
 #[derive(Display, Clone, Copy)]
 pub enum OsCategory {
     Darwin,
+    FreeBsd,
     Linux,
     Windows,
 }
@@ -46,6 +47,7 @@ impl OsCategory {
     pub fn as_github_string(&self) -> String {
         match self {
             OsCategory::Darwin => "apple",
+            OsCategory::FreeBsd => "freebsd",
             OsCategory::Linux => "linux",
             OsCategory::Windows => "windows",
         }
@@ -59,6 +61,8 @@ impl OsCategory {
     pub fn from_os_name(os: &str) -> Self {
         if os.starts_with("Windows") {
             OsCategory::Windows
+        } else if os.starts_with("FreeBsd") {
+            OsCategory::FreeBsd
         } else {
             OsCategory::Linux
         }
@@ -112,7 +116,7 @@ impl DriveBus {
         match os {
             // Windows has no virtio drivers out of the box
             OsCategory::Windows => DriveBus::UsbXhci,
-            OsCategory::Darwin | OsCategory::Linux => DriveBus::Virtio,
+            OsCategory::Darwin | OsCategory::FreeBsd | OsCategory::Linux => DriveBus::Virtio,
         }
     }
 }
@@ -271,7 +275,7 @@ pub trait GuestConnection {
 
         match self.os() {
             OsCategory::Darwin => todo!(),
-            OsCategory::Linux => {
+            OsCategory::FreeBsd | OsCategory::Linux => {
                 self.exec("sh -c 'cat /dev/zero >/zero 2>/dev/null; rm -f /zero'")?;
             }
             // Windows has no quick way to zero free space (cipher /w makes
@@ -455,15 +459,19 @@ pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String>
 }
 
 /// Shell command that mounts the agent's drive at `/tmp/goldboot` on a Linux
-/// guest. The drive's name depends on its bus (`vd*` on virtio, `sd*` on USB
-/// and IDE, `hd*` on IDE with old kernels) and on the other drives, so this
-/// tries each disk and keeps the one with the given binary. It runs in `sh`
-/// whatever the guest's shell is: some (zsh on the Arch ISO) fail the whole
-/// command on a pattern that matches no disk.
-fn mount_agent_drive(binary: &str) -> String {
+/// or FreeBSD guest. The drive's name depends on its bus (on Linux `vd*` on
+/// virtio, `sd*` on USB and IDE, `hd*` on IDE with old kernels) and on the
+/// other drives, so this tries each disk and keeps the one with the given
+/// binary. It runs in `sh` whatever the guest's shell is: some (zsh on the
+/// Arch ISO) fail the whole command on a pattern that matches no disk.
+fn mount_agent_drive(os: OsCategory, binary: &str) -> String {
+    let (disks, filesystem) = match os {
+        OsCategory::FreeBsd => ("/dev/vtbd? /dev/da? /dev/ada?", "msdosfs"),
+        _ => ("/dev/vd? /dev/sd? /dev/hd?", "vfat"),
+    };
     format!(
-        "sh -c 'for d in /dev/vd? /dev/sd? /dev/hd?; do \
-         mount -t vfat -o ro $d /tmp/goldboot 2>/dev/null && [ -e /tmp/goldboot/{binary} ] && break; \
+        "sh -c 'for d in {disks}; do \
+         mount -t {filesystem} -o ro $d /tmp/goldboot 2>/dev/null && [ -e /tmp/goldboot/{binary} ] && break; \
          umount /tmp/goldboot 2>/dev/null; done'"
     )
 }
@@ -506,7 +514,7 @@ pub fn load_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
 }
 
 impl QemuProcess {
-    /// Start goldboot-agent from a root shell on a Linux guest's screen,
+    /// Start goldboot-agent from a root shell on a Linux or FreeBSD guest's screen,
     /// from the drive attached by [`QemuBuilder::prepare_agent`]. It keeps
     /// running in the foreground.
     pub fn start_agent(&mut self) -> Result<()> {
@@ -515,7 +523,7 @@ impl QemuProcess {
         #[rustfmt::skip]
         self.vnc.run(vec![
             enter!("mkdir -p /tmp/goldboot"),
-            enter!(mount_agent_drive(&binary)),
+            enter!(mount_agent_drive(self.os_category, &binary)),
             enter!(format!("/tmp/goldboot/{binary} {AGENT_PORT}")),
         ])?;
 
@@ -629,7 +637,7 @@ impl QemuArgs {
     pub fn new(hardware: Hardware) -> Self {
         // Windows has no virtio drivers out of the box, but it has NVMe ones
         let (disk_interface, disk_device) = match hardware.os_category {
-            OsCategory::Darwin | OsCategory::Linux => ("virtio", None),
+            OsCategory::Darwin | OsCategory::FreeBsd | OsCategory::Linux => ("virtio", None),
             OsCategory::Windows => (
                 "none,id=disk0",
                 Some(String::from("nvme,drive=disk0,serial=goldboot")),
@@ -990,7 +998,20 @@ impl QemuBuilder {
     /// Create a temporary FAT filesystem with the given contents and append it
     /// to the invocation.
     pub fn drive_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files)?;
+        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
+        self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
+        Ok(self)
+    }
+
+    /// [`Self::drive_files`] with a volume label (padded with spaces), for
+    /// guests that look for a drive by its label.
+    pub fn labeled_drive_files(
+        mut self,
+        label: [u8; 11],
+        files: HashMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        let options = fatfs::FormatVolumeOptions::new().volume_label(label);
+        let fs_path = self.sized_fat_image(files, options)?;
         self.args.attach_read_only(&fs_path, DriveBus::Virtio)?;
         Ok(self)
     }
@@ -1001,7 +1022,7 @@ impl QemuBuilder {
     /// answer file (`Autounattend.xml`). Paths may contain `/` to create
     /// directories.
     pub fn usb_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let fs_path = self.sized_fat_image(files)?;
+        let fs_path = self.sized_fat_image(files, fatfs::FormatVolumeOptions::new())?;
         self.args.attach_read_only(&fs_path, DriveBus::UsbXhci)?;
         Ok(self)
     }
@@ -1050,13 +1071,13 @@ impl QemuBuilder {
 
     /// Format a FAT filesystem sized for the given files, with a buffer of
     /// extra space for the filesystem's own structures.
-    fn sized_fat_image(&self, files: HashMap<String, Vec<u8>>) -> Result<PathBuf> {
+    fn sized_fat_image(
+        &self,
+        files: HashMap<String, Vec<u8>>,
+        options: fatfs::FormatVolumeOptions,
+    ) -> Result<PathBuf> {
         let size: u64 = files.values().map(|c| c.len() as u64).sum();
-        self.fat_image(
-            files,
-            size + size / 8 + 1024 * 1024,
-            fatfs::FormatVolumeOptions::new(),
-        )
+        self.fat_image(files, size + size / 8 + 1024 * 1024, options)
     }
 
     /// Create a temporary FAT filesystem with the given contents and append it
@@ -1476,12 +1497,14 @@ mod tests {
 
     #[test]
     fn mount_agent_drive_is_valid_sh() -> Result<()> {
-        let status = Command::new("sh")
-            .arg("-n")
-            .arg("-c")
-            .arg(mount_agent_drive("agent-linux-amd64"))
-            .status()?;
-        assert!(status.success());
+        for os in [OsCategory::Linux, OsCategory::FreeBsd] {
+            let status = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(mount_agent_drive(os, "agent"))
+                .status()?;
+            assert!(status.success());
+        }
         Ok(())
     }
 

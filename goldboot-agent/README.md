@@ -15,7 +15,7 @@ Windows). Its binaries are checked in at `goldboot-registry/assets/agent/`,
 named `agent-<os>-<arch>[.exe]`. The registry looks one up by the platform of
 a build:
 
-- `<os>`: `linux`, `windows`, or `darwin`
+- `<os>`: `linux`, `windows`, `freebsd`, or `darwin`
 - `<arch>`: an `ImageArch` in lowercase (`amd64`, `arm64`, `i386`, `mips`,
   `mips64`, `s390x`)
 
@@ -70,8 +70,8 @@ agent-linux-amd64 [port]
 ```
 
 It listens on all interfaces on the port (default 2222) and serves each
-connection on its own process (POSIX) or thread (Windows). On Linux,
-`QemuProcess::start_agent` types the commands on the guest's screen: they
+connection on its own process (POSIX) or thread (Windows). On Linux and
+FreeBSD, `QemuProcess::start_agent` types the commands on the guest's screen: they
 find the drive among the disks, mount it, and start the agent. On Windows,
 the first logon runs `goldboot-agent.cmd` from the drive, which opens the
 firewall, starts the agent, and writes `goldboot: agent ready` to COM1.

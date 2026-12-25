@@ -10,6 +10,8 @@ use serde::{Serialize, ser::Serializer};
 pub mod alpine_linux;
 pub mod arch_linux;
 pub mod debian;
+pub mod fedora;
+pub mod free_bsd;
 pub mod tiny_core;
 // pub mod goldboot;
 pub mod nix;
@@ -206,6 +208,8 @@ mod tests {
             "AlpineLinux",
             "ArchLinux",
             "Debian",
+            "Fedora",
+            "FreeBsd",
             "NixOs",
             "PopOs",
             "SteamOs",

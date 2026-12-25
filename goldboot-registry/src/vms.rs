@@ -680,6 +680,10 @@ mod tests {
             OsCategory::Windows
         ));
         assert!(matches!(
+            OsCategory::from_os_name("FreeBsd"),
+            OsCategory::FreeBsd
+        ));
+        assert!(matches!(
             OsCategory::from_os_name("AlpineLinux"),
             OsCategory::Linux
         ));

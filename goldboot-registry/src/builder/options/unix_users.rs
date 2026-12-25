@@ -213,6 +213,7 @@ mod tests {
     #[test]
     fn install_scripts_read_script_lines() -> Result<()> {
         for (os, script) in [
+            ("free_bsd", include_str!("../os/free_bsd/install.sh")),
             ("pop_os", include_str!("../os/pop_os/install.sh")),
             ("steam_os", include_str!("../os/steam_os/install.sh")),
             ("tiny_core", include_str!("../os/tiny_core/install.sh")),

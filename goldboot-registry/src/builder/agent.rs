@@ -30,6 +30,7 @@ pub fn binary_name(os: OsCategory, arch: ImageArch) -> String {
     let arch = arch.to_string().to_lowercase();
     match os {
         OsCategory::Darwin => format!("agent-darwin-{arch}"),
+        OsCategory::FreeBsd => format!("agent-freebsd-{arch}"),
         OsCategory::Linux => format!("agent-linux-{arch}"),
         OsCategory::Windows => format!("agent-windows-{arch}.exe"),
     }
@@ -277,6 +278,10 @@ mod tests {
         assert_eq!(
             binary_name(OsCategory::Linux, ImageArch::Amd64),
             "agent-linux-amd64"
+        );
+        assert_eq!(
+            binary_name(OsCategory::FreeBsd, ImageArch::Arm64),
+            "agent-freebsd-arm64"
         );
         assert_eq!(
             binary_name(OsCategory::Windows, ImageArch::Arm64),
