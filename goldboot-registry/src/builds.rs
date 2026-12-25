@@ -200,9 +200,9 @@ impl BuildManager {
         // A leading dot keeps the directory out of image listings
         let work_dir = data_dir.join(".build");
 
-        // Uploaded contexts and half-written images belong to builds that
-        // died with the previous registry process.
-        for stale in ["contexts", "staged"] {
+        // Uploaded contexts, half-written images and disks being reorganized
+        // belong to builds that died with the previous registry process.
+        for stale in ["contexts", "staged", "reorganize"] {
             let path = work_dir.join(stale);
             if path.exists() {
                 std::fs::remove_dir_all(&path)
@@ -446,6 +446,7 @@ impl BuildManager {
                 firmware: self.config.firmware.clone(),
                 goldboot_efi: self.config.goldboot_efi.clone(),
                 output: staged.clone(),
+                storage: self.storage.clone(),
             })?;
             drop(builder);
 

@@ -6,13 +6,14 @@
 //! path component and the host's filesystem.
 
 use anyhow::{Context, Result, ensure};
-use goldboot_image::{ImageHandle, validate_ref_segment as validate_component};
+use goldboot_image::{ImageArch, ImageHandle, validate_ref_segment as validate_component};
 use std::{
     fs,
     io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+use tracing::warn;
 
 /// Prefix of the temporary files uploads are received into, in the directory
 /// of the file they end up as.
@@ -153,6 +154,28 @@ impl Storage {
         remove_tagged(&self.image_path(name, tag)?, &[])
     }
 
+    /// The most recently built image with the given name and architecture.
+    pub fn newest(&self, name: &str, arch: ImageArch) -> Result<Option<ImageHandle>> {
+        let mut newest: Option<ImageHandle> = None;
+        for (_, tag) in self.list()?.into_iter().filter(|(n, _)| n == name) {
+            let path = self.image_path(name, &tag)?;
+            match ImageHandle::open(&path) {
+                Ok(image) => {
+                    let header = &image.primary_header;
+                    if header.arch == arch
+                        && newest
+                            .as_ref()
+                            .is_none_or(|n| n.primary_header.timestamp < header.timestamp)
+                    {
+                        newest = Some(image);
+                    }
+                }
+                Err(e) => warn!(path = %path.display(), "Skipping unreadable image: {e:#}"),
+            }
+        }
+        Ok(newest)
+    }
+
     /// List every (name, tag) pair currently in the data directory.
     pub fn list(&self) -> Result<Vec<(String, String)>> {
         let mut out = list_tagged(&self.data_dir, ".gb", |s| validate_component(s).is_ok())?;
@@ -240,6 +263,31 @@ mod tests {
             fs::write(dir.path().join(state).join("x.gb"), b"").unwrap();
         }
         assert!(s.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn newest_goes_by_build_time() {
+        let dir = tempdir().unwrap();
+        let s = Storage::new(dir.path()).unwrap();
+        assert!(s.newest("img", ImageArch::Amd64).unwrap().is_none());
+
+        // Neither the tags nor the files' times are in the order of the builds
+        fs::create_dir_all(dir.path().join("img")).unwrap();
+        for (tag, timestamp) in [("b", 100u64), ("a", 300), ("c", 200)] {
+            let path = s.image_path("img", tag).unwrap();
+            build_synthetic_image(&path, &[vec![7u8; 4096]], 4096, None, None).unwrap();
+            // After the magic, the version and the size
+            let mut image = fs::read(&path).unwrap();
+            image[13..21].copy_from_slice(&timestamp.to_be_bytes());
+            fs::write(&path, image).unwrap();
+        }
+        fs::write(s.image_path("img", "broken").unwrap(), b"not an image").unwrap();
+
+        let newest = s.newest("img", ImageArch::Amd64).unwrap().unwrap();
+        assert_eq!(newest.path, s.image_path("img", "a").unwrap());
+        assert_eq!(newest.primary_header.timestamp, 300);
+        assert!(s.newest("img", ImageArch::Arm64).unwrap().is_none());
+        assert!(s.newest("other", ImageArch::Amd64).unwrap().is_none());
     }
 
     #[test]

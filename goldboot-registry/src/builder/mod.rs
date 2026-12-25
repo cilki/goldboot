@@ -1,9 +1,11 @@
 use self::ovmf::Firmware;
 use self::qemu::{Accel, DiskBus, OsCategory, detect_accel};
+use self::reorganize::Reorganized;
 use self::resources::VmResources;
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
 use crate::isos::IsoLibrary;
+use crate::storage::Storage;
 
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::BuildPhase;
@@ -29,6 +31,7 @@ pub mod os;
 pub mod ovmf;
 pub mod prompt;
 pub mod qemu;
+pub mod reorganize;
 pub mod resources;
 pub mod serial;
 pub mod session;
@@ -79,6 +82,10 @@ pub struct BuildOptions {
 
     /// Where to write the finished image
     pub output: PathBuf,
+
+    /// The library, whose newest image of the same name the new one is laid
+    /// out like
+    pub storage: Arc<Storage>,
 }
 
 /// Machinery that creates Goldboot images from image elements.
@@ -246,7 +253,7 @@ impl Builder {
         // (chain-loader) bootloader; resolve it up front so a
         // missing file fails before the lengthy element builds.
         let goldboot_efi_path = if self.elements.len() > 1 {
-            Some(resolve_goldboot_efi(options.goldboot_efi, &self.work_dir)?)
+            Some(resolve_goldboot_efi(options.goldboot_efi.clone(), &self.work_dir)?)
         } else {
             None
         };
@@ -385,6 +392,14 @@ impl Builder {
             None => None,
         };
 
+        // Keep what didn't change since the previous image where it was. It's
+        // only an optimization, so the image is good without it.
+        let reorganized = self.reorganize(&options).unwrap_or_else(|e| {
+            warn!("Failed to lay out the image like the previous one: {e:#}");
+            None
+        });
+        self.session.check_aborted()?;
+
         // Convert into final immutable image
         self.session.set_phase(BuildPhase::Converting);
         let session = self.session.clone();
@@ -399,10 +414,16 @@ impl Builder {
                 netboot,
                 screenshot,
             },
-            self.qcow.as_ref().unwrap(),
+            match &reorganized {
+                Some(reorganized) => &reorganized.disk,
+                None => self.qcow.as_ref().unwrap(),
+            },
             &options.output,
             |bytes, total| session.add_converted(bytes, total),
         )?;
+        if let Some(reorganized) = reorganized {
+            reorganized.log_unchanged(&options.output)?;
+        }
 
         // The image has everything now, and only a checkpoint gives the next
         // build a use for the working disks
@@ -418,6 +439,23 @@ impl Builder {
         info!(duration = ?start_time.elapsed(), "Build completed");
 
         Ok(())
+    }
+
+    /// Lay out a copy of the finished disk like the newest image of the same
+    /// name. Returns nothing if there's no such image, or none of the disk's
+    /// filesystems can be laid out like it.
+    fn reorganize(&self, options: &BuildOptions) -> Result<Option<Reorganized>> {
+        let Some(previous) = options.storage.newest(&self.name, self.arch()?)? else {
+            return Ok(None);
+        };
+        self.session.set_phase(BuildPhase::Reorganizing);
+        reorganize::reorganize(
+            self.qcow.as_ref().expect("the disk is finished"),
+            previous,
+            &self.work_dir,
+            options.no_accel,
+            &self.session,
+        )
     }
 }
 
