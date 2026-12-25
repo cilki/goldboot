@@ -184,7 +184,9 @@ impl Fedora {
         format!(
             r#"text
 url --metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
-repo --name=updates --metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch
+# Not named "updates": the installer has a repository of that name, disabled,
+# and would leave it that way
+repo --name=goldboot-updates --metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch
 
 lang {language}.{encoding}
 keyboard --vckeymap={keyboard} --xlayouts={keyboard}
