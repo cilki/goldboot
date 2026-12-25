@@ -2,7 +2,7 @@ use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use strum::{Display, EnumIter, IntoEnumIterator};
+use strum::Display;
 use tracing::info;
 use validator::Validate;
 
@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput, install_from_live_system};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
+use crate::builder::prompt::Prompt;
 
 /// Pop!\_OS is a Linux distribution developed by System76, based on Ubuntu.
 ///
@@ -185,7 +185,8 @@ pub struct PopOsUser {
 
 impl Prompt for PopOsUser {}
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, Display, goldboot_macros::Prompt)]
+#[prompt("Choose Pop!_OS edition")]
 pub enum PopOsEdition {
     /// Generic (Intel/AMD graphics)
     #[default]
@@ -194,42 +195,16 @@ pub enum PopOsEdition {
     Nvidia,
 }
 
-impl Prompt for PopOsEdition {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<PopOsEdition> = PopOsEdition::iter().collect();
-        *self = select_from(prompter, "Choose Pop!_OS edition", &items, 0)?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, Display, goldboot_macros::Prompt)]
+#[prompt("Choose Pop!_OS release")]
 pub enum PopOsRelease {
     /// 24.04 LTS (current)
     #[default]
     #[serde(rename = "24.04")]
+    #[strum(serialize = "24.04 LTS")]
     V24_04,
     /// 22.04 LTS
     #[serde(rename = "22.04")]
+    #[strum(serialize = "22.04 LTS")]
     V22_04,
-}
-
-impl std::fmt::Display for PopOsRelease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                PopOsRelease::V24_04 => "24.04 LTS",
-                PopOsRelease::V22_04 => "22.04 LTS",
-            }
-        )
-    }
-}
-
-impl Prompt for PopOsRelease {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<PopOsRelease> = PopOsRelease::iter().collect();
-        *self = select_from(prompter, "Choose Pop!_OS release", &items, 0)?;
-        Ok(())
-    }
 }

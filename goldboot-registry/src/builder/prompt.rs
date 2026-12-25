@@ -50,15 +50,15 @@ impl<T: Prompt> Prompt for Option<T> {
     }
 }
 
-/// Ask the user to pick one of `items`, labelled by their `Display` form.
+/// Ask the user to pick one of `items`, labelled by their `Display` form. The
+/// first is the default.
 pub fn select_from<T: ToString + Copy>(
     prompter: &mut dyn Prompter,
     prompt: &str,
     items: &[T],
-    default: usize,
 ) -> Result<T> {
     let labels: Vec<String> = items.iter().map(|i| i.to_string()).collect();
-    Ok(items[prompter.select(prompt, &labels, default)?])
+    Ok(items[prompter.select(prompt, &labels, 0)?])
 }
 
 /// A [`Prompter`] fed from a fixed list of answers. Once the answers run out,

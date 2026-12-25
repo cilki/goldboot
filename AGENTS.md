@@ -72,6 +72,8 @@ a secret alone doesn't discard checkpoints.
 2. Annotate the struct with `#[goldboot_macros::Os(architectures(...))]` and
    derive
    `Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt`.
+   An enum of releases or editions derives `goldboot_macros::Prompt` too, with
+   its question in `#[prompt("Choose Debian edition")]`.
 3. Give it a `name: ImageName` field (`options::image_name`), which every OS
    needs: it names the image the element is built into, and `#[Os]` reads it.
    Use shared option types from `builder::options` where applicable (hostname,

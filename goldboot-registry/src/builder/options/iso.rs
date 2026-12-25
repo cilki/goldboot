@@ -1,6 +1,7 @@
 use crate::builder::prompt::{Prompt, Prompter};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use tracing::info;
 use url::Url;
 use validator::Validate;
 
@@ -13,6 +14,42 @@ pub struct Iso {
 
     /// A hash of the installation media
     pub checksum: Option<String>,
+}
+
+impl Iso {
+    /// The ISO of the newest version listed in the `SHA256SUMS` of a directory
+    /// on a mirror, out of those named `<prefix><version><suffix>`.
+    pub fn newest(directory: &str, prefix: &str, suffix: &str) -> Result<Self> {
+        let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
+            .error_for_status()?
+            .text()?;
+        let (hash, filename) = find_newest(&sums, prefix, suffix)
+            .with_context(|| format!("No {prefix}*{suffix} listed in {directory}/SHA256SUMS"))?;
+        info!(filename, "Using the latest point release");
+        Ok(Iso {
+            url: format!("{directory}/{filename}").parse()?,
+            checksum: Some(format!("sha256:{hash}")),
+        })
+    }
+}
+
+/// The hash and name of the newest `<prefix><version><suffix>` in a
+/// `SHA256SUMS`. Files with something other than a version there, like Debian's
+/// variants (`debian-edu-13.8.0-...`), don't count.
+fn find_newest<'a>(sums: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str, &'a str)> {
+    sums.lines()
+        .filter_map(|line| {
+            let (hash, filename) = line.split_once(char::is_whitespace)?;
+            let filename = filename.trim_start_matches([' ', '*']);
+            let version = filename.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            let version: Vec<u32> = version
+                .split('.')
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+            Some((version, (hash, filename)))
+        })
+        .max()
+        .map(|(_, file)| file)
 }
 
 impl Prompt for Iso {
@@ -44,5 +81,44 @@ impl Prompt for Iso {
 
         self.validate()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_version_is_found_among_variants() {
+        let sums = "\
+cd4462c06aa8892e692c0c4b9c17802f38c8ab8690e85cbfb5ccaa5956e9af17  debian-edu-12.15.0-amd64-netinst.iso
+f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262  debian-12.15.0-amd64-netinst.iso
+47a85c1cecb0fd1f8b2a93eaa5b0eb851a7aaf8688fe496fac6eb433c44e5b88  debian-mac-12.15.0-amd64-netinst.iso
+";
+        assert_eq!(
+            find_newest(sums, "debian-", "-amd64-netinst.iso"),
+            Some((
+                "f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262",
+                "debian-12.15.0-amd64-netinst.iso"
+            ))
+        );
+
+        let sums = "\
+c3514bf0056180d09376462a7a1b4f213c1d6e8ea67fae5c25099c6fd3d8274b *ubuntu-24.04.3-live-server-amd64.iso
+dba22b48348731494e4ce3925c1b1f458c62375c3f12419fc5e144542f765756 *ubuntu-24.04.10-live-server-arm64+largemem.iso
+97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8 *ubuntu-24.04.5-live-server-amd64.iso
+2ee2163c9b901ff5926400e80759088ff3b879982a3956c02100495b489fd555 *ubuntu-24.04.10-live-server-arm64.iso
+e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-live-server-amd64.iso
+";
+        let newest = |suffix| find_newest(sums, "ubuntu-", suffix).map(|(_, f)| f);
+        assert_eq!(
+            newest("-live-server-amd64.iso"),
+            Some("ubuntu-24.04.5-live-server-amd64.iso")
+        );
+        assert_eq!(
+            newest("-live-server-arm64.iso"),
+            Some("ubuntu-24.04.10-live-server-arm64.iso")
+        );
+        assert_eq!(newest("-live-server-riscv64.iso"), None);
     }
 }

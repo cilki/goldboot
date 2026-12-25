@@ -2,7 +2,7 @@ use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use strum::{Display, EnumIter, IntoEnumIterator};
+use strum::Display;
 use tracing::warn;
 use validator::Validate;
 
@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput, install_from_live_system};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
+use crate::builder::prompt::Prompt;
 
 /// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images: a frugal
 /// install, which loads the system into RAM at every boot along with the
@@ -135,7 +135,8 @@ impl BuildImage for TinyCore {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Display, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Display, Default, goldboot_macros::Prompt)]
+#[prompt("Choose an edition")]
 pub enum TinyCoreEdition {
     /// Command line only
     #[default]
@@ -144,15 +145,7 @@ pub enum TinyCoreEdition {
     TinyCorePure64,
 }
 
-impl Prompt for TinyCoreEdition {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<TinyCoreEdition> = TinyCoreEdition::iter().collect();
-        *self = select_from(prompter, "Choose an edition", &items, 0)?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default)]
 pub enum TinyCoreRelease {
     #[default]
     #[serde(rename = "17.1")]

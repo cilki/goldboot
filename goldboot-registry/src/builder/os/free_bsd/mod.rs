@@ -3,7 +3,7 @@ use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::BTreeMap;
-use strum::{Display, EnumIter, IntoEnumIterator};
+use strum::{Display, EnumIter};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput, install_from_live_system};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
+use crate::builder::prompt::Prompt;
 
 /// FreeBSD is a complete Unix-like operating system, descended from BSD.
 ///
@@ -214,7 +214,10 @@ impl Validate for FreeBsdRcConf {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display)]
+#[derive(
+    Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display, goldboot_macros::Prompt,
+)]
+#[prompt("Choose FreeBSD release")]
 pub enum FreeBsdRelease {
     #[default]
     #[strum(serialize = "15.2")]
@@ -223,17 +226,10 @@ pub enum FreeBsdRelease {
     V14_5,
 }
 
-impl Prompt for FreeBsdRelease {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<FreeBsdRelease> = FreeBsdRelease::iter().collect();
-        *self = select_from(prompter, "Choose FreeBSD release", &items, 0)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strum::IntoEnumIterator;
 
     #[test]
     fn every_release_has_media_for_each_architecture() -> Result<()> {

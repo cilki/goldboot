@@ -3,8 +3,7 @@ use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use strum::{Display, EnumIter, IntoEnumIterator};
-use tracing::info;
+use strum::Display;
 use validator::Validate;
 
 use crate::{
@@ -22,7 +21,6 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
 
 /// Debian is a Linux distribution composed of free and open-source software and
 /// optionally non-free firmware or software developed by the community-supported
@@ -281,7 +279,8 @@ impl BuildImage for Debian {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, Display, goldboot_macros::Prompt)]
+#[prompt("Choose Debian edition")]
 pub enum DebianEdition {
     /// Trixie — current stable (Debian 13)
     #[default]
@@ -294,14 +293,6 @@ pub enum DebianEdition {
     Forky,
     /// Sid — unstable
     Sid,
-}
-
-impl Prompt for DebianEdition {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<DebianEdition> = DebianEdition::iter().collect();
-        *self = select_from(prompter, "Choose Debian edition", &items, 0)?;
-        Ok(())
-    }
 }
 
 /// Find the netinst ISO of an edition's latest point release for an
@@ -322,55 +313,12 @@ pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> 
         ),
     };
     let directory = format!("https://cdimage.debian.org/cdimage/{version_path}/{arch_str}/iso-cd");
-
-    let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
-        .error_for_status()?
-        .text()?;
-    match find_netinst(&sums) {
-        Some((hash, filename)) => {
-            info!(%edition, filename, "Using the latest Debian point release");
-            Ok(Iso {
-                url: format!("{directory}/{filename}").parse()?,
-                checksum: Some(format!("sha256:{hash}")),
-            })
-        }
-        None => bail!("No netinst ISO listed in {directory}/SHA256SUMS"),
-    }
-}
-
-/// The hash and file name of the netinst ISO in a `SHA256SUMS`, which also
-/// lists variants of it (`debian-edu-`, `debian-mac-`).
-fn find_netinst(sums: &str) -> Option<(&str, &str)> {
-    sums.lines()
-        .filter_map(|line| line.split_once(char::is_whitespace))
-        .map(|(hash, filename)| (hash, filename.trim().trim_start_matches('*')))
-        .find(|(_, filename)| {
-            filename.ends_with("-netinst.iso")
-                && filename
-                    .strip_prefix("debian-")
-                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
-        })
+    Iso::newest(&directory, "debian-", &format!("-{arch_str}-netinst.iso"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn netinst_is_found_among_its_variants() {
-        let sums = "\
-cd4462c06aa8892e692c0c4b9c17802f38c8ab8690e85cbfb5ccaa5956e9af17  debian-edu-12.15.0-amd64-netinst.iso
-f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262  debian-12.15.0-amd64-netinst.iso
-47a85c1cecb0fd1f8b2a93eaa5b0eb851a7aaf8688fe496fac6eb433c44e5b88  debian-mac-12.15.0-amd64-netinst.iso
-";
-        assert_eq!(
-            find_netinst(sums),
-            Some((
-                "f38c6942279c05c2ae6d4a4ac81c868bb65a578ee5cbd8cea49009f10c20b262",
-                "debian-12.15.0-amd64-netinst.iso"
-            ))
-        );
-    }
 
     #[test]
     fn default_edition_uses_the_pinned_iso() -> Result<()> {

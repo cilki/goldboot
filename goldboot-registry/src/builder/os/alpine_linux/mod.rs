@@ -4,7 +4,7 @@ use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::HashMap;
-use strum::{Display, EnumIter, IntoEnumIterator};
+use strum::Display;
 use validator::Validate;
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
+use crate::builder::prompt::Prompt;
 
 /// Produces [Alpine Linux](https://www.alpinelinux.org) images.
 #[goldboot_macros::Os(architectures(Amd64, Arm64), alloy)]
@@ -311,7 +311,8 @@ grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$E
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Display, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Display, Default, goldboot_macros::Prompt)]
+#[prompt("Choose an edition")]
 pub enum AlpineEdition {
     #[default]
     Standard,
@@ -320,15 +321,7 @@ pub enum AlpineEdition {
     Xen,
 }
 
-impl Prompt for AlpineEdition {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<AlpineEdition> = AlpineEdition::iter().collect();
-        *self = select_from(prompter, "Choose an edition", &items, 0)?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default)]
 pub enum AlpineRelease {
     #[default]
     #[serde(rename = "v3.23")]

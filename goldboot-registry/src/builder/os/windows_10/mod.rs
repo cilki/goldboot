@@ -125,7 +125,7 @@ impl Prompt for Windows10Edition {
             "Windows 10 Pro Education",
             "Windows 10 Pro for Workstations",
         ];
-        self.0 = select_from(prompter, "Choose an edition", &editions, 0)?.to_string();
+        self.0 = select_from(prompter, "Choose an edition", &editions)?.to_string();
         Ok(())
     }
 }

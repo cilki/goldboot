@@ -4,8 +4,7 @@ use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use smart_default::SmartDefault;
-use strum::{Display, EnumIter, IntoEnumIterator};
-use tracing::info;
+use strum::Display;
 use validator::Validate;
 
 use crate::{
@@ -23,7 +22,6 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
 
 /// Ubuntu is a Linux distribution derived from Debian and composed mostly of
 /// free and open-source software.
@@ -227,7 +225,8 @@ impl BuildImage for Ubuntu {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, EnumIter, Display, Default)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Display, Default, goldboot_macros::Prompt)]
+#[prompt("Choose Ubuntu release")]
 pub enum UbuntuRelease {
     /// 26.04 LTS (Resolute Raccoon)
     #[serde(rename = "26.04")]
@@ -255,14 +254,6 @@ impl UbuntuRelease {
     }
 }
 
-impl Prompt for UbuntuRelease {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<UbuntuRelease> = UbuntuRelease::iter().collect();
-        *self = select_from(prompter, "Choose Ubuntu release", &items, 0)?;
-        Ok(())
-    }
-}
-
 /// Find the live server ISO of a release's latest point release for an
 /// architecture.
 pub fn fetch_ubuntu_iso(release: UbuntuRelease, arch: ImageArch) -> Result<Iso> {
@@ -276,42 +267,11 @@ pub fn fetch_ubuntu_iso(release: UbuntuRelease, arch: ImageArch) -> Result<Iso> 
         ),
         _ => bail!("Unsupported architecture"),
     };
-
-    let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
-        .error_for_status()?
-        .text()?;
-    match find_live_server(&sums, arch_str) {
-        Some((hash, filename)) => {
-            info!(%release, filename, "Using the latest Ubuntu point release");
-            Ok(Iso {
-                url: format!("{directory}/{filename}").parse()?,
-                checksum: Some(format!("sha256:{hash}")),
-            })
-        }
-        None => bail!("No live server ISO for {arch_str} listed in {directory}/SHA256SUMS"),
-    }
-}
-
-/// The hash and file name of the newest point release's live server ISO for
-/// an architecture in a `SHA256SUMS`, which lists every point release.
-fn find_live_server<'a>(sums: &'a str, arch: &str) -> Option<(&'a str, &'a str)> {
-    let suffix = format!("-live-server-{arch}.iso");
-    sums.lines()
-        .filter_map(|line| line.split_once(char::is_whitespace))
-        .map(|(hash, filename)| (hash, filename.trim().trim_start_matches('*')))
-        .filter(|(_, filename)| filename.ends_with(&suffix))
-        .max_by_key(|(_, filename)| point_release(filename))
-}
-
-/// The version numbers in an ISO's name, e.g. `[24, 4, 5]`.
-fn point_release(filename: &str) -> Vec<u32> {
-    filename
-        .split('-')
-        .nth(1)
-        .unwrap_or_default()
-        .split('.')
-        .filter_map(|n| n.parse().ok())
-        .collect()
+    Iso::newest(
+        &directory,
+        "ubuntu-",
+        &format!("-live-server-{arch_str}.iso"),
+    )
 }
 
 #[cfg(test)]
@@ -319,25 +279,6 @@ mod tests {
     use super::*;
     use crate::builder::options::unix_users::UnixUser;
     use roniker::Secret;
-
-    #[test]
-    fn newest_point_release_is_found() {
-        let sums = "\
-c3514bf0056180d09376462a7a1b4f213c1d6e8ea67fae5c25099c6fd3d8274b *ubuntu-24.04.3-live-server-amd64.iso
-dba22b48348731494e4ce3925c1b1f458c62375c3f12419fc5e144542f765756 *ubuntu-24.04.10-live-server-arm64+largemem.iso
-97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8 *ubuntu-24.04.5-live-server-amd64.iso
-2ee2163c9b901ff5926400e80759088ff3b879982a3956c02100495b489fd555 *ubuntu-24.04.10-live-server-arm64.iso
-e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-live-server-amd64.iso
-";
-        assert_eq!(
-            find_live_server(sums, "amd64").map(|(_, f)| f),
-            Some("ubuntu-24.04.5-live-server-amd64.iso")
-        );
-        assert_eq!(
-            find_live_server(sums, "arm64").map(|(_, f)| f),
-            Some("ubuntu-24.04.10-live-server-arm64.iso")
-        );
-    }
 
     #[test]
     fn default_release_uses_the_pinned_iso() -> Result<()> {

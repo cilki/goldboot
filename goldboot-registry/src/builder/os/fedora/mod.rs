@@ -3,7 +3,7 @@ use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::HashMap;
-use strum::{Display, EnumIter, IntoEnumIterator};
+use strum::Display;
 use validator::{Validate, ValidationError};
 
 use crate::{
@@ -28,7 +28,6 @@ use crate::{
 };
 
 use super::{BuildImage, BuildOutput};
-use crate::builder::prompt::{Prompt, Prompter, select_from};
 
 /// Fedora Linux is a distribution developed by the Fedora Project and
 /// sponsored by Red Hat, with new releases about every six months.
@@ -263,19 +262,12 @@ impl BuildImage for Fedora {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, EnumIter, Display)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, Display, goldboot_macros::Prompt)]
+#[prompt("Choose Fedora release")]
 pub enum FedoraRelease {
     #[default]
     V45,
     V44,
-}
-
-impl Prompt for FedoraRelease {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        let items: Vec<FedoraRelease> = FedoraRelease::iter().collect();
-        *self = select_from(prompter, "Choose Fedora release", &items, 0)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

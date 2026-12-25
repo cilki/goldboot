@@ -3,13 +3,16 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{self, parse_macro_input};
 
-/// Automatically implement "Prompt" for all fields in a struct.
-#[proc_macro_derive(Prompt)]
+/// Automatically implement "Prompt": a struct prompts for each of its fields,
+/// and an enum has the user pick one of its variants, which are labelled by
+/// their `Display` form and can't have fields. The enum's question is given
+/// as `#[prompt("Choose a release")]`, and its default is the first variant.
+#[proc_macro_derive(Prompt, attributes(prompt))]
 pub fn prompt(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
     let name = &input.ident;
-    let fields = match named_fields(&input) {
-        Ok(fields) => fields.iter().map(|f| &f.ident),
+    let body = match prompt_body(&input) {
+        Ok(body) => body,
         Err(e) => return e.into_compile_error().into(),
     };
 
@@ -19,12 +22,29 @@ pub fn prompt(input: TokenStream) -> TokenStream {
                 &mut self,
                 prompter: &mut dyn crate::builder::prompt::Prompter,
             ) -> anyhow::Result<()> {
-                #(self.#fields.prompt(prompter)?;)*
+                #body
                 Ok(())
             }
         }
     }
     .into()
+}
+
+fn prompt_body(input: &syn::DeriveInput) -> syn::Result<impl quote::ToTokens> {
+    let syn::Data::Enum(data) = &input.data else {
+        let fields = named_fields(input)?.iter().map(|f| &f.ident);
+        return Ok(quote! { #(self.#fields.prompt(prompter)?;)* });
+    };
+    let question: syn::LitStr = input
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("prompt"))
+        .ok_or_else(|| syn::Error::new_spanned(&input.ident, "expected #[prompt(\"...\")]"))?
+        .parse_args()?;
+    let variants = data.variants.iter().map(|v| &v.ident);
+    Ok(quote! {
+        *self = crate::builder::prompt::select_from(prompter, #question, &[#(Self::#variants),*])?;
+    })
 }
 
 type Fields = syn::punctuated::Punctuated<syn::Field, syn::Token![,]>;

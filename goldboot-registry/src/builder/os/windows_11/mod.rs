@@ -124,7 +124,7 @@ impl Prompt for Windows11Edition {
             "Windows 11 Pro Education",
             "Windows 11 Pro for Workstations",
         ];
-        self.0 = select_from(prompter, "Choose an edition", &editions, 0)?.to_string();
+        self.0 = select_from(prompter, "Choose an edition", &editions)?.to_string();
         Ok(())
     }
 }
