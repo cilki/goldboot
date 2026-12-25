@@ -6,7 +6,7 @@ use std::{path::Path, process::ExitCode};
 pub fn run(image: &str, device: &str, registry: &super::RegistryArgs) -> Result<ExitCode> {
     // Verification only needs the image's headers and digest table, so an
     // image on the registry is checked without downloading it.
-    let headers = if Path::new(image).exists() {
+    let headers = if Path::new(image).is_file() {
         ImageHandle::open(image).and_then(|mut h| {
             h.load(None)?;
             match (h.protected_header, h.digest_table) {

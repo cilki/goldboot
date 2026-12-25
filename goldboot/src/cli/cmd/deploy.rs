@@ -28,7 +28,7 @@ enum Source {
 
 impl Source {
     fn open(image: &str, registry: &super::RegistryArgs) -> Result<Self> {
-        if Path::new(image).exists() {
+        if Path::new(image).is_file() {
             let mut handle = ImageHandle::open(image)?;
             handle.load(None)?;
             return Ok(Source::File(handle));
