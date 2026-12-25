@@ -72,14 +72,43 @@ registry.
 <details>
 <summary>Docker</summary>
 
-![Docker Pulls](https://img.shields.io/docker/pulls/fossable/goldboot)
-![Docker Image Size](https://img.shields.io/docker/image-size/fossable/goldboot)
-![Docker Stars](https://img.shields.io/docker/stars/fossable/goldboot)
+![Docker Pulls](https://img.shields.io/docker/pulls/cilki/goldboot)
+![Docker Image Size](https://img.shields.io/docker/image-size/cilki/goldboot)
+![Docker Stars](https://img.shields.io/docker/stars/cilki/goldboot)
 
 #### Install from DockerHub
 
+The client and the [registry](#registry) are separate images:
+
 ```sh
-alias goldboot="docker run --rm -v .:/root fossable/goldboot"
+# The registry, reachable from this machine only
+docker run --detach --name goldboot-registry \
+  --device /dev/kvm \
+  --publish 127.0.0.1:3000:3000 \
+  --volume goldboot-registry:/var/lib/goldboot-registry \
+  cilki/goldboot-registry
+
+# The client, in the current directory
+alias goldboot="docker run --rm -it --network host -v .:/root cilki/goldboot"
+```
+
+The GUI needs your display. On Wayland:
+
+```sh
+docker run --rm --network host \
+  --env WAYLAND_DISPLAY --env XDG_RUNTIME_DIR=/tmp \
+  --volume "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/tmp/$WAYLAND_DISPLAY" \
+  cilki/goldboot
+```
+
+The registry's image doesn't have Ansible, which configs with Ansible steps
+need.
+
+#### Build the images
+
+```sh
+docker build -t cilki/goldboot .
+docker build -t cilki/goldboot-registry --target goldboot-registry .
 ```
 
 </details>
@@ -140,7 +169,7 @@ chmod +x /usr/bin/goldboot
 ##### Dependencies
 
 ```sh
-apt-get install -y libudev1 libgtk-4-1 libglib2.0-0
+apt-get install -y libudev1 libfontconfig1
 ```
 
 </details>

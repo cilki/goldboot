@@ -27,6 +27,11 @@ the registry over HTTP and never launches it.
   `Timezone`, `Ntp`, `Packages`, `Pacman`, `Aur`, `UnixUsers`, `WindowsUsers`, etc.)
 - `goldboot-image/` — image format library
 - `goldboot-macros/` — proc macros (`#[Os(...)]`, `#[derive(Prompt)]`)
+- `Dockerfile` — both Docker images, each a target of its own (`goldboot`, the
+  default, and `goldboot-registry`)
+- `nix/` — the pinned nixpkgs and the runtime dependencies, shared by
+  `shell.nix` and the Docker images. A program or library that a binary starts
+  to need goes in `runtime.nix` or `profile.nix`
 
 The OS types exist only in the registry crate. `goldboot init` and
 `goldboot lsp` get what they need from the registry (`/v1/os`, `/v1/schema`), so

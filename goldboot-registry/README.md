@@ -53,6 +53,9 @@ Requirements on the registry host:
 - `swtpm` for OS types that need a TPM, and `ansible-playbook` for configs
   that use Ansible steps.
 
+The `cilki/goldboot-registry` Docker image has all of these except
+`ansible-playbook`; give it KVM with `--device /dev/kvm`.
+
 Build state lives under `<data-dir>/.build/`: working disks with their UEFI
 variable stores and SSH keys (kept after a successful build only if they have a
 checkpoint the next build of the image can resume from) and downloaded install
