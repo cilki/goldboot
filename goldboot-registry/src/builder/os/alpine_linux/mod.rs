@@ -196,8 +196,6 @@ impl BuildImage for AlpineLinux {
             .drive_files(HashMap::from([("public_key".to_string(), public_key)]))?
             .start()?;
 
-        let root_password = self.users.root_password();
-
         // Send boot command
         #[rustfmt::skip]
 		qemu.vnc.run(vec![
@@ -229,9 +227,10 @@ iface eth0 inet dhcp
 			enter!("export NTPOPTS='-c none'"),
 			enter!("export DISKOPTS='-m sys /dev/vda'"),
 			// Start install (password, password confirmation, no user account,
-			// erase-disk confirmation). Mirror the installer output to the
+			// erase-disk confirmation). The password is a placeholder until
+			// the users' are set over SSH. Mirror the installer output to the
 			// serial port so we can wait for it without OCR.
-			enter!(format!("echo -e '{root_password}\n{root_password}\nno\ny' | setup-alpine 2>&1 | tee {}", serial_tty(self.arch.0))),
+			enter!(format!("echo -e 'goldboot\ngoldboot\nno\ny' | setup-alpine 2>&1 | tee {}", serial_tty(self.arch.0))),
 			wait_text_serial!("Installation is complete"),
 			// Authorize the goldboot key on the installed system
 			enter!("mount -t ext4 /dev/vda3 /mnt"),
@@ -284,16 +283,12 @@ grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$E
         // Create extra users
         for user in self.users.others() {
             ssh.run(&format!("adduser -D {}", user.username))?;
-            ssh.run(&format!(
-                "echo '{}:{}' | chpasswd",
-                user.username,
-                user.password.expose()
-            ))?;
             if user.sudo {
                 ssh.run("apk add sudo && echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel")?;
                 ssh.run(&format!("addgroup {} wheel", user.username))?;
             }
         }
+        self.users.set_passwords(&mut ssh)?;
 
         // Capture the netboot payload from the installed system
         let netboot = if self.netboot.0 {

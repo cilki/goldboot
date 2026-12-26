@@ -106,8 +106,6 @@ impl Debian {
     /// authorized for root, so the build can reach the installed system over
     /// SSH.
     fn generate_preseed(&self, public_key: &str) -> String {
-        let root_password = self.users.root_password();
-
         let extra_packages = {
             let mut pkgs = vec!["openssh-server".to_string()];
             // The installer leaves it out when root has a password
@@ -143,8 +141,10 @@ d-i mirror/http/proxy string
 ### Account setup
 d-i passwd/root-login boolean true
 d-i passwd/make-user boolean false
-d-i passwd/root-password password {root_password}
-d-i passwd/root-password-again password {root_password}
+# A placeholder: the users' passwords are set over SSH, because the installer
+# leaves a copy of its answers in the image
+d-i passwd/root-password password goldboot
+d-i passwd/root-password-again password goldboot
 d-i passwd/auto-login boolean true
 
 ### Clock and time zone setup
@@ -190,7 +190,6 @@ d-i preseed/late_command string {late_command}
             encoding = self.locale.encoding,
             keyboard = self.locale.keyboard,
             hostname = self.hostname.0,
-            root_password = root_password,
             timezone = self.timezone.0,
             ntp = self.ntp.0,
             extra_packages = extra_packages,
@@ -210,11 +209,6 @@ d-i preseed/late_command string {late_command}
             cmds.push(format!(
                 "in-target useradd -m -s /bin/bash {}",
                 user.username
-            ));
-            cmds.push(format!(
-                "in-target sh -c \"echo '{}:{}' | chpasswd\"",
-                user.username,
-                user.password.expose()
             ));
             if user.sudo {
                 cmds.push(format!("in-target usermod -aG sudo {}", user.username));
@@ -275,6 +269,8 @@ impl BuildImage for Debian {
         let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
+
+        self.users.set_passwords(&mut ssh)?;
 
         // The build's key must not stay authorized in the image
         ssh.run("rm -f /root/.ssh/authorized_keys")?;
@@ -350,5 +346,26 @@ mod tests {
         };
         assert_eq!(included(true), "openssh-server sudo");
         assert_eq!(included(false), "openssh-server");
+    }
+
+    #[test]
+    fn preseed_has_no_passwords() {
+        let mut os = Debian {
+            users: UnixUsers::with_root("hunter2"),
+            ..Default::default()
+        };
+        os.users.0.push(UnixUser {
+            username: "alice".into(),
+            password: Secret::new("swordfish".into()),
+            sudo: false,
+        });
+        let preseed = os.generate_preseed("key");
+        assert!(
+            preseed.contains("useradd -m -s /bin/bash alice"),
+            "{preseed}"
+        );
+        for password in ["hunter2", "swordfish"] {
+            assert!(!preseed.contains(password), "{preseed}");
+        }
     }
 }

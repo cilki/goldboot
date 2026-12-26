@@ -148,15 +148,6 @@ impl Fedora {
         })
     }
 
-    /// Every user's password, as chpasswd reads them.
-    fn passwords(&self) -> String {
-        self.users
-            .0
-            .iter()
-            .map(|user| format!("{}:{}\n", user.username, user.password.expose()))
-            .collect()
-    }
-
     /// The kickstart, which answers the installer's questions. The installer
     /// leaves a copy of it in the image, so it has no passwords in it.
     fn kickstart(&self) -> String {
@@ -247,7 +238,10 @@ impl BuildImage for Fedora {
                 *b"OEMDRV     ",
                 HashMap::from([
                     ("ks.cfg".to_string(), self.kickstart().into_bytes()),
-                    ("passwd".to_string(), self.passwords().into_bytes()),
+                    (
+                        "passwd".to_string(),
+                        self.users.chpasswd_lines().into_bytes(),
+                    ),
                 ]),
             )?
             .start()?;
@@ -300,7 +294,7 @@ mod tests {
         }
         // The installer keeps a copy of it in the image
         assert!(!kickstart.contains("a'b:c"), "{kickstart}");
-        assert_eq!(os.passwords(), "root:root\nalice:a'b:c\n");
+        assert_eq!(os.users.chpasswd_lines(), "root:root\nalice:a'b:c\n");
         assert!(!Fedora::default().kickstart().contains("--ntp-disable"));
     }
 

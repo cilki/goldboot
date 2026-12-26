@@ -244,9 +244,11 @@ pub trait GuestConnection {
         result
     }
 
-    /// Run a command with the given environment and return its exit code.
+    /// Run a command with the given environment and return its exit code. The
+    /// values of the environment aren't logged, because some are passwords.
     fn exec_env(&mut self, cmdline: &str, env: Vec<(&str, &str)>) -> Result<i32> {
-        debug!(cmdline, environment = ?env, "Executing command");
+        let variables: Vec<&str> = env.iter().map(|(name, _)| *name).collect();
+        debug!(cmdline, ?variables, "Executing command");
         let (exit, _) = self.exec_script(cmdline, &env, false)?;
         debug!("Exit code: {}", exit);
         Ok(exit)

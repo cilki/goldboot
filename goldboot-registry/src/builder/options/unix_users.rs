@@ -1,4 +1,7 @@
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::{
+    prompt::{Prompt, Prompter},
+    qemu::GuestConnection,
+};
 use anyhow::Result;
 use roniker::Secret;
 use serde::{Deserialize, Serialize};
@@ -65,6 +68,28 @@ impl UnixUsers {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Every user's password, as chpasswd reads them: one per line as
+    /// `name:password`.
+    pub fn chpasswd_lines(&self) -> String {
+        self.0
+            .iter()
+            .map(|user| format!("{}:{}\n", user.username, user.password.expose()))
+            .collect()
+    }
+
+    /// Set the password of root and of every other user, who must exist
+    /// already, on the installed Linux system the guest is running.
+    ///
+    /// The passwords go through a file, because command lines are logged and
+    /// a shell would interpret some characters. The file is in `/run`, which
+    /// is in memory, so nothing of it is left on the image's disk.
+    pub fn set_passwords(&self, guest: &mut impl GuestConnection) -> Result<()> {
+        let path = format!("/run/gb_{}", crate::builder::random_name());
+        guest.upload(self.chpasswd_lines().as_bytes(), &path)?;
+        guest.run(&format!("chpasswd <{path}"))?;
+        guest.run(&format!("rm -f {path}"))
     }
 
     /// Every password, in the order the users are listed (and serialized).
@@ -160,6 +185,11 @@ impl Prompt for UnixUsers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        builder::{qemu::OsCategory, session::BuildSession},
+        builds::{BuildLogLayer, capture_log},
+    };
+    use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
     fn root_is_required() -> Result<()> {
@@ -207,6 +237,71 @@ mod tests {
         let e = alice("alice", "pa\nss").validate().unwrap_err();
         assert!(e.to_string().contains("\"alice\""), "{e}");
         assert!(UnixUsers::with_root("to\nor").validate().is_err());
+    }
+
+    /// Records what it's asked to do.
+    #[derive(Default)]
+    struct FakeGuest {
+        uploads: std::cell::RefCell<Vec<(String, String)>>,
+        commands: Vec<String>,
+    }
+
+    impl GuestConnection for FakeGuest {
+        fn os(&self) -> OsCategory {
+            OsCategory::Linux
+        }
+
+        fn upload(&self, source: &[u8], dest: &str) -> Result<()> {
+            let content = String::from_utf8(source.to_vec())?;
+            self.uploads.borrow_mut().push((dest.to_string(), content));
+            Ok(())
+        }
+
+        fn exec_direct(
+            &mut self,
+            cmdline: &str,
+            _env: &[(&str, &str)],
+            _capture: bool,
+        ) -> Result<(i32, Vec<u8>)> {
+            self.commands.push(cmdline.to_string());
+            Ok((0, Vec::new()))
+        }
+
+        fn send_shutdown(self, _command: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Clients can read a build's log, so neither way of giving passwords to
+    /// a guest may leave them there.
+    #[test]
+    fn passwords_reach_the_guest_but_not_the_log() -> Result<()> {
+        let password = r#"it's `x` "q" $$ \n"#;
+        let users = alice("alice", password);
+        let mut guest = FakeGuest::default();
+
+        let session = BuildSession::new(false);
+        let subscriber = tracing_subscriber::registry().with(BuildLogLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let _capture = capture_log(session.clone());
+            users.set_passwords(&mut guest)?;
+            guest.upload_run(b"", vec![("GB_USERS", &users.script_lines())])
+        })?;
+
+        let (path, content) = guest.uploads.borrow()[0].clone();
+        assert_eq!(content, format!("root:toor\nalice:{password}\n"));
+        assert_eq!(
+            guest.commands[..2],
+            [format!("chpasswd <{path}"), format!("rm -f {path}")]
+        );
+
+        let log = session.logs(0).0.join("\n");
+        assert!(
+            log.contains("chpasswd") && log.contains("GB_USERS"),
+            "{log}"
+        );
+        assert!(!log.contains("it's") && !log.contains("toor"), "{log}");
+        Ok(())
     }
 
     /// Runs the lines of each `install.sh` that split up a user.

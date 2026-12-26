@@ -84,7 +84,9 @@ a secret alone doesn't discard checkpoints.
    Use shared option types from `builder::options` where applicable (hostname,
    locale, timezone, ntp, packages, unix_users, iso, size, arch). The root
    password is that of the `root` entry of `UnixUsers`, which validation
-   requires; create accounts from `UnixUsers::others()`.
+   requires; create accounts from `UnixUsers::others()`. Once the installed
+   system can be reached, `UnixUsers::set_passwords(&mut guest)` sets every
+   password without a shell interpreting it or the build's log showing it.
    `#[Os]` also reads `minimum_size: MinimumSize`, the size of its disk, and
    `cpus: Cpus` and `memory: Memory` (`options::vm`), the size of its build
    VM; the registry reduces them to what its machine can spare
