@@ -52,6 +52,8 @@ Requirements on the registry host:
   software emulation without it; `--no-accel` forces that).
 - `swtpm` for OS types that need a TPM, and `ansible-playbook` for configs
   that use Ansible steps.
+- `e2fsck` and `tune2fs` (e2fsprogs) to lay out an image like the previous one
+  of the same name. Without them, images are stored as they were built.
 
 The `cilki/goldboot-registry` Docker image has all of these except
 `ansible-playbook`; give it KVM with `--device /dev/kvm`.

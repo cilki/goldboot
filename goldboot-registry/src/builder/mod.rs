@@ -24,6 +24,7 @@ use tracing::{info, warn};
 pub mod agent;
 pub mod alloy;
 pub mod config;
+pub mod ext4;
 pub mod http;
 pub mod netboot;
 pub mod options;
@@ -404,13 +405,7 @@ impl Builder {
             return Ok(None);
         };
         self.session.set_phase(BuildPhase::Reorganizing);
-        reorganize::reorganize(
-            disk,
-            previous,
-            &self.work_dir,
-            options.no_accel,
-            &self.session,
-        )
+        reorganize::reorganize(disk, previous, &self.work_dir, &self.session)
     }
 }
 

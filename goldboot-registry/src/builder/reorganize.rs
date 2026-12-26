@@ -7,85 +7,35 @@
 //! didn't change keeps its blocks, and the result takes the place of the new
 //! filesystem.
 //!
-//! That takes a Linux that can mount both. It's a small VM (Alpine's netboot
-//! kernel and `assets/reorganize/init`), so the registry doesn't need root or
-//! the filesystem's tools. The VM is the host's architecture, whatever the
-//! image's is, and works on copies of both disks, so nothing is lost when it
-//! fails.
+//! Everything happens on raw copies of both disks, in plain files, so it takes
+//! no root and nothing is lost when it fails. Every file is compared with the
+//! new image's before the result is used.
 //!
-//! Only ext4 filesystems at the same place on both disks are reorganized.
+//! Only unencrypted ext4 filesystems at the same place on both disks are
+//! reorganized.
 
 use super::{
-    ovmf::qemu_arch,
-    qemu::{Accel, LineLog, OsCategory, die_with_parent, select_accel, serial_tty},
-    resources::VmResources,
+    alloy::{SECTOR, copy_range},
+    ext4,
+    qemu::create_qcow2,
     session::BuildSession,
-    sources::SourceCache,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use goldboot::gpt::{PartitionEntry, read_gpt};
-use goldboot_image::{HeaderEncryptionType, ImageArch, ImageHandle, qcow::Qcow3};
+use goldboot_image::{HeaderEncryptionType, ImageHandle, qcow::Qcow3};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    ops::Range,
+    os::fd::AsRawFd,
+    path::Path,
+    process::Command,
 };
 use tracing::{debug, info};
-
-/// The init of the VM.
-const INIT: &[u8] = include_bytes!("../../assets/reorganize/init");
-
-/// What the VM's init writes to the serial console when it succeeded.
-const DONE: &str = "goldboot: exit 0";
-
-/// Alpine's branch of the netboot files below, which the VM's packages are
-/// from too.
-const ALPINE: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24";
-const NETBOOT: &str = "netboot-3.24.4";
-
-/// How long the VM may take. Without KVM, a large image takes a while.
-const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
-
-/// The files the VM boots from.
-struct Netboot {
-    kernel: PathBuf,
-    initramfs: PathBuf,
-    modloop: PathBuf,
-}
-
-impl Netboot {
-    /// Download the files unless they're cached.
-    fn get(arch: ImageArch, sources: &SourceCache) -> Result<Self> {
-        let (name, kernel, initramfs, modloop) = match arch {
-            ImageArch::Amd64 => (
-                "x86_64",
-                "1e8ac7aebfab3f0fcb443eae94ad320efbbda51be91b928c32ca1740b44ebe9d",
-                "cf39ceb8bd232584851218bf827668e07818cba82aeea784b1cc03969d01c3a5",
-                "eec84cd824a1ca8bce757379f92023b2077039810fabf4a64eb3eb4f9de3a1ef",
-            ),
-            ImageArch::Arm64 => (
-                "aarch64",
-                "cd05fed9e617b5df93dc62ece9b78c422fd94e9b432a2f7c092714b139d5eef4",
-                "189402937646965374ef2df5d37f76467135179ae168c88175df2fe3e264a0b0",
-                "a726889467d1d4fefa4ba1ed710f28b9db1fbd019ca3eba2d4c6c65b33536343",
-            ),
-            _ => bail!("no VM to reorganize images in on {arch}"),
-        };
-        let get = |file: &str, sha256: &str| -> Result<PathBuf> {
-            let url = format!("{ALPINE}/releases/{name}/{NETBOOT}/{file}");
-            Ok(sources.get(url, Some(format!("sha256:{sha256}")))?.into())
-        };
-        Ok(Self {
-            kernel: get("vmlinuz-virt", kernel)?,
-            initramfs: get("initramfs-virt", initramfs)?,
-            modloop: get("modloop-virt", modloop)?,
-        })
-    }
-}
+use uuid::Uuid;
 
 /// A new image's disk, laid out like the previous image's.
 pub struct Reorganized {
@@ -139,7 +89,6 @@ pub fn reorganize(
     disk: &Qcow3,
     mut previous: ImageHandle,
     work_dir: &Path,
-    no_accel: bool,
     session: &BuildSession,
 ) -> Result<Option<Reorganized>> {
     let header = &previous.primary_header;
@@ -170,25 +119,142 @@ pub fn reorganize(
     }
 
     info!(previous = %previous.primary_header.tag_str(), "Laying out the image like the previous one");
-    let new_disk = dir.path().join("new.qcow2");
-    std::fs::copy(&disk.path, &new_disk)?;
-    let sources = SourceCache::open(work_dir.join("sources"))?;
-    run_vm(
-        &new_disk,
-        &old_disk,
-        &partitions,
-        &sources,
-        dir.path(),
-        no_accel,
-        session,
-    )?;
+    let new_disk = dir.path().join("new.raw");
+    run(Command::new("qemu-img")
+        .args(["convert", "-O", "raw"])
+        .arg(&disk.path)
+        .arg(&new_disk))?;
+    let mut reorganized = false;
+    for partition in partitions {
+        session.check_aborted()?;
+        reorganized |= reorganize_partition(&new_disk, &old_disk, &partition, session)
+            .with_context(|| format!("partition {}", partition.index))?;
+    }
+    if !reorganized {
+        return Ok(None);
+    }
     std::fs::remove_file(&old_disk)?;
 
+    // Images are made from qcow2 disks
+    let result = dir.path().join("new.qcow2");
+    create_qcow2(&new_disk, &result)?;
+    std::fs::remove_file(&new_disk)?;
     Ok(Some(Reorganized {
-        disk: Qcow3::open(&new_disk)?,
+        disk: Qcow3::open(&result)?,
         previous,
         _dir: dir,
     }))
+}
+
+/// Sync the files of a partition's filesystem from the new disk onto the old
+/// one, and put the result on the new one. Returns whether it could be done.
+fn reorganize_partition(
+    new_disk: &Path,
+    old_disk: &Path,
+    partition: &PartitionEntry,
+    session: &BuildSession,
+) -> Result<bool> {
+    let range = partition.first_lba * SECTOR..(partition.last_lba + 1) * SECTOR;
+
+    // Neither may need its journal replayed
+    check(new_disk, &range, &["-p"], true)?;
+    check(old_disk, &range, &["-p"], true)?;
+
+    let new = ext4::open(new_disk, range.clone(), false)?;
+    let old = ext4::open(old_disk, range.clone(), true)?;
+    if !ext4::same_options(&new, &old) {
+        info!(
+            partition = partition.index,
+            "Leaving a filesystem as it is, because it was made with other options than before"
+        );
+        return Ok(false);
+    }
+    ext4::sync(&new, &old, session)?;
+    old.finish()?;
+
+    // Wipes free blocks too, so no contents of deleted files get into the image
+    check(old_disk, &range, &["-p", "-E", "discard"], false)?;
+    // Bootloaders and fstab go by these
+    run(Command::new("tune2fs")
+        .args(["-U", &Uuid::from_bytes(new.sb.uuid).to_string()])
+        .args(["-L", &new.sb.volume_name])
+        .arg(at_offset(old_disk, &range)))?;
+    check(old_disk, &range, &["-n"], false)?;
+
+    // Trust nothing: read everything back
+    let old = ext4::open(old_disk, range.clone(), false)?;
+    ext4::compare(&new, &old, session)?;
+
+    let mut disk = File::options().read(true).write(true).open(new_disk)?;
+    clear(&disk, &range)?;
+    copy_range(
+        &mut File::open(old_disk)?,
+        &mut disk,
+        range.start,
+        range.start,
+        range.end - range.start,
+    )?;
+    Ok(true)
+}
+
+/// How e2fsprogs takes a filesystem that isn't at the start of a file.
+fn at_offset(disk: &Path, range: &Range<u64>) -> OsString {
+    let mut name = disk.as_os_str().to_owned();
+    name.push(format!("?offset={}", range.start));
+    name
+}
+
+/// Run e2fsck on a filesystem. Fails if it finds an error, unless that's one it
+/// corrected and `may_correct`.
+fn check(disk: &Path, range: &Range<u64>, args: &[&str], may_correct: bool) -> Result<()> {
+    let output = Command::new("e2fsck")
+        .arg("-f")
+        .args(args)
+        .arg(at_offset(disk, range))
+        .output()
+        .context("failed to run e2fsck")?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(1) if may_correct => Ok(()),
+        _ => bail!(
+            "e2fsck found errors ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout).trim()
+        ),
+    }
+}
+
+/// Run a command, failing with what it wrote to stderr.
+fn run(command: &mut Command) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run {program}"))?;
+    ensure!(
+        output.status.success(),
+        "{program} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Make a range of a file read as zeros, without taking up space.
+fn clear(file: &File, range: &Range<u64>) -> Result<()> {
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and no
+    // memory is passed
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            range.start as libc::off_t,
+            (range.end - range.start) as libc::off_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to clear the filesystem");
+    }
+    Ok(())
 }
 
 /// The partitions of a GPT disk that hold an ext4 filesystem.
@@ -196,9 +262,9 @@ fn ext4_partitions(disk: &mut (impl Read + Seek)) -> Result<Vec<PartitionEntry>>
     let mut partitions = Vec::new();
     for partition in read_gpt(disk)?.into_iter().flat_map(|gpt| gpt.entries) {
         // s_magic of the superblock, which is 1 KiB into the partition. ext2
-        // and ext3 have it too; the VM's ext4 driver mounts them all.
+        // and ext3 have it too.
         let mut magic = [0u8; 2];
-        disk.seek(SeekFrom::Start(partition.first_lba * 512 + 1024 + 56))?;
+        disk.seek(SeekFrom::Start(partition.first_lba * SECTOR + 1024 + 56))?;
         disk.read_exact(&mut magic)?;
         if u16::from_le_bytes(magic) == 0xEF53 {
             partitions.push(partition);
@@ -207,175 +273,13 @@ fn ext4_partitions(disk: &mut (impl Read + Seek)) -> Result<Vec<PartitionEntry>>
     Ok(partitions)
 }
 
-/// The numbers of the partitions that are at the same place on both disks.
-fn common_partitions(new: &[PartitionEntry], old: &[PartitionEntry]) -> Vec<u32> {
+/// The partitions that are at the same place on both disks.
+fn common_partitions(new: &[PartitionEntry], old: &[PartitionEntry]) -> Vec<PartitionEntry> {
     let place = |p: &PartitionEntry| (p.index, p.first_lba, p.last_lba);
     new.iter()
         .filter(|new| old.iter().any(|old| place(old) == place(new)))
-        .map(|new| new.index)
+        .cloned()
         .collect()
-}
-
-/// Add a file to an initramfs, which the kernel unpacks over what's in it.
-fn append_to_initramfs(initramfs: &mut Vec<u8>, name: &str, content: &[u8]) {
-    // An archive has to start at a multiple of 4 bytes, and so do the parts
-    // of its entries
-    let pad = |archive: &mut Vec<u8>| archive.resize(archive.len().next_multiple_of(4), 0);
-    pad(initramfs);
-    for (name, mode, content) in [(name, 0o100755, content), ("TRAILER!!!", 0, b"")] {
-        initramfs.extend(b"070701");
-        for field in [
-            0, // inode
-            mode,
-            0, // user
-            0, // group
-            1, // links
-            0, // modification time
-            content.len(),
-            0, // device (major and minor)
-            0,
-            0, // device a node is for (major and minor)
-            0,
-            name.len() + 1,
-            0, // checksum
-        ] {
-            initramfs.extend(format!("{field:08X}").as_bytes());
-        }
-        initramfs.extend(name.as_bytes());
-        initramfs.push(0);
-        pad(initramfs);
-        initramfs.extend(content);
-        pad(initramfs);
-    }
-}
-
-/// Run the VM that syncs the given partitions of the new disk onto the old
-/// one, and puts the result on the new one.
-fn run_vm(
-    new_disk: &Path,
-    old_disk: &Path,
-    partitions: &[u32],
-    sources: &SourceCache,
-    dir: &Path,
-    no_accel: bool,
-    session: &BuildSession,
-) -> Result<()> {
-    let arch: ImageArch = std::env::consts::ARCH.to_string().try_into()?;
-    let accel = select_accel(arch, no_accel)?;
-    let netboot = Netboot::get(arch, sources)?;
-
-    let initramfs = dir.join("initramfs");
-    let mut content = std::fs::read(&netboot.initramfs)?;
-    append_to_initramfs(&mut content, "init", INIT);
-    std::fs::write(&initramfs, content)?;
-
-    // Parameters the kernel doesn't know become the init's environment
-    let partitions: Vec<String> = partitions.iter().map(u32::to_string).collect();
-    let cmdline = format!(
-        "console={} panic=-1 quiet goldboot_repository={ALPINE}/main goldboot_partitions={}",
-        serial_tty(arch).trim_start_matches("/dev/"),
-        partitions.join(","),
-    );
-    let machine = match arch {
-        ImageArch::Arm64 => "virt,gic-version=max",
-        _ => "pc",
-    };
-    let resources = VmResources::default_for(OsCategory::Linux).fit_host();
-
-    let serial = dir.join("serial.log");
-    let mut command = Command::new(format!("qemu-system-{}", qemu_arch(arch)?));
-    command
-        .args(["-nodefaults", "-no-reboot", "-display", "none"])
-        .args(["-machine", &format!("{machine},accel={accel}")])
-        .args([
-            "-cpu",
-            match accel {
-                Accel::Kvm => "host",
-                Accel::Tcg => "max",
-            },
-        ])
-        .args(["-m", &format!("{}M", resources.memory_mib)])
-        .args(["-smp", &resources.cpus.to_string()])
-        .args(["-serial", &format!("file:{}", serial.display())])
-        .arg("-kernel")
-        .arg(&netboot.kernel)
-        .arg("-initrd")
-        .arg(&initramfs)
-        .args(["-append", &cmdline])
-        .args(["-netdev", "user,id=net"])
-        .args(["-device", "virtio-net-pci,netdev=net"]);
-    for (id, path, options) in [
-        // Discarded blocks have to stay out of the image. Neither disk is
-        // worth anything if the host crashes, so don't wait for writes.
-        (
-            "new",
-            new_disk,
-            "format=qcow2,discard=unmap,detect-zeroes=unmap,cache=unsafe",
-        ),
-        (
-            "old",
-            old_disk,
-            "format=raw,discard=unmap,detect-zeroes=unmap,cache=unsafe",
-        ),
-        ("modloop", &netboot.modloop, "format=raw,read-only=on"),
-    ] {
-        command
-            .args([
-                "-drive",
-                &format!("file={},if=none,id={id},{options}", path.display()),
-            ])
-            .args(["-device", &format!("virtio-blk-pci,drive={id},serial={id}")]);
-    }
-    let errors = dir.join("qemu.log");
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(File::create(&errors)?);
-    die_with_parent(&mut command);
-    debug!(?command, "Starting the VM that reorganizes the image");
-    let mut child = command.spawn().context("failed to start QEMU")?;
-
-    let deadline = Instant::now() + TIMEOUT;
-    let stopped = loop {
-        if let Some(status) = child.try_wait()? {
-            break match status.success() {
-                true => Ok(()),
-                false => Err(anyhow::anyhow!(
-                    "QEMU exited with {status}: {}",
-                    std::fs::read_to_string(&errors).unwrap_or_default().trim()
-                )),
-            };
-        }
-        let stop = session.check_aborted().and_then(|_| {
-            if Instant::now() > deadline {
-                bail!("the VM took over {} minutes", TIMEOUT.as_secs() / 60);
-            }
-            Ok(())
-        });
-        if stop.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            break stop;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-
-    let output = std::fs::read(&serial).unwrap_or_default();
-    let mut log = LineLog::default();
-    log.push(&output);
-    log.flush();
-    stopped?;
-    if !succeeded(&output) {
-        bail!("the VM failed; its output is in the build's log");
-    }
-    Ok(())
-}
-
-/// Whether the VM's init got to its end, by what it wrote to the console.
-fn succeeded(output: &[u8]) -> bool {
-    String::from_utf8_lossy(output)
-        .lines()
-        .any(|line| line.trim() == DONE)
 }
 
 #[cfg(test)]
@@ -383,7 +287,10 @@ mod tests {
     use super::*;
     use goldboot::gpt::write_gpt;
     use goldboot_image::test_support::build_synthetic_image;
-    use std::io::{Cursor, Write};
+    use std::{
+        io::{Cursor, Write},
+        path::PathBuf,
+    };
     use uuid::Uuid;
 
     const LINUX_FS_GUID: Uuid = Uuid::from_u128(0x0FC63DAF_8483_4772_8E79_3D69D8477DE4);
@@ -430,7 +337,9 @@ mod tests {
             partition(2, 4096, 6143),
             partition(4, 8192, 9999),
         ];
-        assert_eq!(common_partitions(&new, &old), [1]);
+        let common = common_partitions(&new, &old);
+        assert_eq!(common.len(), 1);
+        assert_eq!(common[0].index, 1);
     }
 
     #[test]
@@ -454,37 +363,178 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn initramfs_entries_are_aligned() {
-        let mut initramfs = b"compressed".to_vec();
-        append_to_initramfs(&mut initramfs, "init", b"#!/bin/sh");
-        assert_eq!(&initramfs[..12], b"compressed\0\0");
+    /// Where the filesystem is on the disks of these tests
+    fn root() -> PartitionEntry {
+        partition(1, 2048, 2048 + 64 * 2048 - 1)
+    }
 
-        let entry = &initramfs[12..];
-        assert_eq!(&entry[..6], b"070701");
-        assert_eq!(&entry[14..22], b"000081ED", "a regular file with mode 755");
-        assert_eq!(&entry[54..62], b"00000009", "size");
-        assert_eq!(&entry[94..102], b"00000005", "size of the name");
-        assert_eq!(&entry[110..115], b"init\0");
-        assert_eq!(&entry[116..125], b"#!/bin/sh");
-        assert_eq!(&entry[128..134], b"070701");
-        assert!(entry[128..].windows(10).any(|w| w == b"TRAILER!!!"));
-        assert_eq!(entry.len() % 4, 0);
+    /// Make a disk with a filesystem of the files that `fill` puts in a
+    /// directory.
+    fn disk(
+        dir: &Path,
+        name: &str,
+        options: &[&str],
+        fill: impl Fn(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let files = dir.join(format!("{name}-files"));
+        std::fs::create_dir(&files)?;
+        fill(&files)?;
+        let disk = dir.join(format!("{name}.raw"));
+        File::create(&disk)?.set_len(66 << 20)?;
+        run(Command::new("mke2fs")
+            .args(["-q", "-t", "ext4", "-b", "4096", "-L", name])
+            .args(options)
+            .args(["-E", "offset=1048576", "-d"])
+            .arg(&files)
+            .arg(&disk)
+            .arg("64M"))?;
+        Ok(disk)
+    }
+
+    fn files_are_same(a: &Path, b: &Path) -> Result<()> {
+        let range = root().first_lba * SECTOR..(root().last_lba + 1) * SECTOR;
+        let (a, b) = (
+            ext4::open(a, range.clone(), false)?,
+            ext4::open(b, range, false)?,
+        );
+        ext4::compare(&a, &b, &BuildSession::new(false))
+    }
+
+    /// Bytes that aren't the same in any two blocks
+    fn noise(seed: u8, len: usize) -> Vec<u8> {
+        (0u32..)
+            .flat_map(|i| -> [u8; 32] {
+                Sha256::digest([&[seed], &i.to_le_bytes()[..]].concat()).into()
+            })
+            .take(len)
+            .collect()
     }
 
     #[test]
-    fn init_is_valid_sh() -> Result<()> {
-        let init = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reorganize/init");
-        assert!(Command::new("sh").arg("-n").arg(init).status()?.success());
+    fn filesystems_are_laid_out_like_the_previous_one() -> Result<()> {
+        use std::{
+            fs::{create_dir, hard_link, set_permissions, write},
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let secret = noise(9, 32);
+        let old = disk(dir.path(), "old", &[], |files| {
+            write(files.join("0-gone"), secret.repeat(50_000))?;
+            write(files.join("same"), noise(1, 20 << 20))?;
+            write(files.join("changed"), noise(2, 3 << 20))?;
+            let shorter = [noise(3, 50_001), secret.repeat(1000)].concat();
+            write(files.join("shorter"), shorter)?;
+            write(files.join("becomes a directory"), "file")?;
+            create_dir(files.join("becomes a file"))?;
+            write(files.join("becomes a file/child"), "child")?;
+            symlink("old target", files.join("symlink"))?;
+            // a and b are one file, and so are c and d
+            for (file, link) in [("a", "b"), ("c", "d")] {
+                write(files.join(file), "linked")?;
+                hard_link(files.join(file), files.join(link))?;
+            }
+            Ok(())
+        })?;
+        let new = disk(dir.path(), "new", &[], |files| {
+            write(files.join("0-added"), noise(4, 1 << 20))?;
+            write(files.join("same"), noise(1, 20 << 20))?;
+            let mut changed = noise(2, 3 << 20);
+            changed[1 << 20] ^= 1;
+            changed.extend([0; 10_000]);
+            write(files.join("changed"), changed)?;
+            write(files.join("shorter"), noise(3, 50_001))?;
+            create_dir(files.join("becomes a directory"))?;
+            write(files.join("becomes a directory/new\nline \\"), "")?;
+            write(files.join("becomes a file"), "file")?;
+            set_permissions(
+                files.join("becomes a file"),
+                std::fs::Permissions::from_mode(0o4711),
+            )?;
+            symlink("new target", files.join("symlink"))?;
+            // Now it's a and c, and the others are on their own
+            for file in ["a", "b", "d"] {
+                write(files.join(file), "linked")?;
+            }
+            hard_link(files.join("a"), files.join("c"))?;
+            Ok(())
+        })?;
+        let as_built = dir.path().join("as-built.raw");
+        std::fs::copy(&new, &as_built)?;
+        let previous = std::fs::read(&old)?;
+        assert!(files_are_same(&new, &old).is_err());
+
+        let session = BuildSession::new(false);
+        assert!(reorganize_partition(&new, &old, &root(), &session)?);
+        files_are_same(&new, &as_built)?;
+
+        let result = std::fs::read(&new)?;
+        assert!(previous.windows(32).any(|w| w == secret));
+        assert!(!result.windows(32).any(|w| w == secret));
+        let rewritten = |disk: &[u8]| {
+            disk.chunks(4096)
+                .zip(previous.chunks(4096))
+                .filter(|(new, old)| new != old && new.iter().any(|b| *b != 0))
+                .count()
+        };
+        // 1 MiB was added, about 22 MiB are the same, and the journal has what
+        // was written
+        let (as_built, result) = (rewritten(&std::fs::read(&as_built)?), rewritten(&result));
+        assert!(as_built > 5000, "{as_built} blocks differed before");
+        assert!(result < 1000, "{result} blocks differ");
         Ok(())
     }
 
     #[test]
-    fn success_is_a_line_of_its_own() {
-        assert!(succeeded(
-            b"\x1b[0mbooting\r\ngoldboot: exit 0\r\nreboot: Power down\r\n"
-        ));
-        assert!(!succeeded(b"goldboot: exit 1\r\n"));
-        assert!(!succeeded(b""));
+    fn filesystems_with_other_options_are_left_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fill = |files: &Path| Ok(std::fs::write(files.join("file"), "content")?);
+        let old = disk(dir.path(), "old", &["-O", "^metadata_csum"], fill)?;
+        let new = disk(dir.path(), "new", &[], fill)?;
+        let as_built = dir.path().join("as-built.raw");
+        std::fs::copy(&new, &as_built)?;
+        let session = BuildSession::new(false);
+        assert!(!reorganize_partition(&new, &old, &root(), &session)?);
+        files_are_same(&new, &as_built)?;
+        Ok(())
+    }
+
+    #[test]
+    fn differing_files_are_noticed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = disk(dir.path(), "original", &[], |files| {
+            std::fs::write(files.join("file"), noise(1, 10_000))?;
+            std::fs::hard_link(files.join("file"), files.join("link"))?;
+            std::fs::write(files.join("other"), "other")?;
+            Ok(())
+        })?;
+        let content = dir.path().join("content");
+        std::fs::write(&content, noise(2, 10_000))?;
+        let copy = dir.path().join("copy.raw");
+        std::fs::copy(&original, &copy)?;
+        files_are_same(&original, &copy)?;
+
+        for change in [
+            "set_inode_field /file mode 0100600",
+            "set_inode_field /file uid 1234",
+            "set_inode_field /file mtime 1",
+            "set_inode_field /file flags 0x80010",
+            "ea_set /file user.test value",
+            "rm /link",
+            "ln /other /another",
+            "symlink /new target",
+            &format!("rm /other\nwrite {} other", content.display()),
+        ] {
+            std::fs::copy(&original, &copy)?;
+            let commands = dir.path().join("commands");
+            std::fs::write(&commands, change)?;
+            run(Command::new("debugfs")
+                .arg("-w")
+                .arg("-f")
+                .arg(&commands)
+                .arg(at_offset(&copy, &(1 << 20..0))))?;
+            assert!(files_are_same(&original, &copy).is_err(), "{change}");
+        }
+        Ok(())
     }
 }

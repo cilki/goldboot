@@ -40,7 +40,9 @@ RUN goldboot-registry --version \
   && qemu-system-x86_64 --version \
   && qemu-system-aarch64 --version \
   && qemu-img --version \
-  && swtpm --version
+  && swtpm --version \
+  && e2fsck -V \
+  && command -v tune2fs
 
 WORKDIR /root
 

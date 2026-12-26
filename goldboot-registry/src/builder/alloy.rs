@@ -27,7 +27,7 @@ use std::{
 use tracing::{debug, info};
 use uuid::Uuid;
 
-const SECTOR: u64 = 512;
+pub const SECTOR: u64 = 512;
 /// Partitions are aligned to 1 MiB boundaries.
 const ALIGN_SECTORS: u64 = 2048;
 
@@ -203,7 +203,7 @@ fn write_goldboot_esp(
 /// Copy `len` bytes from `src_offset` in `src` to `dst_offset` in `dst`,
 /// skipping all-zero chunks to keep the destination sparse. The destination
 /// range is assumed to contain zeros already.
-fn copy_range<S: Read + Seek, D: Write + Seek>(
+pub fn copy_range<S: Read + Seek, D: Write + Seek>(
     src: &mut S,
     dst: &mut D,
     src_offset: u64,

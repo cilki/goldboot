@@ -235,12 +235,13 @@ because no user has a profile at build time.
 When the library already has an image of the same name, a build lays out the new
 image's ext4 filesystems like the newest of those, so files that didn't change
 keep their blocks and deploying over it only writes what changed
-(`goldboot-registry/src/builder/reorganize.rs`). A small VM of the host's
-architecture, booted from Alpine's netboot files, runs `assets/reorganize/init`:
-it syncs the new files onto the previous image's filesystem with rsync, reads
-both back to compare them, and puts the result on a copy of the new disk. If
-anything fails, the build logs a warning and stores the image as it was built.
-To move to a newer Alpine, change `ALPINE`, `NETBOOT` and the checksums together.
+(`goldboot-registry/src/builder/reorganize.rs`). `builder/ext4.rs` edits the
+previous image's filesystem with the `rust-fs-ext4` crate until it holds the new
+files, e2fsck checks it, and every file is compared with the new image's before
+the result takes the place of the new filesystem. It all happens on raw copies
+of the disks, without mounting anything. If anything fails, the build logs a
+warning and stores the image as it was built. The crate is young and pinned:
+when moving to a newer version, build an image twice and boot the second one.
 
 ## Firmware
 

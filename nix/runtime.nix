@@ -24,5 +24,7 @@ with pkgs;
     qemu
     # Emulates the TPM some OSes need (e.g. Windows 11)
     swtpm
+    # e2fsck and tune2fs, for laying out images like the previous one
+    e2fsprogs
   ];
 }
