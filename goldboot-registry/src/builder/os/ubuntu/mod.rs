@@ -109,7 +109,8 @@ impl Ubuntu {
 
     /// The autoinstall config, given to the installer as cloud-init user-data.
     /// `public_key` is authorized for root, so the build can reach the
-    /// installed system over SSH.
+    /// installed system over SSH. The users' passwords are set that way too,
+    /// because the installer and cloud-init leave copies of this in the image.
     fn autoinstall(&self, public_key: &str) -> Value {
         let users: Vec<Value> = self
             .users
@@ -117,8 +118,6 @@ impl Ubuntu {
             .map(|u| {
                 let mut user = json!({
                     "name": u.username,
-                    "plain_text_passwd": u.password.expose(),
-                    "lock_passwd": false,
                     "shell": "/bin/bash",
                 });
                 if u.sudo {
@@ -145,14 +144,6 @@ impl Ubuntu {
                     "hostname": self.hostname.0,
                     "disable_root": false,
                     "ntp": { "enabled": self.ntp.0 },
-                    "chpasswd": {
-                        "expire": false,
-                        "users": [{
-                            "name": "root",
-                            "password": self.users.root_password(),
-                            "type": "text",
-                        }],
-                    },
                     "users": users,
                 },
                 "late-commands": [
@@ -217,6 +208,12 @@ impl BuildImage for Ubuntu {
         let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
+
+        // cloud-init creates the users on this first boot, which SSH doesn't
+        // wait for. It exits with a nonzero code for mere warnings too; if a
+        // user is missing, setting the passwords fails.
+        ssh.exec("cloud-init status --wait")?;
+        self.users.set_passwords(&mut ssh)?;
 
         // The build's key must not stay authorized in the image
         ssh.run("rm -f /root/.ssh/authorized_keys")?;
@@ -326,20 +323,13 @@ mod tests {
         };
         let config = &ubuntu.autoinstall("key")["autoinstall"];
         assert_eq!(config["packages"], json!(["vim", "htop"]));
-        // Root is only given its password, not created
-        assert_eq!(
-            config["user-data"]["chpasswd"]["users"],
-            json!([{ "name": "root", "password": "t'oor", "type": "text" }])
-        );
+        // Root exists already, so it isn't created
         assert_eq!(
             config["user-data"]["users"],
-            json!([{
-                "name": "alice",
-                "plain_text_passwd": "it's: \"quoted\"",
-                "lock_passwd": false,
-                "shell": "/bin/bash",
-                "groups": ["sudo"],
-            }])
+            json!([{ "name": "alice", "shell": "/bin/bash", "groups": ["sudo"] }])
         );
+        for password in ["t'oor", "quoted"] {
+            assert!(!config.to_string().contains(password), "{config}");
+        }
     }
 }
