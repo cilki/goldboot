@@ -1,0 +1,47 @@
+name: CI
+on:
+  pull_request:
+    branches:
+    - main
+    - master
+  push:
+    branches:
+    - main
+    - master
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  rust-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    container: cilki/cibox:1
+    env:
+      CARGO_HOME: .cargo-home
+      CIBOX_SHELL: mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = "stable"; }
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Trust the checkout
+      run: if command -v git >/dev/null; then git config --global --add safe.directory "$GITHUB_WORKSPACE"; fi
+    - name: Set up environment
+      run: cibox-env
+    - name: Cache
+      uses: actions/cache@v4
+      with:
+        key: rust-cache-run${{ github.run_id }}
+        path: |-
+          target/
+          .cargo-home/
+        restore-keys: rust-cache-run
+    - name: Install Rust
+      run: rustup set profile minimal && rustup default "$CIBOX_RUST_TOOLCHAIN"
+    - name: Run tests
+      run: cargo test --all-features
+    timeout-minutes: 30

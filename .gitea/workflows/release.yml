@@ -1,0 +1,38 @@
+name: Release
+on:
+  push:
+    tags:
+    - v*
+permissions:
+  contents: read
+jobs:
+  docker-release:
+    runs-on: ubuntu-latest
+    container:
+      image: docker:dind
+      options: --privileged
+    env:
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME || vars.DOCKER_USERNAME }}
+    steps:
+    - name: Set up job tools
+      run: apk add --no-cache git nodejs
+    - name: Start Docker
+      run: 'cg=/sys/fs/cgroup; if [ -f "$cg/cgroup.controllers" ] && [ -w "$cg/cgroup.subtree_control" ] && [ -z "$(cat "$cg/cgroup.subtree_control")" ]; then mkdir -p "$cg/init"; for pid in $(cat "$cg/cgroup.procs"); do { echo "$pid" > "$cg/init/cgroup.procs"; } 2>/dev/null || :; done; sed -e ''s/ / +/g'' -e ''s/^/+/'' < "$cg/cgroup.controllers" > "$cg/cgroup.subtree_control" || echo "Could not delegate cgroup controllers" >&2; fi; nohup dockerd --host=unix:///var/run/cibox-docker.sock < /dev/null > /var/log/dockerd.log 2>&1 & pid=$!; tries=0; until docker --host=unix:///var/run/cibox-docker.sock version > /dev/null 2>&1; do tries=$((tries + 1)); if [ "$tries" -gt 60 ] || ! kill -0 "$pid" 2>/dev/null; then cat /var/log/dockerd.log >&2; echo "dockerd did not start. It needs a privileged job container: set container.privileged in the act_runner config." >&2; exit 1; fi; sleep 1; done; echo "DOCKER_HOST=unix:///var/run/cibox-docker.sock" >> "$GITHUB_ENV"'
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Trust the checkout
+      run: if command -v git >/dev/null; then git config --global --add safe.directory "$GITHUB_WORKSPACE"; fi
+    - name: Login to registry
+      run: if [ -n "${DOCKER_USERNAME:-}" ]; then echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; else echo "DOCKER_USERNAME not set; skipping docker login"; fi
+    - name: Set up QEMU
+      run: docker run --privileged --rm tonistiigi/binfmt --install all
+    - name: Set up buildx
+      run: docker buildx create --use
+    - name: Build and push image (goldboot)
+      run: version="$(git describe --tags --exact-match)"; docker buildx build --platform linux/amd64,linux/arm64 --target goldboot -t cilki/goldboot:latest -t "cilki/goldboot:$version" --push .
+    - name: Build and push image (goldboot-registry)
+      run: version="$(git describe --tags --exact-match)"; docker buildx build --platform linux/amd64,linux/arm64 --target goldboot-registry -t cilki/goldboot-registry:latest -t "cilki/goldboot-registry:$version" --push .
+    timeout-minutes: 60

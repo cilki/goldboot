@@ -1,0 +1,29 @@
+(
+    shellcheck: (
+        enabled: false,
+    ),
+    docker_build: (
+        enabled: false,
+    ),
+    docker_release: (
+        images: {
+            "goldboot": "cilki/goldboot",
+            "goldboot-registry": "cilki/goldboot-registry",
+        },
+    ),
+    rust_fmt: (
+        enabled: false,
+    ),
+    rust_clippy: (
+        enabled: false,
+    ),
+    rust_audit: (
+        enabled: false,
+    ),
+    rust_doc: (
+        enabled: false,
+    ),
+    rust_build: (
+        enabled: false,
+    ),
+)
