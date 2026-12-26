@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install Void Linux onto /dev/vda, run as root from its live system. Takes:
 #   GB_HOSTNAME
-#   GB_ROOT_PASSWORD  root's password
-#   GB_USERS          more users, one per line as name:sudo:password
+#   GB_USERS          more users, one per line as name:sudo
+#   GB_PASSWORDS      root's and their passwords, as chpasswd reads them
 #   GB_PACKAGES       packages to install, space separated
 #   GB_LIBC           glibc or musl
 #   GB_KEYBOARD       a keymap, e.g. us
@@ -87,18 +87,14 @@ UUID=$(blkid -s UUID -o value "$ESP") /boot/efi vfat defaults 0 2
 tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0
 EOF
 
-printf '%s\n' "root:$GB_ROOT_PASSWORD" | in_target chpasswd -c SHA512
-printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
-	# Not split by read, which can drop a colon the password ends in
-	name=${user%%:*} user=${user#*:}
-	sudo=${user%%:*} password=${user#*:}
+printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
 	[ -n "$name" ] || continue
 	in_target useradd -m -s /bin/bash "$name"
-	printf '%s\n' "$name:$password" | in_target chpasswd -c SHA512
 	if [ "$sudo" = 1 ]; then
 		in_target usermod -aG wheel "$name"
 	fi
 done
+printf '%s\n' "$GB_PASSWORDS" | in_target chpasswd -c SHA512
 echo '%wheel ALL=(ALL:ALL) ALL' >"$TARGET/etc/sudoers.d/wheel"
 chmod 440 "$TARGET/etc/sudoers.d/wheel"
 

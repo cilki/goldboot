@@ -2,8 +2,8 @@
 # Install FreeBSD onto vtbd0 with its own installer, run as root from the live
 # system of the install media. Takes:
 #   GB_HOSTNAME
-#   GB_ROOT_PASSWORD  root's password
-#   GB_USERS          more users, one per line as name:sudo:password
+#   GB_USERS          more users, one per line as name:sudo
+#   GB_PASSWORDS      root's and their passwords, one per line as name:password
 #   GB_PACKAGES       packages to install with pkg, space separated
 #   GB_RC_CONF        settings for rc.conf, one per line as name=value
 #   GB_KEYBOARD       a keymap from /usr/share/vt/keymaps, without .kbd
@@ -75,17 +75,16 @@ fi
 sysrc growfs_enable=YES
 touch /firstboot
 
-printf '%s\n' "$GB_ROOT_PASSWORD" | pw usermod -n root -h 0
-printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
-	# Not split by read, which can drop a colon the password ends in
-	name=${user%%:*} user=${user#*:}
-	sudo=${user%%:*} password=${user#*:}
+printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
 	[ -n "$name" ] || continue
-	printf '%s\n' "$password" | pw useradd -n "$name" -m -s /bin/sh -h 0
+	pw useradd -n "$name" -m -s /bin/sh
 	if [ "$sudo" = 1 ]; then
 		pw groupmod wheel -m "$name"
 		touch /tmp/goldboot-sudo
 	fi
+done
+printf '%s\n' "$GB_PASSWORDS" | while IFS= read -r line; do
+	printf '%s\n' "${line#*:}" | pw usermod -n "${line%%:*}" -h 0
 done
 if [ -e /tmp/goldboot-sudo ]; then
 	rm /tmp/goldboot-sudo
