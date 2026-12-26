@@ -149,11 +149,12 @@ impl BuildImage for PopOs {
         qemu.vnc.run(vec![
             wait!(90),
             key!("ctrl+alt+f3"),
-            wait_text_ocr!("login:"),
+            wait_text_ocr!("(?i)log ?in:"),
             enter!("pop-os"),
-            wait_text_ocr!("pop-os@pop-os"),
+            // OCR misreads the @ or leaves it out
+            wait_text_ocr!("pop-os.?pop-os"),
             enter!("sudo -i"),
-            wait_text_ocr!("root@pop-os"),
+            wait_text_ocr!("root.?pop-os"),
         ])?;
         let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
         install_from_live_system(

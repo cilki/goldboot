@@ -99,7 +99,7 @@ impl BuildImage for SteamOs {
             wait!(90),
             // The kernel only puts text consoles on tty4 to tty6
             key!("ctrl+alt+f4"),
-            wait_text_ocr!("login:"),
+            wait_text_ocr!("(?i)log ?in:"),
             // Neither the login nor sudo asks for deck's empty password
             enter!("deck"),
             wait!(5),

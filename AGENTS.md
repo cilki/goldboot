@@ -163,8 +163,9 @@ Then loop:
    `hold!()` (or at a command that failed).
 3. Look at the VM: `goldboot vm screenshot` writes a PNG to read,
    `goldboot vm text` prints the screen as OCR sees it (write `wait_text_ocr!`
-   patterns against this, not against the picture), and `goldboot vm serial`
-   prints the serial console.
+   patterns against this, not against the picture, and keep them short: OCR often
+   reads `login` as `log in` and drops an `@`), and `goldboot vm serial` prints the
+   serial console.
 4. Drive it: `goldboot vm enter 'text'`, `input`, `tab`, `key f12` /
    `key ctrl+alt+delete`, `wait 10`, `wait-ocr 'regex'`, `wait-serial 'regex'`.
    Each subcommand is one macro, and runs through the same code as a `build()`.

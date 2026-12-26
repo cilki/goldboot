@@ -203,7 +203,7 @@ impl BuildImage for AlpineLinux {
 		qemu.vnc.run(vec![
 			// How long the ISO takes to boot depends on the host, and what's
 			// typed before the login prompt is up is lost
-			wait_text_ocr!("login:"),
+			wait_text_ocr!("(?i)log ?in:"),
 			// Root login
 			enter!("root"),
 			// Configure install

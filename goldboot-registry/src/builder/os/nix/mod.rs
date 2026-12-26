@@ -295,7 +295,7 @@ impl BuildImage for NixOs {
 
         qemu.vnc.run(vec![
             wait!(15),
-            wait_text_ocr!("nixos login: nixos .automatic login."),
+            wait_text_ocr!("nixos log ?in: nixos"),
             enter!("sudo su -"),
             // Run the install as one chain so it stops at the first failure,
             // and mirror its output to the serial port so we can wait for it

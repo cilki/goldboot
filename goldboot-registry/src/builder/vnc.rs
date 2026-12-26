@@ -42,16 +42,14 @@ impl VncScreenshot {
             .collect()
     }
 
-    /// Convert BGRX framebuffer to greyscale-as-RGB, inverted (dark text on white).
+    /// Convert BGRX framebuffer to greyscale, inverted (dark text on white).
     /// OCR models expect dark text on a light background.
-    pub fn to_ocr_rgb(&self) -> Vec<u8> {
+    fn to_ocr_grey(&self) -> Vec<u8> {
         self.data
             .chunks_exact(4)
-            .flat_map(|p| {
+            .map(|p| {
                 // ITU BT.601 luminance from BGR
-                let luma = (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) as u8;
-                let inv = 255 - luma;
-                [inv, inv, inv]
+                255 - (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) as u8
             })
             .collect()
     }
@@ -79,10 +77,11 @@ impl VncScreenshot {
     /// Recognize the text in the screenshot.
     pub fn ocr_text(&self) -> Result<String> {
         let engine = ocr_engine()?;
-        let rgb = self.to_ocr_rgb();
+        // Console fonts are smaller than the text the models read best
+        let grey = double_size(&self.to_ocr_grey(), self.width as usize);
         let input = engine.prepare_input(ocrs::ImageSource::from_bytes(
-            &rgb,
-            (self.width as u32, self.height as u32),
+            &grey,
+            (self.width as u32 * 2, self.height as u32 * 2),
         )?)?;
         Ok(engine.get_text(&input)?)
     }
@@ -124,6 +123,39 @@ impl VncScreenshot {
             height: rect.height,
         })
     }
+}
+
+/// Double the width and height of a greyscale image with bicubic (Catmull-Rom)
+/// interpolation.
+fn double_size(pixels: &[u8], width: usize) -> Vec<u8> {
+    // The center of each new pixel is a quarter of a pixel away from that of
+    // the pixel it's made from, towards `near`. That makes the weights of the
+    // four pixels around it the same everywhere.
+    fn interpolate(far: u8, source: u8, near: u8, next: u8) -> u8 {
+        let sum = -9 * far as i32 + 111 * source as i32 + 29 * near as i32 - 3 * next as i32;
+        ((sum + 64) >> 7).clamp(0, 255) as u8
+    }
+
+    // Past the edges, the outermost pixels repeat
+    let mut wide = Vec::with_capacity(pixels.len() * 2);
+    for row in pixels.chunks_exact(width) {
+        let at = |x: isize| row[x.clamp(0, width as isize - 1) as usize];
+        for x in 0..width as isize {
+            wide.push(interpolate(at(x + 1), at(x), at(x - 1), at(x - 2)));
+            wide.push(interpolate(at(x - 1), at(x), at(x + 1), at(x + 2)));
+        }
+    }
+
+    let rows: Vec<&[u8]> = wide.chunks_exact(width * 2).collect();
+    let at = |y: isize| rows[y.clamp(0, rows.len() as isize - 1) as usize];
+    let mut out = Vec::with_capacity(wide.len() * 2);
+    for y in 0..rows.len() as isize {
+        for (far, near, next) in [(y + 1, y - 1, y - 2), (y - 1, y + 1, y + 2)] {
+            let (far, source, near, next) = (at(far), at(y), at(near), at(next));
+            out.extend((0..width * 2).map(|x| interpolate(far[x], source[x], near[x], next[x])));
+        }
+    }
+    out
 }
 
 /// Get the OCR engine, loading the models on first use so builds that never
@@ -816,6 +848,21 @@ mod tests {
 
         let png = screenshot.to_png().unwrap();
         assert_eq!(&png[1..4], b"PNG");
+    }
+
+    #[test]
+    fn doubles_the_size_of_an_image() {
+        // Even areas stay as they are
+        assert_eq!(double_size(&[7; 6], 3), [7; 24]);
+
+        // An edge between columns is as sharp in both directions, and the rows
+        // it's repeated in are the same
+        let row = [0, 0, 0, 52, 203, 255, 255, 255];
+        assert_eq!(double_size(&[0, 0, 255, 255], 4), [row, row].concat());
+
+        // Rows are treated like columns
+        let column: Vec<u8> = row.iter().flat_map(|p| [*p, *p]).collect();
+        assert_eq!(double_size(&[0, 0, 255, 255], 1), column);
     }
 
     #[test]
