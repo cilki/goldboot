@@ -12,7 +12,6 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Command,
 };
 use tracing::debug;
 
@@ -267,26 +266,6 @@ fn find_in(dirs: &[PathBuf], arch: ImageArch) -> Result<Option<Firmware>> {
         }
     }
     Ok(None)
-}
-
-/// Create a VM's private variable store from the firmware's template. It's
-/// qcow2 so the VM can still take snapshots (`savevm` refuses writable raw
-/// drives).
-pub fn create_vars(template: &Path, path: &Path) -> Result<()> {
-    debug!(template = %template.display(), path = %path.display(), "Creating UEFI variable store");
-    let output = Command::new("qemu-img")
-        .args(["convert", "-f", "raw", "-O", "qcow2"])
-        .arg(template)
-        .arg(path)
-        .output()
-        .context("failed to run qemu-img")?;
-    if !output.status.success() {
-        bail!(
-            "Failed to create the UEFI variable store: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

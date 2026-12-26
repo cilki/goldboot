@@ -15,6 +15,7 @@
 //!   working, and lets goldboot.efi chain-load each element's bootloader
 //!   from its own ESP.
 
+use super::qemu::create_qcow2;
 use anyhow::{Context, Result, bail};
 use goldboot::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, PartitionEntry, read_gpt, write_gpt};
 use goldboot_image::{ImageArch, qcow::Qcow3};
@@ -22,7 +23,6 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    process::{Command, Stdio},
 };
 use tracing::{debug, info};
 use uuid::Uuid;
@@ -60,28 +60,8 @@ pub fn merge_qcows(
     let boot_file_name = fallback_boot_file(arch)?;
 
     let raw_path = dest.with_extension("raw");
-    let result = merge_disks(&mut readers, &raw_path, &efi_bytes, boot_file_name).and_then(|_| {
-        debug!(dest = %dest.display(), "Converting merged disk to qcow2");
-        let status = Command::new("qemu-img")
-            .args([
-                "convert",
-                "-f",
-                "raw",
-                "-O",
-                "qcow2",
-                "-o",
-                "cluster_size=65536",
-            ])
-            .arg(&raw_path)
-            .arg(dest)
-            .stdout(Stdio::null())
-            .status()
-            .context("failed to run qemu-img")?;
-        if !status.success() {
-            bail!("qemu-img convert failed");
-        }
-        Ok(())
-    });
+    let result = merge_disks(&mut readers, &raw_path, &efi_bytes, boot_file_name)
+        .and_then(|_| create_qcow2(&raw_path, dest));
     let _ = std::fs::remove_file(&raw_path);
     result
 }
@@ -464,12 +444,7 @@ mod tests {
             let raw_path = tmp.path().join(format!("{i}.raw"));
             std::fs::write(&raw_path, disk.into_inner())?;
             let qcow_path = tmp.path().join(format!("{i}.qcow2"));
-            let status = Command::new("qemu-img")
-                .args(["convert", "-f", "raw", "-O", "qcow2"])
-                .arg(&raw_path)
-                .arg(&qcow_path)
-                .status()?;
-            assert!(status.success());
+            create_qcow2(&raw_path, &qcow_path)?;
             qcows.push(Qcow3::open(&qcow_path)?);
         }
 

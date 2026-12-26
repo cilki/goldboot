@@ -500,7 +500,7 @@ impl VmManager {
         let vars_path = match &firmware.vars_template {
             Some(template) => {
                 let path = dir.join("vars.qcow2");
-                ovmf::create_vars(template, &path)?;
+                qemu::create_qcow2(template, &path)?;
                 Some(path)
             }
             None => None,

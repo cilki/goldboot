@@ -502,7 +502,10 @@ fn mount_agent_drive(os: OsCategory, binary: &str) -> String {
 }
 
 /// Copy a raw disk image into a new qcow2 one, replacing any that's there.
-fn create_qcow2(raw: &Path, qcow2: &Path) -> Result<()> {
+/// Every drive a VM writes to is qcow2, because `savevm` refuses writable raw
+/// ones.
+pub fn create_qcow2(raw: &Path, qcow2: &Path) -> Result<()> {
+    debug!(raw = %raw.display(), qcow2 = %qcow2.display(), "Creating qcow2");
     if let Some(parent) = qcow2.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -924,10 +927,14 @@ pub struct QemuBuilder {
 
 impl QemuBuilder {
     pub fn new(worker: &Builder, os_category: OsCategory) -> Self {
+        let vm = worker
+            .vm
+            .as_ref()
+            .expect("the VM is planned before building");
         // TODO deterministic port for snapshots
         let ssh_port = rand::rng().random_range(10000..11000);
         let ssh_private_key =
-            crate::builder::ssh::load_or_generate_key(&worker.ssh_dir.join("id")).unwrap();
+            crate::builder::ssh::load_or_generate_key(&vm.state.ssh_dir.join("id")).unwrap();
         let qmp_socket = worker.tmp.path().join("qmp.sock");
         let serial_socket = worker.tmp.path().join("serial.sock");
         let arch = worker.arch().expect("arch must be known");
@@ -936,18 +943,19 @@ impl QemuBuilder {
             arch,
             accel: worker.accel,
             os_category,
-            firmware: worker
+            firmware: &vm.firmware,
+            vars_path: vm
                 .firmware
-                .as_ref()
-                .expect("firmware is resolved before building"),
-            vars_path: worker.vars_path.as_deref(),
-            disk: &worker.qcow_path,
-            disk_bus: worker.disk_bus,
+                .vars_template
+                .is_some()
+                .then_some(vm.state.vars.as_path()),
+            disk: &vm.state.qcow,
+            disk_bus: vm.disk_bus,
             vnc_port: worker.vnc_port,
             qmp_socket: &qmp_socket,
-            resources: worker.resources,
+            resources: vm.resources,
         });
-        args.loadvm = worker.resume_from.clone();
+        args.loadvm = vm.checkpoints.last().cloned();
         args.boot = args.boot.map(|_| String::from("once=d"));
         args.serial = vec![format!(
             "unix:{},server=on,wait=off",
@@ -963,7 +971,7 @@ impl QemuBuilder {
             os_category,
             ssh_port,
             ssh_private_key,
-            agent_drive: worker.agent_drive.clone(),
+            agent_drive: vm.state.agent.clone(),
             temp: worker.tmp.path().to_path_buf(),
             vnc_port: worker.vnc_port,
             qmp_socket,

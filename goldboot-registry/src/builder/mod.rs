@@ -1,5 +1,5 @@
 use self::ovmf::Firmware;
-use self::qemu::{Accel, DiskBus, OsCategory, detect_accel};
+use self::qemu::{Accel, DiskBus, detect_accel};
 use self::resources::VmResources;
 use self::session::BuildSession;
 use crate::builder::os::OsConfig;
@@ -111,36 +111,8 @@ pub struct Builder {
     /// Ephemeral directory for per-run files (SSH keys, FAT images, TPM sockets)
     pub tmp: tempfile::TempDir,
 
-    /// UEFI firmware for the image's architecture
-    pub firmware: Option<Firmware>,
-
-    /// UEFI variable store of the element being built, when the firmware
-    /// keeps its variables separately
-    pub vars_path: Option<PathBuf>,
-
-    /// Working qcow2 of the element being built
-    pub qcow_path: PathBuf,
-
-    /// How that disk is attached to the element's VM
-    pub disk_bus: DiskBus,
-
-    /// Where the element's goldboot-agent drive is kept when it's attached
-    /// over IDE, which makes it writable and so part of every checkpoint
-    pub agent_drive: PathBuf,
-
-    /// SSH keys of the element being built. They're kept with its working
-    /// qcow2 because a VM resumed from a checkpoint still trusts them.
-    pub ssh_dir: PathBuf,
-
-    pub qcow: Option<Qcow3>,
-
-    /// CPUs and memory of the element's VM: what it asks for, reduced to
-    /// what this machine can give
-    pub resources: VmResources,
-
-    /// Checkpoint the element's VM resumes from, with its memory and devices
-    /// as well as its disk
-    pub resume_from: Option<String>,
+    /// The VM of the element being built
+    vm: Option<ElementVm>,
 
     /// VNC port for the VM
     pub vnc_port: u16,
@@ -162,24 +134,15 @@ impl Builder {
         session: Arc<BuildSession>,
     ) -> Result<Self> {
         let tmp = tempfile::tempdir().context("failed to create a temporary directory")?;
-        let first = ElementState::new(&work_dir, &name, 0);
         let config_path = context_root.join(config_file);
         let context_dir = config_path.parent().unwrap_or(&context_root).to_path_buf();
 
         Ok(Self {
             accel: detect_accel(),
-            qcow: None,
-            resources: VmResources::default_for(OsCategory::Linux),
-            resume_from: None,
-            qcow_path: first.qcow,
-            disk_bus: DiskBus::Virtio,
-            agent_drive: first.agent,
-            ssh_dir: first.ssh_dir,
+            vm: None,
             vnc_port: find_open_port(5900, 5999),
             name,
             elements,
-            firmware: None,
-            vars_path: None,
             tmp,
             context_root,
             context_dir,
@@ -194,12 +157,9 @@ impl Builder {
     /// the one with the given name, meaning the steps leading up to it are
     /// already done.
     pub fn has_checkpoint(&self, name: &str) -> bool {
-        self.resume_from.is_some()
-            && self
-                .qcow
-                .as_ref()
-                .map(|q| q.snapshots.iter().any(|s| s.name == name))
-                .unwrap_or(false)
+        self.vm
+            .as_ref()
+            .is_some_and(|vm| vm.checkpoints.iter().any(|c| c == name))
     }
 
     /// The system architecture
@@ -293,12 +253,7 @@ impl Builder {
             }
             std::fs::write(&state.config, &config)?;
 
-            self.qcow_path = state.qcow.clone();
-            self.disk_bus = DiskBus::for_os(self.elements[i].0.os_name());
-            self.agent_drive = state.agent.clone();
-            self.ssh_dir = state.ssh_dir.clone();
-            self.resources = resources;
-            self.qcow = Some(if state.qcow.exists() {
+            let qcow = if state.qcow.exists() {
                 Qcow3::open(&state.qcow)?
             } else {
                 let minimum_size = self.elements[i].0.os_minimum_size();
@@ -306,37 +261,36 @@ impl Builder {
                 // requested minimum up to that boundary ourselves. This honors the
                 // requested minimum while guaranteeing the disk is exactly this size.
                 Qcow3::create(&state.qcow, minimum_size.next_multiple_of(512))?
-            });
+            };
 
             // Split firmware keeps the element's EFI variables in a store of
             // its own, checkpointed along with its disk
-            self.vars_path = match &firmware.vars_template {
-                Some(template) => {
-                    if !state.vars.exists() {
-                        ovmf::create_vars(template, &state.vars)?;
-                    }
-                    Some(state.vars.clone())
-                }
-                None => None,
-            };
-            self.firmware = Some(firmware.clone());
+            if let Some(template) = &firmware.vars_template
+                && !state.vars.exists()
+            {
+                qemu::create_qcow2(template, &state.vars)?;
+            }
 
             // Resume the VM from its last checkpoint. Every writable drive
             // must have the snapshot for QEMU to load it.
-            self.resume_from = self
-                .qcow
-                .as_ref()
-                .and_then(|qcow| qcow.snapshots.last())
-                .map(|last| last.name.clone())
-                .filter(|name| match &self.vars_path {
-                    Some(vars_path) => Qcow3::open(vars_path)
-                        .map(|vars| vars.snapshot_by_name(name).is_some())
-                        .unwrap_or(false),
-                    None => true,
-                });
-            if let Some(name) = &self.resume_from {
+            let mut checkpoints: Vec<String> = qcow.snapshots.into_iter().map(|s| s.name).collect();
+            if let Some(last) = checkpoints.last()
+                && firmware.vars_template.is_some()
+                && !Qcow3::open(&state.vars).is_ok_and(|vars| vars.snapshot_by_name(last).is_some())
+            {
+                checkpoints.clear();
+            }
+            if let Some(name) = checkpoints.last() {
                 info!(checkpoint = %name, "Resuming from checkpoint");
             }
+
+            self.vm = Some(ElementVm {
+                state: state.clone(),
+                firmware: firmware.clone(),
+                disk_bus: DiskBus::for_os(self.elements[i].0.os_name()),
+                resources,
+                checkpoints,
+            });
 
             // Becomes `Running` once the element's VM is up
             self.session.set_phase(BuildPhase::Preparing);
@@ -347,18 +301,17 @@ impl Builder {
         }
 
         // Combine per-element disks into a single multiboot disk
-        if let Some(goldboot_efi_path) = goldboot_efi_path {
+        let disk = if let Some(goldboot_efi_path) = goldboot_efi_path {
             self.session.set_phase(BuildPhase::Merging);
             let sources = states
                 .iter()
                 .map(|state| Qcow3::open(&state.qcow))
                 .collect::<Result<Vec<_>>>()?;
             alloy::merge_qcows(&sources, &alloy_path, &goldboot_efi_path, arch)?;
-            self.qcow_path = alloy_path.clone();
-        }
-
-        // Re-open qcow to pick up any new snapshots written during the build
-        self.qcow = Some(Qcow3::open(&self.qcow_path)?);
+            &alloy_path
+        } else {
+            &states[0].qcow
+        };
 
         let element_headers: Vec<ElementHeader> = self
             .elements
@@ -399,14 +352,13 @@ impl Builder {
                 netboot,
                 screenshot,
             },
-            self.qcow.as_ref().unwrap(),
+            &Qcow3::open(disk)?,
             &options.output,
             |bytes, total| session.add_converted(bytes, total),
         )?;
 
         // The image has everything now, and only a checkpoint gives the next
         // build a use for the working disks
-        self.qcow = None;
         let discarded = states
             .iter()
             .try_for_each(ElementState::discard_unless_checkpointed)
@@ -421,14 +373,34 @@ impl Builder {
     }
 }
 
+/// What the VM of an element is started with.
+struct ElementVm {
+    state: ElementState,
+
+    firmware: Firmware,
+
+    /// How the working qcow2 is attached
+    disk_bus: DiskBus,
+
+    /// CPUs and memory: what the element asks for, reduced to what this
+    /// machine can give
+    resources: VmResources,
+
+    /// The checkpoints made by earlier builds, oldest first. The VM resumes
+    /// from the last, with its memory and devices as well as its disk.
+    checkpoints: Vec<String>,
+}
+
 /// The state kept between builds for the element at `index` of the image
 /// with the given name. The paths are stable across builds so a later build
 /// of the same image resumes from the last checkpoint.
+#[derive(Clone)]
 struct ElementState {
     /// Working qcow2
     qcow: PathBuf,
 
-    /// UEFI variable store, checkpointed along with the qcow2
+    /// UEFI variable store, checkpointed along with the qcow2. Only there
+    /// when the firmware keeps its variables separately.
     vars: PathBuf,
 
     /// goldboot-agent's drive when attached over IDE, checkpointed along
@@ -438,7 +410,8 @@ struct ElementState {
     /// The configuration the qcow2 was built from
     config: PathBuf,
 
-    /// SSH keys the guest was set up to trust
+    /// SSH keys the guest was set up to trust, as a VM resumed from a
+    /// checkpoint still does
     ssh_dir: PathBuf,
 }
 
