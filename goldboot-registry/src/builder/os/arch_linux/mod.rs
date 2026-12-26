@@ -1,5 +1,4 @@
 use super::{BuildImage, BuildOutput};
-use crate::builder::http::HttpServer;
 use crate::builder::options::arch::Arch;
 use crate::builder::options::aur::Aur;
 use crate::builder::options::hostname::Hostname;
@@ -163,12 +162,6 @@ impl BuildImage for ArchLinux {
 
         let archinstall_creds = archinstall::credentials(self);
 
-        // Start HTTP
-        let http = HttpServer::builder()?
-            .file("config.json", serde_json::to_vec(&archinstall_config)?)?
-            .file("creds.json", serde_json::to_vec(&archinstall_creds)?)?
-            .serve();
-
         // Send boot command
         let mut ssh = if worker.has_checkpoint("boot") {
             qemu.agent()?
@@ -191,14 +184,13 @@ impl BuildImage for ArchLinux {
         if !worker.has_checkpoint("install") {
             // Run install script
             info!("Running base installation");
-            ssh.upload_run(
-                include_bytes!("bootstrap.sh"),
-                vec![
-                    ("GB_HTTP_HOST", &http.address),
-                    ("GB_HTTP_PORT", &format!("{}", http.port)),
-                ],
-            )
-            .context("Installation failed")?;
+            ssh.upload(
+                &serde_json::to_vec(&archinstall_config)?,
+                "/tmp/config.json",
+            )?;
+            ssh.upload(&serde_json::to_vec(&archinstall_creds)?, "/tmp/creds.json")?;
+            ssh.upload_run(include_bytes!("bootstrap.sh"), Vec::new())
+                .context("Installation failed")?;
 
             qemu.checkpoint("install")?;
         }

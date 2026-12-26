@@ -233,12 +233,10 @@ impl BuildImage for Debian {
         let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
         let mut qemu = qemu_builder.start()?;
 
-        let http = HttpServer::builder()?
-            .file(
-                "preseed.cfg",
-                self.generate_preseed(public_key.trim()).into_bytes(),
-            )?
-            .serve();
+        let http = HttpServer::serve([(
+            "preseed.cfg",
+            self.generate_preseed(public_key.trim()).into_bytes(),
+        )])?;
 
         #[rustfmt::skip]
         qemu.vnc.run(vec![
@@ -258,7 +256,7 @@ impl BuildImage for Debian {
             // preseed is fetched, so the hostname is given here too
             input!(format!(
                 " auto=true priority=critical url=http://{}:{}/preseed.cfg hostname={} domain=",
-                http.address, http.port, self.hostname.0
+                HttpServer::ADDRESS, http.port, self.hostname.0
             )),
             key!("ctrl+x"),
             // The preseed reports on the serial console when it's done,

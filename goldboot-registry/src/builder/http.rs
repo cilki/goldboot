@@ -1,81 +1,68 @@
 use anyhow::Result;
-use axum::{Router, extract::MatchedPath, http::Request};
-use std::path::Path;
-use tempfile::TempDir;
-use tokio::runtime::Runtime;
-use tower_http::{services::ServeFile, trace::TraceLayer};
-use tracing::{debug, debug_span, info};
+use axum::{Router, body::Bytes, routing::get};
+use tokio::{net::TcpListener, runtime::Runtime};
+use tracing::{debug, info};
 
-/// Minimal HTTP server for serving files to virtual machines
+/// Serves files to a build's VM until it's dropped.
 pub struct HttpServer {
     pub port: u16,
-    pub address: String,
-    pub directory: TempDir,
+    /// Runs the server, which stops along with it
+    _runtime: Runtime,
 }
 
 impl HttpServer {
-    pub fn builder() -> Result<HttpServerBuilder> {
-        Ok(HttpServerBuilder {
-            router: Router::new(),
-            directory: tempfile::tempdir()?,
+    /// Where a VM reaches the host's loopback interface, which is the only one
+    /// the server listens on: the files can have passwords in them.
+    pub const ADDRESS: &str = "10.0.2.2";
+
+    /// Serve the given files, each at the root under its name.
+    pub fn serve<const N: usize>(files: [(&'static str, Vec<u8>); N]) -> Result<Self> {
+        let mut router = Router::new();
+        for (name, data) in files {
+            let data = Bytes::from(data);
+            router = router.route(
+                &format!("/{name}"),
+                get(move || async move {
+                    debug!(name, "Serving file to the VM");
+                    data
+                }),
+            );
+        }
+
+        let runtime = Runtime::new()?;
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let port = listener.local_addr()?.port();
+        info!(port, "Starting HTTP server");
+        runtime.spawn(async move { axum::serve(listener, router).await });
+
+        Ok(Self {
+            port,
+            _runtime: runtime,
         })
     }
 }
 
-pub struct HttpServerBuilder {
-    router: Router,
-    directory: TempDir,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::{StatusCode, blocking::get};
 
-impl HttpServerBuilder {
-    pub fn file<C>(mut self, path: &str, data: C) -> Result<Self>
-    where
-        C: AsRef<[u8]>,
-    {
-        let tmp_path = self.directory.path().join(Path::new(path));
-        std::fs::create_dir_all(tmp_path.parent().expect("tempdir has a parent"))?;
-        std::fs::write(&tmp_path, data)?;
+    #[test]
+    fn serves_files_until_dropped() -> Result<()> {
+        let http = HttpServer::serve([("user-data", b"config".to_vec()), ("meta-data", vec![])])?;
+        let url = format!("http://127.0.0.1:{}", http.port);
 
-        let path = format!("/{}", path.trim_start_matches("/"));
-        debug!(path = %path, tmp_path = ?tmp_path, "Registered HTTP route");
-        self.router = self.router.route_service(&path, ServeFile::new(tmp_path));
-        Ok(self)
-    }
+        assert_eq!(get(format!("{url}/user-data"))?.text()?, "config");
+        let empty = get(format!("{url}/meta-data"))?;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.text()?, "");
+        assert_eq!(
+            get(format!("{url}/vendor-data"))?.status(),
+            StatusCode::NOT_FOUND
+        );
 
-    pub fn serve(self) -> HttpServer {
-        let port = crate::builder::find_open_port(8000, 9000);
-        info!("Starting HTTP server on port: {}", port);
-
-        let router = self.router.layer(TraceLayer::new_for_http().make_span_with(
-            |request: &Request<_>| {
-                // Log the matched route's path (with placeholders not filled in).
-                // Use request.uri() or OriginalUri if you want the real path.
-                let matched_path = request
-                    .extensions()
-                    .get::<MatchedPath>()
-                    .map(MatchedPath::as_str);
-
-                debug_span!(
-                    "http_request",
-                    method = ?request.method(),
-                    matched_path,
-                )
-            },
-        ));
-
-        std::thread::spawn(move || {
-            Runtime::new().unwrap().block_on(async move {
-                let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
-                    .await
-                    .unwrap();
-                axum::serve(listener, router).await.unwrap();
-            });
-        });
-
-        HttpServer {
-            port,
-            address: "10.0.2.2".to_string(),
-            directory: self.directory,
-        }
+        drop(http);
+        assert!(get(format!("{url}/user-data")).is_err());
+        Ok(())
     }
 }

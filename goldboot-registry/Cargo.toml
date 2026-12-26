@@ -50,7 +50,7 @@ tar = "0.4.46"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
-tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header"] }
+tower-http = { version = "0.7", features = ["limit", "trace", "set-header"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }

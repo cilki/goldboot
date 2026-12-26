@@ -178,14 +178,14 @@ impl BuildImage for Ubuntu {
         let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
         let mut qemu = qemu_builder.start()?;
 
-        let http = HttpServer::builder()?
+        let http = HttpServer::serve([
             // JSON is valid YAML, which is what cloud-init reads
-            .file(
+            (
                 "user-data",
                 format!("#cloud-config\n{:#}", self.autoinstall(public_key.trim())).into_bytes(),
-            )?
-            .file("meta-data", b"")?
-            .serve();
+            ),
+            ("meta-data", Vec::new()),
+        ])?;
 
         #[rustfmt::skip]
         qemu.vnc.run(vec![
@@ -206,7 +206,7 @@ impl BuildImage for Ubuntu {
             enter!(),
             input!(format!(
                 "linux /casper/vmlinuz autoinstall 'ds=nocloud;s=http://{}:{}/' ---",
-                http.address, http.port
+                HttpServer::ADDRESS, http.port
             )),
             key!("ctrl+x"),
             // The autoinstall reports on the serial console when it's done,
