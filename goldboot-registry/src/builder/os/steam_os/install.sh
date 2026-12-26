@@ -3,8 +3,8 @@
 # configure the installed system from a chroot. Run as root from the recovery
 # system. Takes:
 #   GB_HOSTNAME
-#   GB_ROOT_PASSWORD  root's password
-#   GB_USERS          more users, one per line as name:sudo:password
+#   GB_USERS          more users, one per line as name:sudo
+#   GB_PASSWORDS      root's and their passwords, as chpasswd reads them
 #   GB_PACKAGES       packages to install with pacman, space separated
 #   GB_AUR            packages to install from the AUR, space separated
 #   GB_AUR_SCRIPT     the script that builds those
@@ -144,24 +144,20 @@ for partset in A B; do
 	}
 
 	printf '%s\n' "$GB_HOSTNAME" | in_target tee /etc/hostname >/dev/null
-	printf '%s\n' "root:$GB_ROOT_PASSWORD" | in_target chpasswd
 
 	# Homes are on a partition the copies share, so IDs have to match
 	uid=1001
-	while IFS= read -r user; do
-		# Not split by read, which can drop a colon the password ends in
-		name=${user%%:*} user=${user#*:}
-		sudo=${user%%:*} password=${user#*:}
+	while IFS=: read -r name sudo; do
 		[ -n "$name" ] || continue
 		if ! in_target id "$name" >/dev/null 2>&1; then
 			in_target useradd -M -U -u "$uid" -s /bin/bash "$name"
 			uid=$((uid + 1))
 		fi
-		printf '%s\n' "$name:$password" | in_target chpasswd
 		if [ "$sudo" = 1 ]; then
 			in_target usermod -aG wheel "$name"
 		fi
 	done <<<"$GB_USERS"
+	in_target chpasswd <<<"$GB_PASSWORDS"
 
 	if [ -n "$GB_PACKAGES$GB_AUR" ]; then
 		# shellcheck disable=SC2086

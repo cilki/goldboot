@@ -2,10 +2,10 @@
 # Frugal install of Tiny Core onto /dev/vda, run as root from the live system
 # booted from the TinyCorePure64 ISO. Takes:
 #   GB_HOSTNAME      hostname, set with the host= boot code
-#   GB_ROOT_PASSWORD root's password
 #   GB_GUI           "1" to install the ISO's X/GUI extensions (cde)
 #   GB_PACKAGES      extensions to install, space separated
-#   GB_USERS         users, one per line as name:sudo:password (sudo is 0 or 1)
+#   GB_USERS         users, one per line as name:sudo (sudo is 0 or 1)
+#   GB_PASSWORDS     root's and their passwords, as chpasswd reads them
 set -eux
 
 DISK=/dev/vda
@@ -17,10 +17,12 @@ tce() {
 	su tc -c "tce-load $*"
 }
 
-# Set a password with SHA-512 (busybox's chpasswd defaults to DES, which only
-# uses the first eight characters)
-set_password() {
-	echo "$1:$2" | chpasswd -c sha512 || echo "$1:$2" | chpasswd -m
+# Set every password. They're in a here-document, which `set -x` doesn't write
+# to the build's log.
+set_passwords() {
+	chpasswd "$@" <<EOF
+$GB_PASSWORDS
+EOF
 }
 
 # Tools for the install, loaded into the live system only
@@ -66,19 +68,16 @@ fi
 
 # Users and passwords live in /etc, which the initrd recreates at every boot,
 # so they're kept in the backup that Tiny Core restores from the tce directory
-set_password root "$GB_ROOT_PASSWORD"
-printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
-	# Not split by read, which can drop a colon the password ends in
-	name=${user%%:*} user=${user#*:}
-	sudo=${user%%:*} password=${user#*:}
+printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
 	[ -n "$name" ] || continue
 	adduser -D -G staff "$name"
-	set_password "$name" "$password"
 	mkdir -p "/home/$name"
 	if [ "$sudo" = 1 ]; then
 		echo "$name ALL=(ALL) ALL" >>/etc/sudoers
 	fi
 done
+# busybox's chpasswd defaults to DES, which only uses the first eight characters
+set_passwords -c sha512 || set_passwords -m
 cat >/opt/.filetool.lst <<EOF
 opt
 home

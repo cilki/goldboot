@@ -4,8 +4,8 @@
 # session. Takes:
 #   GB_HOSTNAME, GB_KEYBOARD, GB_LANG, GB_TIMEZONE
 #   GB_USERNAME, GB_PASSWORD  the primary user, which distinst creates
-#   GB_ROOT_PASSWORD          root's password
-#   GB_USERS                  more users, one per line as name:sudo:password
+#   GB_USERS                  more users, one per line as name:sudo
+#   GB_PASSWORDS              root's and their passwords, as chpasswd reads them
 #   GB_PACKAGES               packages to install, space separated
 #   GB_NTP                    "true" to keep time synchronization enabled
 set -eux
@@ -14,7 +14,8 @@ DISK=/dev/vda
 TARGET=/mnt/goldboot
 
 # The ESP holds the kernels, so it's as large as the installer makes it.
-# distinst installs systemd-boot to the removable-media path as well.
+# distinst installs systemd-boot to the removable-media path as well. The
+# password is a placeholder until chpasswd sets them all.
 distinst \
 	-s /cdrom/casper/filesystem.squashfs \
 	-r /cdrom/casper/filesystem.manifest-remove \
@@ -28,7 +29,7 @@ distinst \
 	-n "$DISK:primary:1024M:end:ext4:mount=/" \
 	--username "$GB_USERNAME" \
 	--realname "$GB_USERNAME" \
-	--password "$GB_PASSWORD" \
+	--password goldboot \
 	--profile_icon /usr/share/pixmaps/faces/pop-robot.png
 
 mkdir -p "$TARGET"
@@ -51,19 +52,18 @@ test -f "$TARGET/usr/share/zoneinfo/$GB_TIMEZONE"
 ln -sfn "/usr/share/zoneinfo/$GB_TIMEZONE" "$TARGET/etc/localtime"
 printf '%s\n' "$GB_TIMEZONE" >"$TARGET/etc/timezone"
 
-printf '%s\n' "root:$GB_ROOT_PASSWORD" | in_target chpasswd
-
-printf '%s\n' "$GB_USERS" | while IFS= read -r user; do
-	# Not split by read, which can drop a colon the password ends in
-	name=${user%%:*} user=${user#*:}
-	sudo=${user%%:*} password=${user#*:}
+printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
 	[ -n "$name" ] || continue
 	in_target useradd -m -s /bin/bash "$name"
-	printf '%s\n' "$name:$password" | in_target chpasswd
 	if [ "$sudo" = 1 ]; then
 		in_target usermod -aG sudo "$name"
 	fi
 done
+# In a here-document, which `set -x` doesn't write to the build's log
+in_target chpasswd <<EOF
+$GB_USERNAME:$GB_PASSWORD
+$GB_PASSWORDS
+EOF
 
 if [ -n "$GB_PACKAGES" ]; then
 	in_target apt-get -y update

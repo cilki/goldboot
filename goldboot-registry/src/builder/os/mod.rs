@@ -41,8 +41,9 @@ pub trait BuildImage {
 /// and shut down. Besides `env`, the script is given:
 ///
 /// - `GB_HOSTNAME`
-/// - `GB_ROOT_PASSWORD`
 /// - `GB_USERS`: the users to create, as [`UnixUsers::script_lines`]
+/// - `GB_PASSWORDS`: root's and their passwords, as
+///   [`UnixUsers::chpasswd_lines`] without the last line break
 /// - `GB_PACKAGES`: the packages to install, space separated
 fn install_from_live_system(
     mut qemu: QemuProcess,
@@ -56,11 +57,12 @@ fn install_from_live_system(
     let mut agent = qemu.agent()?;
 
     let user_lines = users.script_lines();
+    let passwords = users.chpasswd_lines();
     let packages = packages.join(" ");
     let mut vars = vec![
         ("GB_HOSTNAME", hostname.0.as_str()),
-        ("GB_ROOT_PASSWORD", users.root_password()),
         ("GB_USERS", &user_lines),
+        ("GB_PASSWORDS", passwords.trim_end_matches('\n')),
         ("GB_PACKAGES", &packages),
     ];
     vars.extend_from_slice(env);

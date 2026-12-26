@@ -54,18 +54,10 @@ impl UnixUsers {
     }
 
     /// The accounts to create as install scripts read them: one per line as
-    /// `name:sudo:password`, where sudo is 0 or 1. The password is last because
-    /// it can contain colons.
+    /// `name:sudo`, where sudo is 0 or 1.
     pub fn script_lines(&self) -> String {
         self.others()
-            .map(|u| {
-                format!(
-                    "{}:{}:{}",
-                    u.username,
-                    u8::from(u.sudo),
-                    u.password.expose()
-                )
-            })
+            .map(|u| format!("{}:{}", u.username, u8::from(u.sudo)))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -214,7 +206,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alice", "bob"]
         );
-        assert_eq!(users.script_lines(), "alice:1:pw\nbob:0:pw2");
+        assert_eq!(users.script_lines(), "alice:1\nbob:0");
         assert_eq!(users.secrets(), ["pw", "toor", "pw2"]);
         Ok(())
     }
@@ -285,7 +277,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let _capture = capture_log(session.clone());
             users.set_passwords(&mut guest)?;
-            guest.upload_run(b"", vec![("GB_USERS", &users.script_lines())])
+            guest.upload_run(b"", vec![("GB_PASSWORDS", &users.chpasswd_lines())])
         })?;
 
         let (path, content) = guest.uploads.borrow()[0].clone();
@@ -297,42 +289,10 @@ mod tests {
 
         let log = session.logs(0).0.join("\n");
         assert!(
-            log.contains("chpasswd") && log.contains("GB_USERS"),
+            log.contains("chpasswd") && log.contains("GB_PASSWORDS"),
             "{log}"
         );
         assert!(!log.contains("it's") && !log.contains("toor"), "{log}");
-        Ok(())
-    }
-
-    /// Runs the lines of each `install.sh` that split up a user.
-    #[test]
-    fn install_scripts_read_script_lines() -> Result<()> {
-        for (os, script) in [
-            ("free_bsd", include_str!("../os/free_bsd/install.sh")),
-            ("pop_os", include_str!("../os/pop_os/install.sh")),
-            ("steam_os", include_str!("../os/steam_os/install.sh")),
-            ("tiny_core", include_str!("../os/tiny_core/install.sh")),
-        ] {
-            let start = script.find("while IFS= read -r user").expect(os);
-            let len = script[start..].find("[ -n \"$name\" ]").expect(os);
-            let split = &script[start..start + len];
-
-            for password in ["pw", "pa:ss", "pass:", ":pa::ss::", " a\\b ", ""] {
-                let output = std::process::Command::new("sh")
-                    .arg("-euc")
-                    .arg(format!(
-                        "printf '%s\\n' \"$GB_USERS\" | {split}\n\
-                         printf '%s\\n' \"$name\" \"$sudo\" \"$password\"; done"
-                    ))
-                    .env("GB_USERS", alice("alice", password).script_lines())
-                    .output()?;
-                assert_eq!(
-                    String::from_utf8(output.stdout)?,
-                    format!("alice\n1\n{password}\n"),
-                    "{os}"
-                );
-            }
-        }
         Ok(())
     }
 
