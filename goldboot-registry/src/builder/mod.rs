@@ -54,14 +54,9 @@ pub(crate) fn random_name() -> String {
         .collect()
 }
 
-/// Settings for a single run of a [`Builder`].
-pub struct BuildOptions {
-    /// Tag written into the image
-    pub tag: String,
-
-    /// Delete any cached build state and start fresh
-    pub clean: bool,
-
+/// Registry-wide settings of the VMs that build images and try them out.
+#[derive(Debug, Default)]
+pub struct VmConfig {
     /// Disable virtual machine acceleration even when available
     pub no_accel: bool,
 
@@ -71,6 +66,17 @@ pub struct BuildOptions {
 
     /// goldboot.efi to embed as the chain-loader in multiboot images
     pub goldboot_efi: Option<PathBuf>,
+}
+
+/// Settings for a single run of a [`Builder`].
+pub struct BuildOptions {
+    /// Tag written into the image
+    pub tag: String,
+
+    /// Delete any cached build state and start fresh
+    pub clean: bool,
+
+    pub config: Arc<VmConfig>,
 
     /// Where to write the finished image
     pub output: PathBuf,
@@ -183,9 +189,9 @@ impl Builder {
             bail!("All elements of a multiboot image must share the same architecture");
         }
 
-        self.accel = qemu::select_accel(arch, options.no_accel)?;
+        self.accel = qemu::select_accel(arch, options.config.no_accel)?;
 
-        let firmware = ovmf::resolve(arch, &options.firmware)?;
+        let firmware = ovmf::resolve(arch, &options.config.firmware)?;
         info!(code = %firmware.code.display(), "Using UEFI firmware");
 
         // Each element builds into its own working qcow2, which its VM
@@ -210,7 +216,7 @@ impl Builder {
         // missing file fails before the lengthy element builds.
         let goldboot_efi_path = if self.elements.len() > 1 {
             Some(resolve_goldboot_efi(
-                options.goldboot_efi.clone(),
+                options.config.goldboot_efi.clone(),
                 &self.work_dir,
             )?)
         } else {

@@ -22,7 +22,10 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use goldboot::gpt::{PartitionEntry, read_gpt};
-use goldboot_image::{HeaderEncryptionType, ImageHandle, qcow::Qcow3};
+use goldboot_image::{
+    HeaderEncryptionType, ImageHandle,
+    qcow::{Qcow3, qemu_img},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -120,10 +123,7 @@ pub fn reorganize(
 
     info!(previous = %previous.primary_header.tag_str(), "Laying out the image like the previous one");
     let new_disk = dir.path().join("new.raw");
-    run(Command::new("qemu-img")
-        .args(["convert", "-O", "raw"])
-        .arg(&disk.path)
-        .arg(&new_disk))?;
+    qemu_img(&[&"convert", &"-O", &"raw", &disk.path, &new_disk])?;
     let mut reorganized = false;
     for partition in partitions {
         session.check_aborted()?;

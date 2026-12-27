@@ -1,11 +1,6 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use binrw::{BinRead, BinReaderExt, io::SeekFrom};
-use std::{
-    fs::File,
-    io::BufReader,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{ffi::OsStr, fs::File, io::BufReader, path::Path, process::Command};
 use tracing::debug;
 
 mod header;
@@ -19,6 +14,21 @@ use snapshot::Snapshot;
 
 pub mod reader;
 pub use reader::Qcow3Reader;
+
+/// Run qemu-img, failing with what it said if it fails.
+pub fn qemu_img(args: &[&dyn AsRef<OsStr>]) -> Result<()> {
+    let output = Command::new("qemu-img")
+        .args(args)
+        .output()
+        .context("failed to run qemu-img")?;
+    if !output.status.success() {
+        bail!(
+            "qemu-img failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
 
 /// Represents a (stripped down) qcow3 file on disk.
 #[derive(BinRead, Debug)]
@@ -64,24 +74,16 @@ impl Qcow3 {
         );
 
         debug!(path = ?path, "Creating qcow storage");
-        let status = Command::new("qemu-img")
-            .args([
-                "create",
-                "-f",
-                "qcow2",
-                "-o",
-                "cluster_size=65536",
-                path.to_string_lossy().as_ref(),
-                &format!("{size}"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-
-        if status.code().unwrap() != 0 {
-            bail!("Failed to allocate image with qemu-img");
-        }
+        qemu_img(&[
+            &"create",
+            &"-f",
+            &"qcow2",
+            &"-o",
+            &"cluster_size=65536",
+            &path,
+            &size.to_string(),
+        ])
+        .with_context(|| format!("failed to create {}", path.display()))?;
 
         Qcow3::open(path)
     }
@@ -135,16 +137,8 @@ impl Qcow3 {
         }
 
         debug!(path = %self.path, name, "Reverting to snapshot");
-        let output = Command::new("qemu-img")
-            .args(["snapshot", "-a", name, &self.path])
-            .output()?;
-        if !output.status.success() {
-            bail!(
-                "Failed to revert to snapshot '{name}': {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
+        qemu_img(&[&"snapshot", &"-a", &name, &self.path])
+            .with_context(|| format!("failed to revert to snapshot '{name}'"))
     }
 }
 

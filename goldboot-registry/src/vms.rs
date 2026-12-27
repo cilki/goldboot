@@ -10,6 +10,7 @@
 use crate::{
     api::{ApiError, images::existing_image},
     builder::{
+        VmConfig,
         ovmf::{self, Firmware},
         ports::{ReservedPort, VNC_PORTS},
         qemu::{self, DiskBus, Hardware, OsCategory, QemuArgs},
@@ -22,14 +23,14 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use goldboot::registry::protocol::{PowerAction, TestVmState, TestVmStatus};
-use goldboot_image::{HeaderEncryptionType, ImageArch, ImageHandle};
+use goldboot_image::{HeaderEncryptionType, ImageHandle, qcow::qemu_img};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fs::File,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -43,17 +44,6 @@ const MAX_FINISHED_VMS: usize = 10;
 
 /// How often a VM's thread checks whether it was asked to stop.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// Registry-wide test VM settings.
-#[derive(Clone, Debug, Default)]
-pub struct TestVmConfig {
-    /// Disable virtual machine acceleration even when available
-    pub no_accel: bool,
-
-    /// UEFI firmware to use instead of what the system provides, by
-    /// architecture
-    pub firmware: Vec<(ImageArch, Firmware)>,
-}
 
 /// How to reach a running VM from the registry host.
 #[derive(Clone, Debug)]
@@ -315,19 +305,10 @@ fn partial_path(path: &Path) -> PathBuf {
 fn create_overlay(base: &Path, overlay: &Path) -> Result<()> {
     // qemu-img would take a relative backing path as relative to the overlay
     let base = std::fs::canonicalize(base)?;
-    let output = Command::new("qemu-img")
-        .args(["create", "-f", "qcow2", "-F", "raw", "-b"])
-        .arg(&base)
-        .arg(overlay)
-        .output()
-        .context("failed to run qemu-img")?;
-    if !output.status.success() {
-        bail!(
-            "Failed to create the VM's disk: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
+    qemu_img(&[
+        &"create", &"-f", &"qcow2", &"-F", &"raw", &"-b", &base, &overlay,
+    ])
+    .context("failed to create the VM's disk")
 }
 
 /// The last lines QEMU wrote, to explain why it failed.
@@ -342,13 +323,13 @@ pub struct VmManager {
     run_dir: PathBuf,
     bases: BaseCache,
     storage: Arc<Storage>,
-    config: TestVmConfig,
+    config: Arc<VmConfig>,
     /// Oldest first
     vms: Mutex<Vec<Arc<TestVm>>>,
 }
 
 impl VmManager {
-    pub fn new(data_dir: &Path, storage: Arc<Storage>, config: TestVmConfig) -> Result<Arc<Self>> {
+    pub fn new(data_dir: &Path, storage: Arc<Storage>, config: Arc<VmConfig>) -> Result<Arc<Self>> {
         let work_dir = data_dir.join(".build").join("vms");
 
         // Overlays left behind by VMs that died with the previous registry
@@ -528,14 +509,13 @@ impl VmManager {
 
         let log_path = dir.join("qemu.log");
         let log = File::create(&log_path)?;
-        let mut command = Command::new(format!("qemu-system-{}", ovmf::qemu_arch(arch)?));
-        command
-            .args(Vec::<String>::from(args))
+        let mut child = args
+            .command(arch)?
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log);
-        qemu::die_with_parent(&mut command);
-        let mut child = command.spawn().context("failed to start QEMU")?;
+            .stderr(log)
+            .spawn()
+            .context("failed to start QEMU")?;
         info!(vm = %vm.id, pid = child.id(), vnc_port, "Test VM running");
 
         vm.set_running(RunningVm {
@@ -575,7 +555,7 @@ mod tests {
 
     fn manager(data_dir: &Path) -> Arc<VmManager> {
         let storage = Arc::new(Storage::new(data_dir).unwrap());
-        VmManager::new(data_dir, storage, TestVmConfig::default()).unwrap()
+        VmManager::new(data_dir, storage, Arc::default()).unwrap()
     }
 
     #[test]

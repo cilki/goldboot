@@ -4,11 +4,10 @@
 //! whole life. API handlers observe and drive a build through its
 //! [`BuildSession`].
 
-use crate::builder::ovmf::Firmware;
 use crate::{
     api::ApiError,
     builder::{
-        BuildOptions, Builder, config,
+        BuildOptions, Builder, VmConfig, config, random_name,
         session::BuildSession,
         vnc::{self, VncScreenshot},
     },
@@ -21,8 +20,7 @@ use goldboot::{
     config::{CONFIG_FILE_NAME, ConfigPath},
     registry::protocol::{BuildPhase, BuildState, BuildStatus, VmInfo},
 };
-use goldboot_image::{ImageArch, validate_ref_segment};
-use rand::RngExt;
+use goldboot_image::validate_ref_segment;
 use std::{
     cell::RefCell,
     path::{Component, Path, PathBuf},
@@ -34,20 +32,6 @@ use tracing_subscriber::{Layer, layer::Context as LayerContext};
 
 /// How many finished builds stay inspectable before the oldest are forgotten.
 const MAX_FINISHED_BUILDS: usize = 10;
-
-/// Registry-wide build settings.
-#[derive(Clone, Debug, Default)]
-pub struct BuildConfig {
-    /// Disable virtual machine acceleration even when available
-    pub no_accel: bool,
-
-    /// UEFI firmware to use instead of what the system provides, by
-    /// architecture
-    pub firmware: Vec<(ImageArch, Firmware)>,
-
-    /// goldboot.efi to embed as the chain-loader in multiboot images
-    pub goldboot_efi: Option<PathBuf>,
-}
 
 /// What a client asked for when starting a build.
 #[derive(Clone, Debug, Default)]
@@ -197,7 +181,7 @@ pub struct BuildManager {
     work_dir: PathBuf,
     storage: Arc<Storage>,
     isos: Arc<IsoLibrary>,
-    config: BuildConfig,
+    config: Arc<VmConfig>,
     /// Oldest first
     builds: Mutex<Vec<Arc<Build>>>,
 }
@@ -207,7 +191,7 @@ impl BuildManager {
         data_dir: &Path,
         storage: Arc<Storage>,
         isos: Arc<IsoLibrary>,
-        config: BuildConfig,
+        config: Arc<VmConfig>,
     ) -> Result<Arc<Self>> {
         // A leading dot keeps the directory out of image listings
         let work_dir = data_dir.join(".build");
@@ -234,12 +218,7 @@ impl BuildManager {
 
     /// Generate an ID for a new build.
     pub fn new_id() -> String {
-        rand::rng()
-            .sample_iter(&rand::distr::Alphanumeric)
-            .take(12)
-            .map(char::from)
-            .collect::<String>()
-            .to_lowercase()
+        random_name().to_lowercase()
     }
 
     /// Where the context directory of the given build is unpacked.
@@ -454,9 +433,7 @@ impl BuildManager {
             builder.run(BuildOptions {
                 tag: build.tag.clone(),
                 clean,
-                no_accel: self.config.no_accel,
-                firmware: self.config.firmware.clone(),
-                goldboot_efi: self.config.goldboot_efi.clone(),
+                config: self.config.clone(),
                 output: staged.clone(),
                 storage: self.storage.clone(),
             })?;
@@ -598,7 +575,7 @@ mod tests {
     fn manager(data_dir: &Path) -> Arc<BuildManager> {
         let storage = Arc::new(Storage::new(data_dir).unwrap());
         let isos = Arc::new(IsoLibrary::new(data_dir).unwrap());
-        BuildManager::new(data_dir, storage, isos, BuildConfig::default()).unwrap()
+        BuildManager::new(data_dir, storage, isos, Arc::default()).unwrap()
     }
 
     fn write_context(manager: &BuildManager, id: &str, file: &str, content: &str) {

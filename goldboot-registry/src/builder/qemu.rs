@@ -2,7 +2,7 @@ use crate::{
     builder::{
         Builder,
         agent::AgentConnection,
-        ovmf::Firmware,
+        ovmf::{Firmware, qemu_arch},
         serial::SerialConnection,
         session::{BuildSession, VmHandle},
         ssh::SshConnection,
@@ -14,7 +14,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::IsoRef;
-use goldboot_image::{ImageArch, qcow::Qcow3};
+use goldboot_image::{
+    ImageArch,
+    qcow::{Qcow3, qemu_img},
+};
 use std::{
     collections::HashMap,
     fs::OpenOptions,
@@ -169,7 +172,7 @@ pub fn serial_tty(arch: ImageArch) -> &'static str {
 pub fn select_accel(arch: ImageArch, no_accel: bool) -> Result<Accel> {
     let native = match arch {
         ImageArch::I386 => matches!(std::env::consts::ARCH, "x86" | "x86_64"),
-        _ => crate::builder::ovmf::qemu_arch(arch)? == std::env::consts::ARCH,
+        _ => qemu_arch(arch)? == std::env::consts::ARCH,
     };
     Ok(if no_accel || !native {
         Accel::Tcg
@@ -424,7 +427,7 @@ impl Drop for QemuProcess {
 
 /// Make a child process die along with the thread that spawns it, so VMs
 /// don't outlive a registry that exits without cleaning up.
-pub(crate) fn die_with_parent(command: &mut Command) {
+fn die_with_parent(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -509,20 +512,8 @@ pub fn create_qcow2(raw: &Path, qcow2: &Path) -> Result<()> {
     if let Some(parent) = qcow2.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let output = Command::new("qemu-img")
-        .args(["convert", "-f", "raw", "-O", "qcow2"])
-        .arg(raw)
-        .arg(qcow2)
-        .output()
-        .context("failed to run qemu-img")?;
-    if !output.status.success() {
-        bail!(
-            "Failed to create {}: {}",
-            qcow2.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
+    qemu_img(&[&"convert", &"-f", &"raw", &"-O", &"qcow2", &raw, &qcow2])
+        .with_context(|| format!("failed to create {}", qcow2.display()))
 }
 
 /// Save a qcow2 snapshot of the VM behind the given QMP socket.
@@ -668,6 +659,15 @@ pub struct Hardware<'a> {
 }
 
 impl QemuArgs {
+    /// The command that runs a VM of the given architecture with these
+    /// arguments, for as long as the thread that spawns it.
+    pub fn command(self, arch: ImageArch) -> Result<Command> {
+        let mut command = Command::new(format!("qemu-system-{}", qemu_arch(arch)?));
+        command.args(Vec::<String>::from(self));
+        die_with_parent(&mut command);
+        Ok(command)
+    }
+
     pub fn new(hardware: Hardware) -> Self {
         let (disk_interface, disk_device) = match hardware.disk_bus {
             DiskBus::Virtio => ("virtio", None),
@@ -1276,14 +1276,7 @@ impl QemuBuilder {
         info!(args = ?self.args, "Spawning new qemu process");
 
         // Start the VM
-        let cmdline: Vec<String> = self.args.into();
-        let mut command = Command::new(format!(
-            "qemu-system-{}",
-            crate::builder::ovmf::qemu_arch(self.arch)?
-        ));
-        command.args(cmdline.iter());
-        die_with_parent(&mut command);
-        let mut process = command.spawn()?;
+        let mut process = self.args.command(self.arch)?.spawn()?;
 
         // Log QEMU CPU usage every 30 seconds from /proc/{pid}/stat
         let cpu_logger_stop = Arc::new(AtomicBool::new(false));

@@ -664,10 +664,6 @@ mod tests {
         let ron = config.0.serialize_ron(&ron::ser::PrettyConfig::default())?;
         assert!(ron.contains("/var/lib/secrets/root"), "{ron}");
         assert!(!ron.contains("hunter2"), "{ron}");
-
-        let json = serde_json::to_string(&config)?;
-        assert!(json.contains("/var/lib/secrets/root"), "{json}");
-        assert!(!json.contains("hunter2"), "{json}");
         Ok(())
     }
 

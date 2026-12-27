@@ -10,12 +10,8 @@
 //! behind an HTTP proxy — so every request is logged with its peer address.
 
 use crate::{
-    api,
-    builds::{BuildConfig, BuildManager},
-    isos::IsoLibrary,
-    pxe::PxeState,
-    storage::Storage,
-    vms::{TestVmConfig, VmManager},
+    api, builder::VmConfig, builds::BuildManager, isos::IsoLibrary, pxe::PxeState,
+    storage::Storage, vms::VmManager,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -103,29 +99,17 @@ pub async fn run(args: StartArgs) -> Result<()> {
     let storage = Arc::new(Storage::new(args.data_dir)?);
     let isos = Arc::new(IsoLibrary::new(&data_dir)?);
     let max_upload = args.max_upload_size as usize;
-    let firmware: Vec<_> = args
-        .ovmf_path
-        .iter()
-        .map(|arg| crate::builder::ovmf::parse_override(arg))
-        .collect::<Result<_>>()?;
-    let builds = BuildManager::new(
-        &data_dir,
-        storage.clone(),
-        isos.clone(),
-        BuildConfig {
-            no_accel: args.no_accel,
-            firmware: firmware.clone(),
-            goldboot_efi: args.goldboot_efi.clone(),
-        },
-    )?;
-    let vms = VmManager::new(
-        &data_dir,
-        storage.clone(),
-        TestVmConfig {
-            no_accel: args.no_accel,
-            firmware,
-        },
-    )?;
+    let vm_config = Arc::new(VmConfig {
+        no_accel: args.no_accel,
+        firmware: args
+            .ovmf_path
+            .iter()
+            .map(|arg| crate::builder::ovmf::parse_override(arg))
+            .collect::<Result<_>>()?,
+        goldboot_efi: args.goldboot_efi,
+    });
+    let builds = BuildManager::new(&data_dir, storage.clone(), isos.clone(), vm_config.clone())?;
+    let vms = VmManager::new(&data_dir, storage.clone(), vm_config)?;
 
     let pxe_state = if args.pxe {
         let stubs = args

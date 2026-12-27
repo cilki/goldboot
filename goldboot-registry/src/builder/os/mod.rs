@@ -5,7 +5,6 @@ use crate::builder::qemu::{GuestConnection, QemuProcess};
 use crate::builder::steps::{PostStep, PreStep};
 use anyhow::{Context, Result};
 use goldboot_image::ImageArch;
-use serde::{Serialize, ser::Serializer};
 
 pub mod alma_linux;
 pub mod alpine_linux;
@@ -173,31 +172,6 @@ impl std::fmt::Debug for OsConfig {
         write!(f, "OsConfig({})", self.0.os_name())
     }
 }
-
-impl Serialize for OsConfig {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let ron_config = ron::ser::PrettyConfig::new()
-            .struct_names(true)
-            .enumerate_arrays(false)
-            .compact_arrays(false);
-
-        let s = self
-            .0
-            .serialize_ron(&ron_config)
-            .map_err(serde::ser::Error::custom)?;
-
-        // Re-parse into a ron::Value and serialize through the serializer.
-        // Note: this loses struct-name info inside ron::Value, but for serialization
-        // we only need the data — the struct name is prepended by serialize_ron.
-        let value: ron::Value = roniker::ron_options()
-            .from_str(&s)
-            .map_err(serde::ser::Error::custom)?;
-        value.serialize(serializer)
-    }
-}
-
-// OsConfig deserialization is handled via os_config_from_ron() in ConfigPath::load,
-// not via the serde Deserialize trait, because ron::Value loses struct-name information.
 
 #[cfg(test)]
 mod tests {
