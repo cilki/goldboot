@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use goldboot_image::{ImageHandle, Manifest};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -105,6 +106,23 @@ impl RemoteImage {
     }
 }
 
+/// The manifest of an image that's a `.gb` file on this machine or, otherwise,
+/// on a registry, and where it is on the registry in that case.
+pub(super) fn open_manifest(
+    image: &str,
+    registry: &RegistryArgs,
+) -> Result<(Manifest, Option<RemoteImage>)> {
+    let open = || -> Result<_> {
+        if Path::new(image).is_file() {
+            return Ok((ImageHandle::open(image)?.load(None)?, None));
+        }
+        let remote = RemoteImage::resolve(image, registry)?;
+        let manifest = remote.client.fetch_manifest(&remote.name, &remote.tag)?;
+        Ok((manifest, Some(remote)))
+    };
+    open().with_context(|| format!("Failed to open image '{image}'"))
+}
+
 /// Create the file at `output` with `write`, or replace it, only once `write`
 /// has succeeded. Until then, whatever was there stays as it was.
 pub(super) fn write_file(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -147,8 +165,8 @@ pub fn pull(reference: &str, output: Option<PathBuf>, registry: &RegistryArgs) -
 /// Upload a `.gb` file to the registry under the name and tag recorded in
 /// its header.
 pub fn push(file: &Path, registry: &RegistryArgs) -> Result<()> {
-    let image = goldboot_image::ImageHandle::open(file)
-        .with_context(|| format!("Failed to open {}", file.display()))?;
+    let image =
+        ImageHandle::open(file).with_context(|| format!("Failed to open {}", file.display()))?;
     let name = image.primary_header.name_str();
     let tag = image.primary_header.tag_str();
 

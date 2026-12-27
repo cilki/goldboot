@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
 use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
-use goldboot_image::{ImageHandle, Manifest};
 use indicatif::BinaryBytes;
 use std::{io::IsTerminal, path::Path, process::ExitCode};
 use tracing::info;
@@ -13,68 +12,7 @@ use crate::{
     gpt::fit_to_disk,
 };
 
-use super::registry::RemoteImage;
-
-/// Where the image being deployed comes from.
-enum Source {
-    /// A `.gb` file on this machine
-    File(ImageHandle),
-    /// An image streamed from the registry
-    Registry {
-        image: RemoteImage,
-        manifest: Manifest,
-    },
-}
-
-impl Source {
-    fn open(image: &str, registry: &super::RegistryArgs) -> Result<Self> {
-        if Path::new(image).is_file() {
-            let mut handle = ImageHandle::open(image)?;
-            handle.load(None)?;
-            return Ok(Source::File(handle));
-        }
-
-        let image = RemoteImage::resolve(image, registry)?;
-        let manifest = image.client.fetch_manifest(&image.name, &image.tag)?;
-        Ok(Source::Registry { image, manifest })
-    }
-
-    /// The decompressed size of the image in bytes.
-    fn size(&self) -> u64 {
-        match self {
-            Source::File(handle) => handle.primary_header.size,
-            Source::Registry { manifest, .. } => manifest.primary_header.size,
-        }
-    }
-
-    /// Write the image to `dest`.
-    fn write(&self, dest: &Path) -> Result<()> {
-        match self {
-            Source::File(handle) => {
-                let (total, block_size) = handle
-                    .protected_header
-                    .as_ref()
-                    .map(|h| (h.cluster_count as usize, h.block_size as u64))
-                    .unwrap_or((0, 0));
-                handle.write(
-                    dest,
-                    cluster_progress(ClusterPass::Write, total, block_size),
-                )
-            }
-            Source::Registry { image, manifest } => image.client.stream_write(
-                &image.name,
-                &image.tag,
-                manifest,
-                dest,
-                cluster_progress(
-                    ClusterPass::Write,
-                    manifest.digest_table.digest_table.len(),
-                    manifest.protected_header.block_size as u64,
-                ),
-            ),
-        }
-    }
-}
+use super::registry::{RemoteImage, open_manifest};
 
 pub fn run(
     image: &str,
@@ -84,8 +22,7 @@ pub fn run(
     boot_entry: bool,
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
-    let source =
-        Source::open(image, registry).with_context(|| format!("Failed to open image '{image}'"))?;
+    let (manifest, remote) = open_manifest(image, registry)?;
 
     let block_device = is_block_device(output);
 
@@ -109,7 +46,7 @@ pub fn run(
                 output.display()
             );
         }
-        describe_target(output, block_device, source.size());
+        describe_target(output, block_device, manifest.primary_header.size);
         let theme = ColorfulTheme {
             values_style: Style::new().yellow().dim(),
             ..ColorfulTheme::default()
@@ -124,7 +61,14 @@ pub fn run(
         }
     }
 
-    source.write(output).context("Failed to write image")?;
+    let progress = cluster_progress(ClusterPass::Write, manifest.geometry());
+    match remote {
+        Some(RemoteImage { client, name, tag }) => {
+            client.stream_write(&name, &tag, &manifest, output, progress)
+        }
+        None => manifest.write_from(Path::new(image), output, progress),
+    }
+    .context("Failed to write image")?;
 
     let extended = fit_to_disk(output, extend_fs)
         .context("Failed to fit the partition table to the output")?;

@@ -2,7 +2,7 @@ use crate::fs::resize_partition_fs;
 use crate::gpt::fit_to_disk;
 use crate::registry::Client;
 use crate::registry::protocol::RegistryImageEntry;
-use goldboot_image::ImageHandle;
+use goldboot_image::{ImageHandle, Manifest};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -96,7 +96,7 @@ impl WriteProgress {
     }
 
     /// Called by the background thread for each cluster event. `event` is
-    /// what `ImageHandle::write` or `ImageHandle::verify` passes to its
+    /// what `Manifest::write` or `Manifest::verify` passes to its
     /// callback: `None` when it starts on a cluster, then whether the cluster
     /// had to be written, or whether its hash matched. A write first reads
     /// every cluster, and reports the ones it has to write a second time.
@@ -391,10 +391,10 @@ impl AppState {
 
     fn start_local_write(&mut self, image_id: &str) -> Result<(), String> {
         let device = self.selected_device_path()?;
-        let image = self.load_local_image(image_id)?;
-        let progress = self.new_progress(image_geometry(&image));
+        let (path, manifest) = self.load_local_image(image_id)?;
+        let progress = self.new_progress(manifest.geometry());
         spawn_write(device, progress, move |device_path, record| {
-            image.write(device_path, record)
+            manifest.write_from(&path, device_path, record)
         });
         Ok(())
     }
@@ -413,10 +413,7 @@ impl AppState {
         let manifest = client
             .fetch_manifest(&name, &tag)
             .map_err(|e| e.to_string())?;
-        let progress = self.new_progress((
-            manifest.digest_table.digest_table.len(),
-            manifest.protected_header.block_size as u64,
-        ));
+        let progress = self.new_progress(manifest.geometry());
         spawn_write(device, progress, move |device_path, record| {
             client.stream_write(&name, &tag, &manifest, device_path, record)
         });
@@ -430,13 +427,15 @@ impl AppState {
     pub fn start_verify(&mut self, verify_only: bool) -> Result<(), String> {
         let image_id = self.selected_local_id()?;
         let device_path = self.selected_device_path()?;
-        let image = self.load_local_image(&image_id)?;
-        let progress = self.new_progress(image_geometry(&image));
+        let (_, manifest) = self.load_local_image(&image_id)?;
+        let progress = self.new_progress(manifest.geometry());
         if let Ok(mut p) = progress.lock() {
             p.verifying = true;
             p.verify_only = verify_only;
         }
-        spawn(progress, move |record| image.verify(&device_path, record));
+        spawn(progress, move |record| {
+            manifest.verify(&device_path, record)
+        });
         Ok(())
     }
 
@@ -457,31 +456,24 @@ impl AppState {
         Ok(PathBuf::from(format!("/dev/{}", device.name)))
     }
 
-    /// Open and load the local image with the given id.
-    fn load_local_image(&self, image_id: &str) -> Result<ImageHandle, String> {
+    /// The path and manifest of the local image with the given id.
+    fn load_local_image(&self, image_id: &str) -> Result<(PathBuf, Manifest), String> {
         let image = self
             .local_image(image_id)
             .ok_or("Selected image not found")?;
-        let mut image = ImageHandle::open(&image.path).map_err(|e| e.to_string())?;
-        image.load(None).map_err(|e| e.to_string())?;
-        Ok(image)
+        let manifest = ImageHandle::open(&image.path)
+            .and_then(|image| image.load(None))
+            .map_err(|e| e.to_string())?;
+        Ok((image.path.clone(), manifest))
     }
 
-    /// Start tracking a new operation over `(cluster_count, block_size)`.
+    /// Start tracking a new operation over an image of the given
+    /// [`Manifest::geometry`].
     fn new_progress(&mut self, (clusters, block_size): (usize, u64)) -> Arc<Mutex<WriteProgress>> {
         let progress = Arc::new(Mutex::new(WriteProgress::new(clusters, block_size)));
         self.write_progress = Some(progress.clone());
         progress
     }
-}
-
-/// The `(cluster_count, block_size)` of a loaded image.
-fn image_geometry(image: &ImageHandle) -> (usize, u64) {
-    image
-        .protected_header
-        .as_ref()
-        .map(|h| (h.cluster_count as usize, h.block_size as u64))
-        .unwrap_or((0, 0))
 }
 
 /// On a background thread, run `write` to the device at `device_path` and

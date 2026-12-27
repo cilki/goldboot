@@ -233,14 +233,8 @@ pub struct ImageHandle {
     /// The primary file header
     pub primary_header: PrimaryHeader,
 
-    /// The secondary header
-    pub protected_header: Option<ProtectedHeader>,
-
-    /// The digest table
-    pub digest_table: Option<DigestTable>,
-
-    /// The section directory
-    pub directory: Option<Directory>,
+    /// The section directory, unless it's encrypted
+    directory: Option<Directory>,
 
     /// The filesystem path to the image file
     pub path: std::path::PathBuf,
@@ -913,7 +907,7 @@ pub struct Manifest {
     pub protected_header: ProtectedHeader,
     pub digest_table: DigestTable,
     /// Where the cluster region of the original `.gb` file starts and ends,
-    /// as `ImageHandle::stream_write` wants it.
+    /// which is where [`Manifest::write`] fetches from.
     pub cluster_region: (u64, u64),
 }
 
@@ -960,31 +954,6 @@ pub fn parse_manifest(blob: &ManifestBlob, password: Option<String>) -> Result<M
     })
 }
 
-/// Hash the cluster region of an image file (between the protected header
-/// and the digest table) to produce the content ID.
-pub fn compute_content_id(
-    path: impl AsRef<Path>,
-    cluster_region_start: u64,
-    cluster_region_end: u64,
-) -> Result<[u8; 32]> {
-    use sha2::Digest;
-    let mut file = File::open(&path)?;
-    file.seek(SeekFrom::Start(cluster_region_start))?;
-    let mut remaining = cluster_region_end - cluster_region_start;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    while remaining > 0 {
-        let take = remaining.min(buf.len() as u64) as usize;
-        let n = file.read(&mut buf[..take])?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hasher.finalize().into())
-}
-
 /// The identity and encryption config written into a goldboot image when it is
 /// created from a qcow source. Grouping these together keeps `from_qcow`'s
 /// signature focused on the I/O it performs (source, destination, progress).
@@ -1014,31 +983,31 @@ pub struct ImageConfig {
 }
 
 impl ImageHandle {
-    /// Load all sections into memory except the cluster table. If the image is
-    /// encrypted, the sections will be decrypted.
-    pub fn load(&mut self, password: Option<String>) -> Result<()> {
-        // The directory tells where the other sections are. open() already read
-        // it unless it's encrypted.
-        if self.directory.is_none() {
-            let header = &self.primary_header;
-            let bytes = read_region(
-                &mut File::open(&self.path)?,
-                header.directory_offset,
-                header.directory_size.into(),
-            )?;
-            self.directory = Some(decode_section(
-                &new_key(password.clone().unwrap_or_default()),
-                &header.encryption_type,
-                &bytes,
-                &header.directory_nonce,
-                "directory",
-            )?);
-        }
-
-        let manifest = parse_manifest(&self.read_manifest_blob()?, password)?;
-        self.protected_header = Some(manifest.protected_header);
-        self.digest_table = Some(manifest.digest_table);
-        Ok(())
+    /// Read everything but the clusters, decrypting it if the image is
+    /// encrypted.
+    pub fn load(&self, password: Option<String>) -> Result<Manifest> {
+        // The directory tells where the other sections are
+        let decrypted;
+        let directory = match &self.directory {
+            Some(directory) => directory,
+            None => {
+                let header = &self.primary_header;
+                let bytes = read_region(
+                    &mut File::open(&self.path)?,
+                    header.directory_offset,
+                    header.directory_size.into(),
+                )?;
+                decrypted = decode_section(
+                    &new_key(password.clone().unwrap_or_default()),
+                    &header.encryption_type,
+                    &bytes,
+                    &header.directory_nonce,
+                    "directory",
+                )?;
+                &decrypted
+            }
+        };
+        parse_manifest(&self.manifest_blob(directory)?, password)
     }
 
     /// Open a new handle on the given file.
@@ -1056,46 +1025,46 @@ impl ImageHandle {
         // already stored in the primary header.
         let id = primary_header.content_id_hex();
 
-        let (protected_header, directory) = match primary_header.encryption_type {
+        let directory = match primary_header.encryption_type {
             HeaderEncryptionType::None => {
-                // The protected header sits immediately after the primary header
-                let protected_header: ProtectedHeader = file.read_be()?;
                 file.seek(SeekFrom::Start(primary_header.directory_offset))?;
-                (Some(protected_header), Some(file.read_be()?))
+                Some(file.read_be()?)
             }
-            HeaderEncryptionType::Aes256 => (None, None),
+            HeaderEncryptionType::Aes256 => None,
         };
 
         Ok(Self {
             id,
             primary_header,
-            protected_header,
-            digest_table: None,
             directory,
             path: path.to_path_buf(),
             file_size: file.metadata()?.len(),
         })
     }
 
-    /// Compute the byte length of the primary header as serialised on
-    /// disk. Used by the registry server (and other tools) to slice .gb
-    /// files at known offsets without re-implementing the binary layout.
-    pub fn primary_header_len(&self) -> Result<u64> {
+    /// The directory of an image that isn't encrypted.
+    fn plain_directory(&self) -> Result<&Directory> {
+        self.directory
+            .as_ref()
+            .context("encrypted images are not yet supported by the registry")
+    }
+
+    /// Compute the byte length of the primary header as serialised on disk.
+    fn primary_header_len(&self) -> Result<u64> {
         let mut cur = Cursor::new(Vec::new());
         self.primary_header.write(&mut cur)?;
         Ok(cur.into_inner().len() as u64)
     }
 
     /// Read a [`ManifestBlob`] directly from this image's on-disk file. The
-    /// returned bytes are exactly the four metadata sections as stored
-    /// (still encrypted if the source is encrypted). Used by the registry
-    /// server to answer `/manifest` requests without ever needing the
-    /// image password.
+    /// returned bytes are exactly the four metadata sections as stored. Used
+    /// by the registry server to answer `/manifest` requests. Fails if the
+    /// image is encrypted.
     pub fn read_manifest_blob(&self) -> Result<ManifestBlob> {
-        let directory = self
-            .directory
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("directory not loaded"))?;
+        self.manifest_blob(self.plain_directory()?)
+    }
+
+    fn manifest_blob(&self, directory: &Directory) -> Result<ManifestBlob> {
         let header = &self.primary_header;
         let primary_len = self.primary_header_len()?;
 
@@ -1192,17 +1161,10 @@ impl ImageHandle {
     /// file that contains the cluster region (i.e. all `Cluster` records
     /// laid out back-to-back, excluding the headers and the trailing digest
     /// table / directory). Used by the registry server to stream the
-    /// cluster region in response to `/clusters` requests without parsing
-    /// any encrypted bytes itself.
-    ///
-    /// Requires that `directory` and `protected_header.cluster_count > 0`
-    /// have been loaded — typically via [`ImageHandle::open`] (unencrypted)
-    /// or [`ImageHandle::load`] (encrypted).
+    /// cluster region in response to `/clusters` requests. Fails if the image
+    /// is encrypted.
     pub fn cluster_region_bounds(&self) -> Result<(u64, u64)> {
-        let directory = self
-            .directory
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("directory not loaded"))?;
+        let directory = self.plain_directory()?;
 
         // The protected header sits immediately after the primary header.
         let start = self.primary_header_len()? + directory.protected_size as u64;
@@ -1217,36 +1179,70 @@ impl ImageHandle {
         Ok((start, end))
     }
 
-    /// Write the image contents out to disk.
+    /// Convert a qcow image into a goldboot image.
     ///
-    /// The progress callback receives `(cluster_index, state)` for each cluster:
-    /// - `None`        — cluster is dirty and is going to be written
-    /// - `Some(true)`  — cluster was dirty and has been written
-    /// - `Some(false)` — cluster was already up to date, no write needed
-    pub fn write<F: Fn(usize, Option<bool>)>(
-        &self,
+    /// `name` and `tag` are validated and written into the image's
+    /// `PrimaryHeader`. They participate in the on-disk header bytes and
+    /// therefore in any later whole-file integrity checks, but are
+    /// deliberately not part of `content_id` — that is computed over the
+    /// cluster region only.
+    pub fn from_qcow<F: Fn(u64, u64)>(
+        config: ImageConfig,
+        source: &Qcow3,
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let (Some(protected_header), Some(digest_table)) =
-            (&self.protected_header, &self.digest_table)
-        else {
-            bail!("Image not loaded");
-        };
+        info!(qcow = ?source, "Converting qcow image to goldboot image");
 
-        Self::stream_write(
-            &self.primary_header,
-            protected_header,
-            digest_table,
-            self.cluster_region_bounds()?,
-            |ranges| RangeReader::open(&self.path, ranges),
-            dest,
-            progress,
+        let cluster_size = source.header.cluster_size();
+        let mut writer = ImageWriter::create(
+            dest.as_ref(),
+            config,
+            source.header.size,
+            cluster_size as u32,
+            source.count_clusters()? as u32,
+        )?;
+        let mut source_file = File::open(&source.path)?;
+
+        // Write each allocated qcow cluster as a block of the image
+        let mut block_offset: u64 = 0;
+        for l1_entry in &source.l1_table {
+            let Some(l2_table) = l1_entry.read_l2(&mut source_file, source.header.cluster_bits)
+            else {
+                let skipped = cluster_size * source.header.l2_entries_per_cluster();
+                block_offset += skipped;
+                progress(skipped, source.header.size);
+                continue;
+            };
+            for l2_entry in l2_table {
+                if let Some(contents) = l2_entry.read_contents(
+                    &mut source_file,
+                    cluster_size,
+                    source.header.compression_type,
+                )? {
+                    writer.push(block_offset, contents)?;
+                }
+                block_offset += cluster_size;
+                progress(cluster_size, source.header.size);
+            }
+        }
+
+        writer.finish()
+    }
+}
+
+impl Manifest {
+    /// How many blocks the image has, and their size in bytes: what the
+    /// progress callbacks of [`Self::write`] and [`Self::verify`] go through.
+    pub fn geometry(&self) -> (usize, u64) {
+        (
+            self.digest_table.digest_table.len(),
+            self.protected_header.block_size.into(),
         )
     }
 
-    /// Write image contents to `dest` without a local copy of the `.gb` file,
-    /// fetching only the clusters of blocks that `dest` doesn't already hold.
+    /// Write the image's disk to `dest`, fetching only the clusters of blocks
+    /// that `dest` doesn't already hold.
     ///
     /// Every block of `dest` is hashed first. Then `fetch` is called with the
     /// byte ranges of the `.gb` file that are needed, in increasing order and
@@ -1254,46 +1250,53 @@ impl ImageHandle {
     /// back-to-back. It isn't called when `dest` is already up to date.
     ///
     /// Several blocks can share a cluster, which is fetched and decoded once.
-    /// See [`Self::write`] for what `progress` receives.
-    pub fn stream_write<R: Read, F: Fn(usize, Option<bool>)>(
-        primary_header: &PrimaryHeader,
-        protected_header: &ProtectedHeader,
-        digest_table: &DigestTable,
-        cluster_region: (u64, u64),
+    ///
+    /// The progress callback receives `(block_index, state)` for each block:
+    /// - `None`        — block is dirty and is going to be written
+    /// - `Some(true)`  — block was dirty and has been written
+    /// - `Some(false)` — block was already up to date, no write needed
+    pub fn write<R: Read, F: Fn(usize, Option<bool>)>(
+        &self,
         fetch: impl FnOnce(Vec<Range<u64>>) -> Result<R>,
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let mut dest_file = open_dest(dest.as_ref(), primary_header.size)?;
-        Self::write_changed(
-            primary_header,
-            protected_header,
-            digest_table,
-            cluster_region,
-            fetch,
-            &mut dest_file,
-            progress,
-        )
+        let mut dest = open_dest(dest.as_ref(), self.primary_header.size)?;
+        self.write_changed(fetch, &mut dest, progress)
     }
 
-    /// The part of [`Self::stream_write`] that follows once `dest` is open and
-    /// large enough.
+    /// [`Self::write`] with the clusters of the image file at `image`, which
+    /// this is the manifest of.
+    pub fn write_from<F: Fn(usize, Option<bool>)>(
+        &self,
+        image: &Path,
+        dest: impl AsRef<Path>,
+        progress: F,
+    ) -> Result<()> {
+        self.write(|ranges| RangeReader::open(image, ranges), dest, progress)
+    }
+
+    /// The part of [`Self::write`] that follows once `dest` is open and large
+    /// enough.
     fn write_changed<R: Read, F: Fn(usize, Option<bool>)>(
-        primary_header: &PrimaryHeader,
-        protected_header: &ProtectedHeader,
-        digest_table: &DigestTable,
-        cluster_region: (u64, u64),
+        &self,
         fetch: impl FnOnce(Vec<Range<u64>>) -> Result<R>,
         dest: &mut File,
         progress: F,
     ) -> Result<()> {
+        let Self {
+            primary_header,
+            protected_header,
+            digest_table,
+            cluster_region,
+        } = self;
         let entries = &digest_table.digest_table;
 
         // A cluster ends where the next one starts
         let mut offsets: Vec<u64> = entries.iter().map(|e| e.cluster_offset).collect();
         offsets.sort_unstable();
         offsets.dedup();
-        let (region_start, region_end) = cluster_region;
+        let (region_start, region_end) = *cluster_region;
         if offsets.first().is_some_and(|&o| o < region_start)
             || offsets.last().is_some_and(|&o| o >= region_end)
         {
@@ -1405,37 +1408,20 @@ impl ImageHandle {
 
     /// Verify the image contents on disk by reading and hashing each block.
     ///
-    /// The progress callback receives `(cluster_index, verified)`:
-    /// - `None`       — cluster is now being read/hashed
-    /// - `Some(true)` — cluster hash matched
-    /// - `Some(false)`— cluster hash did not match (corruption detected)
+    /// The progress callback receives `(block_index, verified)`:
+    /// - `None`       — block is now being read/hashed
+    /// - `Some(true)` — block hash matched
+    /// - `Some(false)`— block hash did not match (corruption detected)
     pub fn verify<F: Fn(usize, Option<bool>)>(
         &self,
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let (Some(protected_header), Some(digest_table)) =
-            (&self.protected_header, &self.digest_table)
-        else {
-            bail!("Image not loaded");
-        };
-
-        Self::verify_with(protected_header, digest_table, dest, progress)
-    }
-
-    /// Like [`Self::verify`], but against headers obtained without the image
-    /// file itself (e.g. a manifest fetched from a registry).
-    pub fn verify_with<F: Fn(usize, Option<bool>)>(
-        protected_header: &ProtectedHeader,
-        digest_table: &DigestTable,
-        dest: impl AsRef<Path>,
-        progress: F,
-    ) -> Result<()> {
         let mut dest = std::fs::OpenOptions::new().read(true).open(dest)?;
 
-        let mut block = vec![0u8; protected_header.block_size as usize];
+        let mut block = vec![0u8; self.protected_header.block_size as usize];
 
-        for (i, entry) in digest_table.digest_table.iter().enumerate() {
+        for (i, entry) in self.digest_table.digest_table.iter().enumerate() {
             progress(i, None);
 
             dest.seek(SeekFrom::Start(entry.block_offset))?;
@@ -1448,57 +1434,6 @@ impl ImageHandle {
         }
 
         Ok(())
-    }
-
-    /// Convert a qcow image into a goldboot image.
-    ///
-    /// `name` and `tag` are validated and written into the image's
-    /// `PrimaryHeader`. They participate in the on-disk header bytes and
-    /// therefore in any later whole-file integrity checks, but are
-    /// deliberately not part of `content_id` — that is computed over the
-    /// cluster region only.
-    pub fn from_qcow<F: Fn(u64, u64)>(
-        config: ImageConfig,
-        source: &Qcow3,
-        dest: impl AsRef<Path>,
-        progress: F,
-    ) -> Result<()> {
-        info!(qcow = ?source, "Converting qcow image to goldboot image");
-
-        let cluster_size = source.header.cluster_size();
-        let mut writer = ImageWriter::create(
-            dest.as_ref(),
-            config,
-            source.header.size,
-            cluster_size as u32,
-            source.count_clusters()? as u32,
-        )?;
-        let mut source_file = File::open(&source.path)?;
-
-        // Write each allocated qcow cluster as a block of the image
-        let mut block_offset: u64 = 0;
-        for l1_entry in &source.l1_table {
-            let Some(l2_table) = l1_entry.read_l2(&mut source_file, source.header.cluster_bits)
-            else {
-                let skipped = cluster_size * source.header.l2_entries_per_cluster();
-                block_offset += skipped;
-                progress(skipped, source.header.size);
-                continue;
-            };
-            for l2_entry in l2_table {
-                if let Some(contents) = l2_entry.read_contents(
-                    &mut source_file,
-                    cluster_size,
-                    source.header.compression_type,
-                )? {
-                    writer.push(block_offset, contents)?;
-                }
-                block_offset += cluster_size;
-                progress(cluster_size, source.header.size);
-            }
-        }
-
-        writer.finish()
     }
 }
 
@@ -1826,9 +1761,9 @@ mod tests {
         build_synthetic_image(&img_path, &blocks, block_size, None, None)?;
         std::fs::write(&dest_path, vec![0xFFu8; 3 * block_size as usize])?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(None)?;
-        handle.write(&dest_path, |_, _| {})?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(None)?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
         Ok(())
@@ -1847,9 +1782,9 @@ mod tests {
 
         build_synthetic_image(&img_path, &blocks, block_size, Some("test"), None)?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("test".to_string()))?;
-        handle.write(&dest_path, |_, _| {})?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(Some("test".to_string()))?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         let mut actual = Vec::new();
         File::open(&dest_path)?.read_to_end(&mut actual)?;
@@ -1877,11 +1812,10 @@ mod tests {
         blocks.push(vec![6; 1000]);
         build_synthetic_image(&img_path, &blocks, 4096, Some("pw"), None)?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("pw".to_string()))?;
-        let (_, end) = handle.cluster_region_bounds()?;
-        let digest_table = handle.digest_table.as_ref().unwrap();
-        let offset = |block: usize| digest_table.digest_table[block].cluster_offset;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(Some("pw".to_string()))?;
+        let (_, end) = manifest.cluster_region;
+        let offset = |block: usize| manifest.digest_table.digest_table[block].cluster_offset;
 
         // Write over a disk whose given blocks differ from the image, and
         // return the ranges that were fetched and the blocks written
@@ -1895,11 +1829,7 @@ mod tests {
 
             let mut fetched = vec![];
             let written = std::cell::RefCell::new(vec![]);
-            ImageHandle::write_changed(
-                &handle.primary_header,
-                handle.protected_header.as_ref().unwrap(),
-                digest_table,
-                handle.cluster_region_bounds()?,
+            manifest.write_changed(
                 |ranges| {
                     fetched = ranges.clone();
                     RangeReader::open(&img_path, ranges)
@@ -1934,30 +1864,23 @@ mod tests {
         Ok(())
     }
 
-    /// stream_write must fail cleanly on a bogus oversized cluster size
-    /// (cap protects against allocation DoS from a malicious server), and on
+    /// write() must fail cleanly on a bogus oversized cluster size (the cap
+    /// protects against allocation DoS from a malicious server), and on
     /// clusters that aren't the ones in the digest table.
     #[test]
-    fn stream_write_rejects_bad_clusters() -> Result<()> {
+    fn write_rejects_bad_clusters() -> Result<()> {
         let dir = tempdir()?;
         let img_path = dir.path().join("image.gb");
         build_synthetic_image(&img_path, &[vec![0x33u8; 4096]], 4096, None, None)?;
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(None)?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(None)?;
 
         let dest_path = dir.path().join("disk.raw");
         let write = |stream: Vec<u8>| {
-            ImageHandle::stream_write(
-                &handle.primary_header,
-                handle.protected_header.as_ref().unwrap(),
-                handle.digest_table.as_ref().unwrap(),
-                handle.cluster_region_bounds().unwrap(),
-                |_| Ok(Cursor::new(stream)),
-                &dest_path,
-                |_, _| {},
-            )
-            .unwrap_err()
-            .to_string()
+            manifest
+                .write(|_| Ok(Cursor::new(stream)), &dest_path, |_, _| {})
+                .unwrap_err()
+                .to_string()
         };
 
         // A cluster that announces 1 GiB, way above the 4 * block_size cap
@@ -2060,16 +1983,16 @@ mod tests {
         ];
         build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("pw".to_string()))?;
-        let (start, end) = handle.cluster_region_bounds()?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(Some("pw".to_string()))?;
+        let (start, end) = manifest.cluster_region;
 
-        let recomputed = compute_content_id(&img_path, start, end)?;
+        let clusters = &std::fs::read(&img_path)?[start as usize..end as usize];
         assert_eq!(
-            recomputed, handle.primary_header.content_id,
+            handle.primary_header.content_id,
+            <[u8; 32]>::from(Sha256::digest(clusters)),
             "header.content_id must equal SHA256 over the cluster region"
         );
-        assert_ne!(recomputed, [0u8; 32], "content_id must not be all zeros");
         Ok(())
     }
 
@@ -2092,12 +2015,12 @@ mod tests {
 
         build_synthetic_image(&img_path, &blocks, block_size, Some("secret"), None)?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("secret".to_string()))?;
-        handle.write(&dest_path, |_, _| {})?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(Some("secret".to_string()))?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         let all_verified = std::cell::Cell::new(true);
-        handle.verify(&dest_path, |_, ok| {
+        manifest.verify(&dest_path, |_, ok| {
             if let Some(false) = ok {
                 all_verified.set(false);
             }
@@ -2123,13 +2046,13 @@ mod tests {
 
         build_synthetic_image(&img_path, &blocks, block_size, None, None)?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
+        let handle = ImageHandle::open(&img_path)?;
         assert!(
             handle.directory.is_some(),
             "unencrypted open loads directory"
         );
-        handle.load(None)?;
-        handle.write(&dest_path, |_, _| {})?;
+        let manifest = handle.load(None)?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         let mut actual = Vec::new();
         File::open(&dest_path)?.read_to_end(&mut actual)?;
@@ -2169,10 +2092,10 @@ mod tests {
             |_, _| {},
         )?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("pw".to_string()))?;
-        assert_eq!(handle.digest_table.as_ref().unwrap().digest_table.len(), 2);
-        handle.write(&dest_path, |_, _| {})?;
+        let handle = ImageHandle::open(&img_path)?;
+        let manifest = handle.load(Some("pw".to_string()))?;
+        assert_eq!(manifest.digest_table.digest_table.len(), 2);
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         assert_eq!(std::fs::read(&dest_path)?, expected);
         Ok(())
@@ -2236,13 +2159,13 @@ mod tests {
             Some(&png),
         )?;
 
-        let mut handle = ImageHandle::open(&img_path)?;
+        let handle = ImageHandle::open(&img_path)?;
         assert!(handle.primary_header.screenshot_region().is_some());
         assert_eq!(handle.read_screenshot()?, Some(png));
         assert_eq!(handle.read_netboot()?, Some(assets));
 
-        handle.load(None)?;
-        handle.write(&dest_path, |_, _| {})?;
+        let manifest = handle.load(None)?;
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
         assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
 
         // Absent for images built without one, and for encrypted images

@@ -73,12 +73,7 @@ pub async fn manifest(
 ) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
     let blob_bytes = blocking(move || {
-        let mut handle = ImageHandle::open(existing_image(&storage, &name, &tag)?)?;
-        if handle.directory.is_none() {
-            handle.load(None).map_err(|_| {
-                anyhow::anyhow!("encrypted images are not yet supported by the registry")
-            })?;
-        }
+        let handle = ImageHandle::open(existing_image(&storage, &name, &tag)?)?;
         Ok(handle.read_manifest_blob()?.write_to())
     })
     .await?;
@@ -136,11 +131,7 @@ pub async fn clusters(
     let storage = storage.0.clone();
     let (path, start, end) = blocking(move || {
         let path = existing_image(&storage, &name, &tag)?;
-        let mut handle = ImageHandle::open(&path)?;
-        if handle.directory.is_none() {
-            handle.load(None).ok();
-        }
-        let (start, end) = handle.cluster_region_bounds()?;
+        let (start, end) = ImageHandle::open(&path)?.cluster_region_bounds()?;
         Ok((path, start, end))
     })
     .await?;

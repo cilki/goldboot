@@ -23,7 +23,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use goldboot::gpt::{PartitionEntry, read_gpt};
 use goldboot_image::{
-    HeaderEncryptionType, ImageHandle,
+    HeaderEncryptionType, ImageHandle, Manifest,
     qcow::{Qcow3, qemu_img},
 };
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ use uuid::Uuid;
 /// A new image's disk, laid out like the previous image's.
 pub struct Reorganized {
     pub disk: Qcow3,
-    previous: ImageHandle,
+    previous: Manifest,
     /// Holds the disk
     _dir: tempfile::TempDir,
 }
@@ -52,8 +52,7 @@ impl Reorganized {
     /// Log how much of the image at `path`, made from this disk, is the same
     /// as in the previous image.
     pub fn log_unchanged(&self, path: &Path) -> Result<()> {
-        let mut image = ImageHandle::open(path)?;
-        image.load(None)?;
+        let image = ImageHandle::open(path)?.load(None)?;
         let (unchanged, total) = unchanged_blocks(&image, &self.previous);
         info!(
             previous = %self.previous.primary_header.tag_str(),
@@ -66,14 +65,13 @@ impl Reorganized {
 /// How many blocks of an image are in the same place in another one, and how
 /// many it has. Free space that was wiped doesn't count: images have blocks of
 /// zeros for it, which would make any two look alike.
-fn unchanged_blocks(image: &ImageHandle, other: &ImageHandle) -> (usize, usize) {
-    let blocks = |image: &ImageHandle| -> HashMap<u64, [u8; 32]> {
-        let block_size = image.protected_header.as_ref().map_or(0, |h| h.block_size);
+fn unchanged_blocks(image: &Manifest, other: &Manifest) -> (usize, usize) {
+    let blocks = |image: &Manifest| -> HashMap<u64, [u8; 32]> {
+        let block_size = image.protected_header.block_size;
         let zeros: [u8; 32] = Sha256::digest(vec![0u8; block_size as usize]).into();
-        image
-            .digest_table
+        let entries = &image.digest_table.digest_table;
+        entries
             .iter()
-            .flat_map(|t| &t.digest_table)
             .filter(|entry| entry.digest != zeros)
             .map(|entry| (entry.block_offset, entry.digest))
             .collect()
@@ -90,7 +88,7 @@ fn unchanged_blocks(image: &ImageHandle, other: &ImageHandle) -> (usize, usize) 
 /// two have no filesystem in common that can be.
 pub fn reorganize(
     disk: &Qcow3,
-    mut previous: ImageHandle,
+    previous: ImageHandle,
     work_dir: &Path,
     session: &BuildSession,
 ) -> Result<Option<Reorganized>> {
@@ -109,9 +107,9 @@ pub fn reorganize(
     std::fs::create_dir_all(&parent)?;
     let dir = tempfile::tempdir_in(&parent)?;
     let old_disk = dir.path().join("old.raw");
-    previous.load(None)?;
-    previous
-        .write(&old_disk, |_, _| {})
+    let manifest = previous.load(None)?;
+    manifest
+        .write_from(&previous.path, &old_disk, |_, _| {})
         .context("failed to expand the previous image")?;
 
     let old_partitions = ext4_partitions(&mut File::open(&old_disk)?)?;
@@ -141,7 +139,7 @@ pub fn reorganize(
     std::fs::remove_file(&new_disk)?;
     Ok(Some(Reorganized {
         disk: Qcow3::open(&result)?,
-        previous,
+        previous: manifest,
         _dir: dir,
     }))
 }
@@ -345,12 +343,10 @@ mod tests {
     #[test]
     fn unchanged_blocks_are_counted_by_place_and_content() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let image = |name: &str, blocks: &[Vec<u8>]| -> Result<ImageHandle> {
+        let image = |name: &str, blocks: &[Vec<u8>]| -> Result<Manifest> {
             let path = dir.path().join(name);
             build_synthetic_image(&path, blocks, 4096, None, None)?;
-            let mut image = ImageHandle::open(&path)?;
-            image.load(None)?;
-            Ok(image)
+            ImageHandle::open(&path)?.load(None)
         };
         let block = |byte| vec![byte; 4096];
         let old = image("old.gb", &[block(1), block(2), block(3), block(0)])?;

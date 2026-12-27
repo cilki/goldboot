@@ -27,21 +27,20 @@ pub fn upload_bar(len: u64) -> indicatif::ProgressBar {
 /// cluster.
 #[derive(Clone, Copy)]
 pub enum ClusterPass {
-    /// `ImageHandle::write`: `None` when a dirty cluster is found,
+    /// `Manifest::write`: `None` when a dirty cluster is found,
     /// `Some(true)` once it is written, `Some(false)` for a clean cluster
     Write,
-    /// `ImageHandle::verify_with`: `None` when a cluster is read,
+    /// `Manifest::verify`: `None` when a cluster is read,
     /// `Some(matched)` once it is hashed
     Verify,
 }
 
-/// A progress callback for a pass over `total_clusters` clusters of
-/// `block_size` bytes. It keeps one status line redrawn in place on a
-/// terminal, and logs it every 30 seconds otherwise.
+/// A progress callback for a pass over an image of the given
+/// [`goldboot_image::Manifest::geometry`]. It keeps one status line redrawn in
+/// place on a terminal, and logs it every 30 seconds otherwise.
 pub fn cluster_progress(
     pass: ClusterPass,
-    total_clusters: usize,
-    block_size: u64,
+    (total_clusters, block_size): (usize, u64),
 ) -> impl Fn(usize, Option<bool>) {
     /// Window of the rolling speed
     const WINDOW: Duration = Duration::from_secs(1);

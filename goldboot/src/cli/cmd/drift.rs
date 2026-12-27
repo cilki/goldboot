@@ -1,39 +1,20 @@
 use crate::cli::progress::{ClusterPass, cluster_progress};
 use anyhow::{Context, Result, bail};
-use goldboot_image::ImageHandle;
 use std::{path::Path, process::ExitCode};
 
 pub fn run(image: &str, device: &str, registry: &super::RegistryArgs) -> Result<ExitCode> {
-    // Verification only needs the image's headers and digest table, so an
-    // image on the registry is checked without downloading it.
-    let headers = if Path::new(image).is_file() {
-        ImageHandle::open(image).and_then(|mut h| {
-            h.load(None)?;
-            match (h.protected_header, h.digest_table) {
-                (Some(protected), Some(digest)) => Ok((protected, digest)),
-                _ => bail!("image not loaded"),
-            }
-        })
-    } else {
-        super::registry::RemoteImage::resolve(image, registry).and_then(|remote| {
-            let manifest = remote.client.fetch_manifest(&remote.name, &remote.tag)?;
-            Ok((manifest.protected_header, manifest.digest_table))
-        })
-    };
-    let (protected_header, digest_table) =
-        headers.with_context(|| format!("Failed to open image '{image}'"))?;
+    // Verification only needs the image's manifest, so an image on the
+    // registry is checked without downloading it.
+    let (manifest, _) = super::registry::open_manifest(image, registry)?;
 
     let device_path = Path::new(device);
     if !device_path.exists() {
         bail!("Device '{device}' does not exist");
     }
 
-    let progress = cluster_progress(
-        ClusterPass::Verify,
-        digest_table.digest_table.len(),
-        protected_header.block_size as u64,
-    );
-    ImageHandle::verify_with(&protected_header, &digest_table, device_path, progress)
+    let progress = cluster_progress(ClusterPass::Verify, manifest.geometry());
+    manifest
+        .verify(device_path, progress)
         .context("Verification failed")?;
     Ok(ExitCode::SUCCESS)
 }

@@ -201,8 +201,8 @@ impl BaseCache {
         self.dir.join(name).join(format!("{tag}-{content_id}.raw"))
     }
 
-    /// Claim the disk of the given (loaded) image, expanding it first if it
-    /// isn't cached yet. `progress` receives the percentage written.
+    /// Claim the disk of the given image, expanding it first if it isn't
+    /// cached yet. `progress` receives the percentage written.
     fn acquire(
         &self,
         image: &ImageHandle,
@@ -237,14 +237,10 @@ impl BaseCache {
                     .parent()
                     .expect("cached disks are in a directory"),
             )?;
-            let total = image
-                .digest_table
-                .as_ref()
-                .map(|t| t.digest_table.len())
-                .unwrap_or(0)
-                .max(1);
+            let manifest = image.load(None)?;
+            let (total, _) = manifest.geometry();
             let last = Cell::new(None);
-            image.write(&partial, |cluster, written| {
+            manifest.write_from(&image.path, &partial, |cluster, written| {
                 if written.is_some() {
                     let percent = ((cluster + 1) * 100 / total).min(100) as u8;
                     if last.replace(Some(percent)) != Some(percent) {
@@ -453,8 +449,7 @@ impl VmManager {
     }
 
     fn boot(&self, vm: &TestVm, image_path: &Path, firmware: &Firmware, dir: &Path) -> Result<()> {
-        let mut image = ImageHandle::open(image_path)?;
-        image.load(None)?;
+        let image = ImageHandle::open(image_path)?;
         let arch = image.primary_header.arch;
 
         // The same hardware the image was built on, so it boots the same way
@@ -568,8 +563,7 @@ mod tests {
         let image_path = data_dir.path().join("img/v1.gb");
         build_synthetic_image(&image_path, &blocks, 4096, None, None).unwrap();
 
-        let mut image = ImageHandle::open(&image_path).unwrap();
-        image.load(None).unwrap();
+        let image = ImageHandle::open(&image_path).unwrap();
         let progress = Mutex::new(Vec::new());
         let lease = manager
             .bases

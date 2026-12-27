@@ -594,11 +594,7 @@ impl Client {
         dest: &std::path::Path,
         progress: F,
     ) -> Result<()> {
-        ImageHandle::stream_write(
-            &manifest.primary_header,
-            &manifest.protected_header,
-            &manifest.digest_table,
-            manifest.cluster_region,
+        manifest.write(
             |ranges| self.stream_clusters(name, tag, ranges),
             dest,
             progress,
