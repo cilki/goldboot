@@ -169,7 +169,9 @@ A machine boots in two steps:
    initrd for this, and took the kernel and its command line from the installed
    system.
 2. The initrd connects to the image's disk on the registry over NVMe/TCP and
-   mounts the root filesystem from it.
+   mounts the root filesystem from it. On a machine with several network
+   interfaces, the one it booted from gets the name that the image's network
+   configuration is for (e.g. `eth0`).
 
 The disk is read-only and shared by all machines that boot the image. What a
 machine writes stays in its memory and is gone when it reboots, so machines need

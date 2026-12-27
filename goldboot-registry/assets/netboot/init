@@ -8,9 +8,11 @@
 #   goldboot.root=<ip>:<port>/<content ID>   the image's disk, over NVMe/TCP
 #   goldboot.mac=<aa-bb-cc-dd-ee-ff>         the network interface that booted
 #
-# The build fills in where the root filesystem is on that disk.
+# The build fills in where the root filesystem is on that disk, and the network
+# interface that the image's configuration is for.
 PARTITION=@PARTITION@
 FSTYPE=@FSTYPE@
+INTERFACE=@INTERFACE@
 
 /bin/busybox mkdir -p /proc /sys /dev /run /tmp /etc /bin /sbin /usr/bin /usr/sbin \
 	/lower /upper /newroot
@@ -66,6 +68,21 @@ while :; do
 	[ $tries -lt 60 ] || fail "There's no network interface $mac, or the initrd has no driver for it"
 	sleep 0.5
 done
+
+# The system only configures the interface that its build VM had. On a machine
+# with several, the one that booted has to get that name, or nothing would renew
+# its address or use the DNS servers that come with it.
+if [ "$interface" != "$INTERFACE" ]; then
+	log "Renaming $interface to $INTERFACE"
+	if [ -e "/sys/class/net/$INTERFACE" ]; then
+		ip link set "$INTERFACE" name goldboot0
+	fi
+	ip link set "$interface" name "$INTERFACE" || fail "Couldn't rename $interface"
+	if [ -e /sys/class/net/goldboot0 ]; then
+		ip link set goldboot0 name "$interface"
+	fi
+	interface=$INTERFACE
+fi
 
 modprobe -q af_packet
 ip link set lo up

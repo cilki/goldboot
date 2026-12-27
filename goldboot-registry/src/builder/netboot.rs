@@ -13,8 +13,8 @@ use super::{qemu::GuestConnection, ssh::SshConnection};
 /// kernel modules it loads.
 const INIT: &str = include_str!("../../assets/netboot/init");
 
-/// Find the root filesystem of the system `ssh` is connected to, and return
-/// the init that mounts it when netbooting.
+/// Find the root filesystem and network interface of the system `ssh` is
+/// connected to, and return the init that sets them up when netbooting.
 pub fn init(ssh: &mut SshConnection) -> Result<String> {
     let root = ssh.exec_capture(r#"awk '$2=="/"{print $1, $3}' /proc/mounts | tail -n1"#)?;
     let (device, fstype) = root
@@ -24,16 +24,22 @@ pub fn init(ssh: &mut SshConnection) -> Result<String> {
     let partition = ssh.exec_capture(&format!(
         "cat /sys/class/block/$(basename $(readlink -f {device}))/partition"
     ))?;
-    render_init(partition.trim(), fstype)
+    // The interface that has the default route
+    let interface = ssh.exec_capture(r#"awk '$2=="00000000"{print $1; exit}' /proc/net/route"#)?;
+    render_init(partition.trim(), fstype, interface.trim())
 }
 
-fn render_init(partition: &str, fstype: &str) -> Result<String> {
+fn render_init(partition: &str, fstype: &str, interface: &str) -> Result<String> {
     if partition.parse::<u32>().is_err() {
         bail!("netboot: the root filesystem isn't on a partition");
     }
+    if interface.is_empty() {
+        bail!("netboot: the build VM has no default route");
+    }
     Ok(INIT
         .replace("@PARTITION@", partition)
-        .replace("@FSTYPE@", fstype))
+        .replace("@FSTYPE@", fstype)
+        .replace("@INTERFACE@", interface))
 }
 
 /// Collect the netboot payload from the installed system. Must run while
@@ -104,12 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn init_knows_the_root_partition() -> Result<()> {
-        let init = render_init("3", "ext4")?;
-        assert!(init.contains("\nPARTITION=3\nFSTYPE=ext4\n"));
+    fn init_knows_the_root_partition_and_interface() -> Result<()> {
+        let init = render_init("3", "ext4", "eth0")?;
+        assert!(init.contains("\nPARTITION=3\nFSTYPE=ext4\nINTERFACE=eth0\n"));
         assert!(!init.contains("=@"));
         // Not on a partition
-        assert!(render_init("", "ext4").is_err());
+        assert!(render_init("", "ext4", "eth0").is_err());
+        // Not on a network
+        assert!(render_init("3", "ext4", "").is_err());
         Ok(())
     }
 }
