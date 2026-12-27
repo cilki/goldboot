@@ -5,11 +5,13 @@ use anyhow::Result;
 use goldboot::registry::protocol::{ImageListResponse, PxeResponse};
 use goldboot_image::{NetbootAssets, mac::MacAddress, test_support::build_synthetic_image};
 use goldboot_registry::{
-    pxe::{PxeError, PxeState, RootAddress, nvme},
+    pxe::{
+        PxeError, PxeState, RootAddress, nvme,
+        uki::{UkiSections, assemble_uki},
+    },
     storage::Storage,
 };
-use object::read::pe::PeFile64;
-use object::{Object, ObjectSection};
+use object::{Object, ObjectSection, pe, pod, read::pe::PeFile64};
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, TcpStream},
@@ -18,49 +20,37 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
-    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
+/// Minimal PE32+ stub, mirroring a real sd-stub's shape: one `.text` section,
+/// and `size_of_headers` bytes of headers, padded if that's more than needed.
+fn synthetic_stub(size_of_headers: u32) -> Vec<u8> {
+    let mut stub = vec![0; size_of_headers as usize];
+    let (dos, rest) = pod::from_bytes_mut::<pe::ImageDosHeader>(&mut stub).unwrap();
+    dos.e_magic = pe::IMAGE_DOS_SIGNATURE.into();
+    dos.e_lfanew = (size_of::<pe::ImageDosHeader>() as u32).into();
 
-fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
+    let (nt, rest) = pod::from_bytes_mut::<pe::ImageNtHeaders64>(rest).unwrap();
+    nt.signature = pe::IMAGE_NT_SIGNATURE.into();
+    nt.file_header.machine = pe::IMAGE_FILE_MACHINE_AMD64.into();
+    nt.file_header.number_of_sections = 1.into();
+    let directories = 16 * size_of::<pe::ImageDataDirectory>();
+    nt.file_header.size_of_optional_header =
+        ((size_of::<pe::ImageOptionalHeader64>() + directories) as u16).into();
+    nt.optional_header.magic = pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC.into();
+    nt.optional_header.section_alignment = 0x1000.into();
+    nt.optional_header.file_alignment = 0x200.into();
+    nt.optional_header.size_of_image = 0x2000.into();
+    nt.optional_header.size_of_headers = size_of_headers.into();
+    nt.optional_header.number_of_rva_and_sizes = 16.into();
 
-/// Minimal PE32+ stub with padded headers, mirroring a real sd-stub's
-/// shape. (Duplicated from the uki module's unit tests — integration
-/// tests can't reach `#[cfg(test)]` items.)
-fn synthetic_stub() -> Vec<u8> {
-    let size_of_headers = 0x400u32;
-    let e_lfanew = 0x40u32;
-    let coff = e_lfanew as usize + 4;
-    let optional = coff + 20;
-    let optional_size = 240u16;
-    let section_table = optional + optional_size as usize;
+    let (text, _) =
+        pod::from_bytes_mut::<pe::ImageSectionHeader>(&mut rest[directories..]).unwrap();
+    text.name = *b".text\0\0\0";
+    text.virtual_size = 0x10.into();
+    text.virtual_address = 0x1000.into();
+    text.size_of_raw_data = 0x200.into();
+    text.pointer_to_raw_data = size_of_headers.into();
 
-    let mut stub = vec![0u8; size_of_headers as usize];
-    stub[0] = b'M';
-    stub[1] = b'Z';
-    write_u32(&mut stub, 0x3c, e_lfanew);
-    stub[e_lfanew as usize..e_lfanew as usize + 4].copy_from_slice(b"PE\0\0");
-    write_u16(&mut stub, coff, 0x8664);
-    write_u16(&mut stub, coff + 2, 1);
-    write_u16(&mut stub, coff + 16, optional_size);
-    write_u16(&mut stub, coff + 18, 0x0022);
-    write_u16(&mut stub, optional, 0x20b);
-    write_u32(&mut stub, optional + 16, 0x1000);
-    write_u32(&mut stub, optional + 32, 0x1000);
-    write_u32(&mut stub, optional + 36, 0x200);
-    write_u32(&mut stub, optional + 56, 0x2000);
-    write_u32(&mut stub, optional + 60, size_of_headers);
-    write_u16(&mut stub, optional + 68, 10);
-    write_u32(&mut stub, optional + 108, 16);
-    stub[section_table..section_table + 5].copy_from_slice(b".text");
-    write_u32(&mut stub, section_table + 8, 0x10);
-    write_u32(&mut stub, section_table + 12, 0x1000);
-    write_u32(&mut stub, section_table + 16, 0x200);
-    write_u32(&mut stub, section_table + 20, size_of_headers);
-    write_u32(&mut stub, section_table + 36, 0x6000_0020);
-    stub.extend_from_slice(&[0xCCu8; 0x200]);
+    stub.extend([0xCC; 0x200]);
     stub
 }
 
@@ -83,7 +73,7 @@ fn setup(netboot: Option<&NetbootAssets>) -> Result<(TempDir, Arc<PxeState>)> {
     build_synthetic_image(&image_dir.join("v1.gb"), &blocks, 4096, None, netboot)?;
 
     let stub_path = dir.path().join("stub.efi");
-    std::fs::write(&stub_path, synthetic_stub())?;
+    std::fs::write(&stub_path, synthetic_stub(0x400))?;
 
     let storage = Arc::new(Storage::new(dir.path())?);
     let state = Arc::new(PxeState::new(
@@ -130,6 +120,42 @@ fn uki_for_mac_assembles_from_netboot_section() -> Result<()> {
     let osrel = String::from_utf8(section_data(&pe, ".osrel"))?;
     assert!(osrel.contains("img"), "osrel should mention image name: {osrel}");
     Ok(())
+}
+
+const SECTIONS: UkiSections = UkiSections {
+    osrel: b"NAME=test\n",
+    cmdline: b"root=UUID=42 rw",
+    initrd: &[0xAB; 5000],
+    linux: &[0xCD; 9000],
+};
+
+/// Sections have ascending, non-overlapping virtual addresses and SizeOfImage
+/// covers the last one.
+#[test]
+fn uki_sections_are_laid_out_in_order() -> Result<()> {
+    let uki = assemble_uki(&synthetic_stub(0x400), &SECTIONS)?;
+    let pe = PeFile64::parse(uki.as_slice())?;
+    assert_eq!(pe.sections().count(), 5);
+    let mut prev_end = 0;
+    for section in pe.sections() {
+        let addr = section.address() - pe.relative_address_base();
+        assert!(addr >= prev_end, "overlapping section VAs");
+        assert_eq!(addr % 0x1000, 0);
+        prev_end = addr + section.size();
+    }
+    let size_of_image = u32::from(pe.nt_headers().optional_header.size_of_image);
+    assert_eq!(u64::from(size_of_image), prev_end.next_multiple_of(0x1000));
+    Ok(())
+}
+
+#[test]
+fn unusable_stubs_are_rejected() {
+    // Headers that end right after the section table, with no room for more
+    let err = assemble_uki(&synthetic_stub(0x40 + 4 + 20 + 240 + 40), &SECTIONS).unwrap_err();
+    assert!(err.to_string().contains("no room"), "unexpected error: {err}");
+
+    assert!(assemble_uki(&[0; 128], &SECTIONS).is_err());
+    assert!(assemble_uki(b"MZ", &SECTIONS).is_err());
 }
 
 #[test]
@@ -269,18 +295,7 @@ fn root_disk_is_served_over_nvme_tcp() -> Result<()> {
 #[test]
 fn http_pxe_api_end_to_end() -> Result<()> {
     let assets = sample_assets();
-    let dir = TempDir::new()?;
-    let image_dir = dir.path().join("img");
-    std::fs::create_dir_all(&image_dir)?;
-    build_synthetic_image(
-        &image_dir.join("v1.gb"),
-        &[vec![0x42u8; 4096]],
-        4096,
-        None,
-        Some(&assets),
-    )?;
-    let stub_path = dir.path().join("stub.efi");
-    std::fs::write(&stub_path, synthetic_stub())?;
+    let (dir, _state) = setup(Some(&assets))?;
 
     let http_port = portpicker::pick_unused_port().expect("free tcp port");
     let tftp_port = portpicker::pick_unused_port().expect("free udp port");
@@ -295,7 +310,7 @@ fn http_pxe_api_end_to_end() -> Result<()> {
         tftp_bind: format!("127.0.0.1:{tftp_port}"),
         nvme_bind: "127.0.0.1:0".parse()?,
         nvme_address: None,
-        pxe_stub: vec![stub_path.to_string_lossy().into_owned()],
+        pxe_stub: vec![dir.path().join("stub.efi").to_string_lossy().into_owned()],
     };
 
     let rt = tokio::runtime::Runtime::new()?;

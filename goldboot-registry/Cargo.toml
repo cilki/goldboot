@@ -28,6 +28,7 @@ goldboot-macros = { path = "../goldboot-macros", version = "0.0.3" }
 hex = { workspace = true }
 inventory = "0.3"
 libc = "0.2"
+object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 ocrs = "0.14.0"
 png = "0.18.1"
 quick-xml = { version = "0.42.0", features = ["serialize"] }
@@ -71,6 +72,5 @@ walkdir = "2"
 
 [dev-dependencies]
 goldboot-image = { path = "../goldboot-image", version = "0.0.5", features = ["test-fixtures"] }
-object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 portpicker = "0.1"
 reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
