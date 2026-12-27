@@ -709,95 +709,66 @@ fn decode_cluster(
     Ok(data)
 }
 
-/// GBMF manifest magic. The server's `/manifest` endpoint returns a small
-/// binary blob in this format so a streaming client can parse the four
-/// metadata sections (primary header, protected header, directory, digest
-/// table) without seeking into the much larger cluster region.
-pub const MANIFEST_MAGIC: &[u8; 4] = b"GBMF";
-pub const MANIFEST_VERSION: u8 = 1;
-pub const MANIFEST_FLAG_HEADERS_ENCRYPTED: u8 = 0x01;
-
-/// Size cap for the four metadata sections in a manifest blob.
-const MANIFEST_SECTION_CAP: usize = 32 * 1024 * 1024;
 /// Size cap for the netboot section (carries a compressed kernel + initrd).
 const NETBOOT_SECTION_CAP: usize = 1024 * 1024 * 1024;
 /// Size cap for the screenshot section.
 const SCREENSHOT_SECTION_CAP: usize = 32 * 1024 * 1024;
 
-/// Parsed manifest in raw byte form: each section is the bytes as they
-/// appear on disk (encrypted if the source `.gb` is encrypted). Decrypted
-/// metadata is obtained via [`parse_manifest`].
+/// What the registry's `/manifest` endpoint returns, so a streaming client can
+/// parse the four metadata sections without seeking into the much larger
+/// cluster region. Each section is the bytes as they appear on disk (encrypted
+/// if the source `.gb` is encrypted); [`parse_manifest`] decodes them.
+#[binrw]
+#[derive(Debug, Eq, PartialEq)]
+#[brw(magic = b"GBMF", big)]
 pub struct ManifestBlob {
-    pub headers_encrypted: bool,
+    /// Format version, followed by reserved bytes
+    #[br(temp, assert(version == 1, "unsupported manifest version: {version}"))]
+    #[bw(calc = 1)]
+    #[brw(pad_after = 3)]
+    version: u8,
+
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(primary_bytes.len()))]
+    primary_size: u32,
+
+    #[br(count = primary_size)]
     pub primary_bytes: Vec<u8>,
+
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(protected_bytes.len()))]
+    protected_size: u32,
+
+    #[br(count = protected_size)]
     pub protected_bytes: Vec<u8>,
+
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(directory_bytes.len()))]
+    directory_size: u32,
+
+    #[br(count = directory_size)]
     pub directory_bytes: Vec<u8>,
+
+    #[br(temp)]
+    #[bw(try_calc = u32::try_from(digest_table_bytes.len()))]
+    digest_table_size: u32,
+
+    #[br(count = digest_table_size)]
     pub digest_table_bytes: Vec<u8>,
 }
 
 impl ManifestBlob {
-    /// Read a manifest blob from a server response or in-memory buffer.
-    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != MANIFEST_MAGIC {
-            bail!("invalid manifest magic: {:?}", magic);
-        }
-        let mut hdr = [0u8; 4];
-        reader.read_exact(&mut hdr)?;
-        if hdr[0] != MANIFEST_VERSION {
-            bail!("unsupported manifest version: {}", hdr[0]);
-        }
-        let headers_encrypted = hdr[1] & MANIFEST_FLAG_HEADERS_ENCRYPTED != 0;
-
-        let primary_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
-        let protected_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
-        let directory_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
-        let digest_table_bytes = read_length_prefixed(reader, MANIFEST_SECTION_CAP)?;
-        Ok(Self {
-            headers_encrypted,
-            primary_bytes,
-            protected_bytes,
-            directory_bytes,
-            digest_table_bytes,
-        })
+    /// Parse a manifest blob, e.g. from a registry's response.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Ok(Cursor::new(bytes).read_be()?)
     }
 
     /// Serialise the manifest blob to bytes.
-    pub fn write_to(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(MANIFEST_MAGIC);
-        out.push(MANIFEST_VERSION);
-        out.push(if self.headers_encrypted {
-            MANIFEST_FLAG_HEADERS_ENCRYPTED
-        } else {
-            0
-        });
-        out.extend_from_slice(&[0u8; 2]); // reserved
-        write_length_prefixed(&mut out, &self.primary_bytes);
-        write_length_prefixed(&mut out, &self.protected_bytes);
-        write_length_prefixed(&mut out, &self.directory_bytes);
-        write_length_prefixed(&mut out, &self.digest_table_bytes);
-        out
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Cursor::new(Vec::new());
+        self.write(&mut out)?;
+        Ok(out.into_inner())
     }
-}
-
-fn read_length_prefixed<R: Read>(reader: &mut R, cap: usize) -> Result<Vec<u8>> {
-    let mut len_bytes = [0u8; 4];
-    reader.read_exact(&mut len_bytes)?;
-    let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > cap {
-        bail!("manifest section length {} exceeds {} byte cap", len, cap);
-    }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-fn write_length_prefixed(out: &mut Vec<u8>, data: &[u8]) {
-    let len = data.len() as u32;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(data);
 }
 
 /// Parse a big-endian metadata section (directory, protected header, digest
@@ -1186,10 +1157,6 @@ impl ImageHandle {
         )?;
 
         Ok(ManifestBlob {
-            headers_encrypted: matches!(
-                self.primary_header.encryption_type,
-                HeaderEncryptionType::Aes256
-            ),
             primary_bytes,
             protected_bytes,
             directory_bytes,
@@ -2149,6 +2116,29 @@ mod tests {
     #[test]
     fn image_ref_parse_scheme_without_host_rejected() {
         assert!(ImageRef::parse("https://archlinux").is_err());
+    }
+
+    /// Clients and registries of different versions exchange manifests, so
+    /// their layout can't change.
+    #[test]
+    fn manifest_blob_layout() -> Result<()> {
+        let blob = ManifestBlob {
+            primary_bytes: b"primary".to_vec(),
+            protected_bytes: b"protected".to_vec(),
+            directory_bytes: vec![],
+            digest_table_bytes: b"digests".to_vec(),
+        };
+        let bytes = b"GBMF\x01\0\0\0\
+            \0\0\0\x07primary\0\0\0\x09protected\0\0\0\0\0\0\0\x07digests";
+        assert_eq!(blob.to_bytes()?, bytes);
+        assert_eq!(ManifestBlob::from_bytes(bytes)?, blob);
+
+        // Cut short, of another version, and not a manifest at all
+        assert!(ManifestBlob::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let error = ManifestBlob::from_bytes(b"GBMF\x02\0\0\0").unwrap_err();
+        assert!(error.to_string().contains("version: 2"), "{error}");
+        assert!(ManifestBlob::from_bytes(b"<html></html>").is_err());
+        Ok(())
     }
 
     /// `PrimaryHeader.content_id` (populated during build) must match the

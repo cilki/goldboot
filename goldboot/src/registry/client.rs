@@ -229,12 +229,7 @@ impl Client {
                 warn!("unexpected manifest Content-Type: {:?}", ct);
             }
         }
-        let blob = ManifestBlob::read_from(&mut resp.bytes()?.as_ref())?;
-        if blob.headers_encrypted {
-            bail!(
-                "registry served an encrypted image — pass the password via your local pull flow"
-            );
-        }
+        let blob = ManifestBlob::from_bytes(&resp.bytes()?).context("invalid manifest")?;
         parse_manifest(&blob, None)
     }
 

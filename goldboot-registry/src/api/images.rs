@@ -83,7 +83,7 @@ pub async fn manifest(
     let storage = storage.0.clone();
     let blob_bytes = blocking(move || {
         let handle = ImageHandle::open(existing_image(&storage, &name, &tag)?)?;
-        Ok(handle.read_manifest_blob()?.write_to())
+        Ok(handle.read_manifest_blob()?.to_bytes()?)
     })
     .await?;
 
