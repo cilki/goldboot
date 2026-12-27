@@ -32,6 +32,7 @@ pub mod options;
 pub mod os;
 pub mod ovmf;
 pub mod ports;
+pub mod preseed;
 pub mod prompt;
 pub mod qemu;
 pub mod reorganize;

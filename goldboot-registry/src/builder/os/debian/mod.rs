@@ -1,4 +1,3 @@
-use crate::builder::options::vm::{Cpus, Memory};
 use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
@@ -6,18 +5,22 @@ use smart_default::SmartDefault;
 use strum::Display;
 use validator::Validate;
 
-use crate::{
-    builder::{
-        Builder,
-        http::HttpServer,
-        options::{
-            arch::Arch, hostname::Hostname, image_name::ImageName, iso::Iso, locale::Locale,
-            minimum_size::MinimumSize, ntp::Ntp, packages::Packages, timezone::Timezone,
-            unix_users::UnixUsers,
-        },
-        qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+use crate::builder::{
+    Builder,
+    options::{
+        arch::Arch,
+        hostname::Hostname,
+        image_name::ImageName,
+        iso::Iso,
+        locale::Locale,
+        minimum_size::MinimumSize,
+        ntp::Ntp,
+        packages::Packages,
+        timezone::Timezone,
+        unix_users::UnixUsers,
+        vm::{Cpus, Memory},
     },
-    input, key, screenshot, wait_text_ocr, wait_text_serial,
+    preseed::PreseedInstall,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -83,9 +86,10 @@ fn default_iso() -> Iso {
     }
 }
 
-/// What the installer writes to the serial console once it's done, right
-/// before it reboots into the installed system.
-const INSTALL_DONE: &str = "goldboot: debian installed";
+/// Where the packages come from
+const MIRROR: &str = "\
+d-i mirror/http/hostname string http.us.debian.org
+d-i mirror/http/directory string /debian";
 
 impl Debian {
     /// The install media: the configured ISO, or else the netinst ISO of the
@@ -102,178 +106,27 @@ impl Debian {
         }
     }
 
-    /// The preseed answering the installer's questions. `public_key` is
-    /// authorized for root, so the build can reach the installed system over
-    /// SSH.
-    fn generate_preseed(&self, public_key: &str) -> String {
-        let extra_packages = {
-            let mut pkgs = vec!["openssh-server".to_string()];
-            // The installer leaves it out when root has a password
-            if self.users.others().any(|user| user.sudo) {
-                pkgs.push("sudo".to_string());
-            }
-            if let Some(packages) = &self.packages {
-                pkgs.extend(packages.0.iter().cloned());
-            }
-            pkgs.join(" ")
-        };
-
-        let late_command = self.generate_late_command(public_key);
-
-        format!(
-            r#"#_preseed_V1
-### Localization
-d-i debian-installer/locale string {language}.{encoding}
-d-i keyboard-configuration/xkb-keymap select {keyboard}
-
-### Network configuration
-d-i netcfg/choose_interface select auto
-d-i netcfg/get_hostname string {hostname}
-d-i netcfg/get_domain string
-d-i netcfg/wireless_wep string
-
-### Mirror settings
-d-i mirror/country string manual
-d-i mirror/http/hostname string http.us.debian.org
-d-i mirror/http/directory string /debian
-d-i mirror/http/proxy string
-
-### Account setup
-d-i passwd/root-login boolean true
-d-i passwd/make-user boolean false
-# A placeholder: the users' passwords are set over SSH, because the installer
-# leaves a copy of its answers in the image
-d-i passwd/root-password password goldboot
-d-i passwd/root-password-again password goldboot
-d-i passwd/auto-login boolean true
-
-### Clock and time zone setup
-d-i clock-setup/utc boolean true
-d-i time/zone string {timezone}
-d-i clock-setup/ntp boolean {ntp}
-
-### Partitioning
-d-i partman-auto/disk string /dev/vda
-d-i partman-auto/method string regular
-d-i partman-auto-lvm/guided_size string max
-d-i partman-lvm/device_remove_lvm boolean true
-d-i partman-md/device_remove_md boolean true
-d-i partman-lvm/confirm boolean true
-d-i partman-lvm/confirm_nooverwrite boolean true
-d-i partman-auto/choose_recipe select atomic
-d-i partman-partitioning/confirm_write_new_label boolean true
-d-i partman/choose_partition select finish
-d-i partman/confirm boolean true
-d-i partman/confirm_nooverwrite boolean true
-d-i partman-efi/non_efi_system boolean true
-d-i partman-partitioning/choose_label select gpt
-d-i partman-partitioning/default_label string gpt
-d-i partman-md/confirm boolean true
-
-### Package selection
-tasksel tasksel/first multiselect minimal
-d-i pkgsel/include string {extra_packages}
-d-i pkgsel/upgrade select safe-upgrade
-
-### Boot loader installation
-d-i grub-installer/only_debian boolean true
-d-i grub-installer/with_other_os boolean true
-# Deployed images start out with empty NVRAM, so the loader must be where
-# firmware looks by default
-d-i grub-installer/force-efi-extra-removable boolean true
-
-### Finishing up
-d-i finish-install/reboot_in_progress note
-d-i preseed/late_command string {late_command}
-"#,
-            language = self.locale.language,
-            encoding = self.locale.encoding,
-            keyboard = self.locale.keyboard,
-            hostname = self.hostname.0,
-            timezone = self.timezone.0,
-            ntp = self.ntp.0,
-            extra_packages = extra_packages,
-            late_command = late_command,
-        )
-    }
-
-    fn generate_late_command(&self, public_key: &str) -> String {
-        let mut cmds: Vec<String> = vec![
-            "mkdir -p /target/root/.ssh".to_string(),
-            format!("echo '{public_key}' > /target/root/.ssh/authorized_keys"),
-            "chmod 700 /target/root/.ssh".to_string(),
-            "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
-        ];
-
-        for user in self.users.others() {
-            cmds.push(format!(
-                "in-target useradd -m -s /bin/bash {}",
-                user.username
-            ));
-            if user.sudo {
-                cmds.push(format!("in-target usermod -aG sudo {}", user.username));
-            }
+    fn install(&self) -> PreseedInstall<'_> {
+        PreseedInstall {
+            os: "debian",
+            arch: self.arch.0,
+            kernel_args: "",
+            mirror: MIRROR,
+            task: "minimal",
+            final_commands: &[],
+            hostname: &self.hostname,
+            users: &self.users,
+            packages: self.packages.as_ref(),
+            timezone: &self.timezone,
+            locale: &self.locale,
+            ntp: &self.ntp,
         }
-
-        cmds.push(format!(
-            "echo '{INSTALL_DONE}' > {}",
-            serial_tty(self.arch.0)
-        ));
-        cmds.join("; ")
     }
 }
 
 impl BuildImage for Debian {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        // The installed system's own sshd is reached with the goldboot key,
-        // which the preseed authorizes for root
-        let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso()?)?
-            .forward_ssh(22);
-        let public_key = String::from_utf8(qemu_builder.ssh_public_key()?)?;
-        let mut qemu = qemu_builder.start()?;
-
-        let http = HttpServer::serve([(
-            "preseed.cfg",
-            self.generate_preseed(public_key.trim()).into_bytes(),
-        )])?;
-
-        #[rustfmt::skip]
-        qemu.vnc.run(vec![
-            // The installer's GRUB menu, whose entries OCR reads unreliably
-            wait_text_ocr!("GRUB"),
-            // Edit the text installer's entry: its kernel command line is
-            // the fourth line, after `setparams`, a blank line, and `set
-            // background_color`
-            key!("down"),
-            input!("e"),
-            wait_text_ocr!("setpar"),
-            key!("down"),
-            key!("down"),
-            key!("down"),
-            key!("end"),
-            // The network, and with it the hostname, is set up before the
-            // preseed is fetched, so the hostname is given here too
-            input!(format!(
-                " auto=true priority=critical url=http://{}:{}/preseed.cfg hostname={} domain=",
-                HttpServer::ADDRESS, http.port, self.hostname.0
-            )),
-            key!("ctrl+x"),
-            // The preseed reports on the serial console when it's done,
-            // then the installer reboots into the installed system
-            wait_text_serial!(INSTALL_DONE),
-        ])?;
-
-        let mut ssh = qemu.ssh("root")?;
-        // The installed system's console, before anything blanks it
-        qemu.vnc.run(vec![screenshot!()])?;
-
-        self.users.set_passwords(&mut ssh)?;
-
-        // The build's key must not stay authorized in the image
-        ssh.run("rm -f /root/.ssh/authorized_keys")?;
-        qemu.shutdown(ssh, "poweroff")?;
-        Ok(BuildOutput::default())
+        self.install().build(worker, &self.iso()?)
     }
 }
 
@@ -335,7 +188,7 @@ mod tests {
                 password: Secret::new("pw".into()),
                 sudo,
             });
-            let preseed = os.generate_preseed("key");
+            let preseed = os.install().preseed("key");
             preseed
                 .lines()
                 .find_map(|line| line.strip_prefix("d-i pkgsel/include string "))
@@ -357,7 +210,7 @@ mod tests {
             password: Secret::new("swordfish".into()),
             sudo: false,
         });
-        let preseed = os.generate_preseed("key");
+        let preseed = os.install().preseed("key");
         assert!(
             preseed.contains("useradd -m -s /bin/bash alice"),
             "{preseed}"
