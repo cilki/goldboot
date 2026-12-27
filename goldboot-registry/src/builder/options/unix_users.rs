@@ -312,6 +312,7 @@ mod tests {
             ("pop_os", include_str!("../os/pop_os/install.sh")),
             ("steam_os", include_str!("../os/steam_os/install.sh")),
             ("tiny_core", include_str!("../os/tiny_core/install.sh")),
+            ("void_linux", include_str!("../os/void_linux/install.sh")),
         ] {
             let start = script.find("while IFS= read -r user").expect(os);
             let len = script[start..].find("[ -n \"$name\" ]").expect(os);

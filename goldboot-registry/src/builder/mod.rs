@@ -1,4 +1,5 @@
 use self::ovmf::Firmware;
+use self::ports::{ReservedPort, SSH_PORTS, VNC_PORTS};
 use self::qemu::{Accel, DiskBus, detect_accel};
 use self::reorganize::Reorganized;
 use self::resources::VmResources;
@@ -14,7 +15,6 @@ use goldboot_image::{
 };
 use rand::RngExt;
 use std::{
-    net::TcpListener,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -26,10 +26,12 @@ pub mod alloy;
 pub mod config;
 pub mod ext4;
 pub mod http;
+pub mod kickstart;
 pub mod netboot;
 pub mod options;
 pub mod os;
 pub mod ovmf;
+pub mod ports;
 pub mod prompt;
 pub mod qemu;
 pub mod reorganize;
@@ -50,17 +52,6 @@ pub(crate) fn random_name() -> String {
         .take(12)
         .map(char::from)
         .collect()
-}
-
-/// Find a random open TCP port in the given range.
-pub fn find_open_port(lower: u16, upper: u16) -> u16 {
-    loop {
-        let port = rand::rng().random_range(lower..upper);
-        match TcpListener::bind(format!("0.0.0.0:{port}")) {
-            Ok(_) => break port,
-            Err(_) => continue,
-        }
-    }
 }
 
 /// Settings for a single run of a [`Builder`].
@@ -123,7 +114,10 @@ pub struct Builder {
     vm: Option<ElementVm>,
 
     /// VNC port for the VM
-    pub vnc_port: u16,
+    pub vnc_port: ReservedPort,
+
+    /// Host port forwarded to the VM's agent or SSH server
+    pub ssh_port: ReservedPort,
 
     /// State shared with whoever is observing or driving this build
     pub session: Arc<BuildSession>,
@@ -148,7 +142,8 @@ impl Builder {
         Ok(Self {
             accel: detect_accel(),
             vm: None,
-            vnc_port: find_open_port(5900, 5999),
+            vnc_port: ReservedPort::new(VNC_PORTS)?,
+            ssh_port: ReservedPort::new(SSH_PORTS)?,
             name,
             elements,
             tmp,

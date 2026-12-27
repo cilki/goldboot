@@ -5,7 +5,7 @@
 ![License](https://img.shields.io/github/license/goldboot/goldboot)
 ![build](https://github.com/goldboot/goldboot/actions/workflows/test.yml/badge.svg)
 [![Discord](https://img.shields.io/discord/981695209492606986)](https://discord.gg/Vzr7gT5dsd)
-![GitHub repo size](https://img.shields.io/github/repo-size/fossable/goldboot)
+![GitHub repo size](https://img.shields.io/github/repo-size/cilki/goldboot)
 [![Turbine](https://turbine.goldboot.org/xmr/balance)](https://turbine.goldboot.org)
 ![Stars](https://img.shields.io/github/stars/goldboot/goldboot?style=social)
 
@@ -157,12 +157,12 @@ nix-shell -p goldboot
 <details>
 <summary>Github Releases</summary>
 
-![GitHub Downloads](https://img.shields.io/github/downloads/fossable/goldboot/total)
+![GitHub Downloads](https://img.shields.io/github/downloads/cilki/goldboot/total)
 
 #### Install manually from Github releases
 
 ```sh
-curl -o /usr/bin/goldboot https://github.com/fossable/goldboot/releases/download/goldboot-v0.0.7/goldboot_<platform>
+curl -o /usr/bin/goldboot https://github.com/cilki/goldboot/releases/download/goldboot-v0.0.7/goldboot_<platform>
 chmod +x /usr/bin/goldboot
 ```
 
@@ -180,7 +180,7 @@ apt-get install -y libudev1 libfontconfig1
 #### Running on Github actions
 
 Building golden images with CI is common practice, so there's also a
-[Github action](https://github.com/fossable/goldboot-action) to make it easy:
+[Github action](https://github.com/cilki/goldboot-action) to make it easy:
 
 ```yml
 steps:
@@ -188,7 +188,7 @@ steps:
     uses: actions/checkout@v4
 
   - name: Build goldboot image
-    uses: fossable/goldboot-action@main
+    uses: cilki/goldboot-action@main
     with:
       config-path: goldboot.json
       output-path: image.gb
@@ -343,17 +343,22 @@ details and a dnsmasq example.
 
 ## Examples
 
-The [goldboot-examples](https://github.com/fossable/goldboot-examples) repo
+The [goldboot-examples](https://github.com/cilki/goldboot-examples) repo
 contains example configurations of all supported OS types and system
 architectures. They are built on a weekly schedule against the latest version of
 `goldboot`.
 
-| Linux                                                                                             | Windows                                                                                           | macos                                                                                    |
-| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Alpine ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Alpine/badge.svg)        | Windows 10 ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Windows10/badge.svg) | macOS ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Macos/badge.svg) |
-| Arch Linux ![x86_64](https://github.com/fossable/goldboot-examples/workflows/ArchLinux/badge.svg) |                                                                                                   |                                                                                          |
-| Debian ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Debian/badge.svg)        |                                                                                                   |                                                                                          |
-| Ubuntu ![x86_64](https://github.com/fossable/goldboot-examples/workflows/Ubuntu/badge.svg)        |                                                                                                   |                                                                                          |
+| Linux                                                                                               | Windows                                                                                           | macos                                                                                    | BSD                                                                                          |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| AlmaLinux ![x86_64](https://github.com/cilki/goldboot-examples/workflows/AlmaLinux/badge.svg)    | Windows 10 ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Windows10/badge.svg) | macOS ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Macos/badge.svg) | FreeBSD ![x86_64](https://github.com/cilki/goldboot-examples/workflows/FreeBsd/badge.svg) |
+| Alpine ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Alpine/badge.svg)          |                                                                                                   |                                                                                          |                                                                                              |
+| Arch Linux ![x86_64](https://github.com/cilki/goldboot-examples/workflows/ArchLinux/badge.svg)   |                                                                                                   |                                                                                          |                                                                                              |
+| Debian ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Debian/badge.svg)          |                                                                                                   |                                                                                          |                                                                                              |
+| Fedora ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Fedora/badge.svg)          |                                                                                                   |                                                                                          |                                                                                              |
+| Kali ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Kali/badge.svg)              |                                                                                                   |                                                                                          |                                                                                              |
+| Rocky Linux ![x86_64](https://github.com/cilki/goldboot-examples/workflows/RockyLinux/badge.svg) |                                                                                                   |                                                                                          |                                                                                              |
+| Ubuntu ![x86_64](https://github.com/cilki/goldboot-examples/workflows/Ubuntu/badge.svg)          |                                                                                                   |                                                                                          |                                                                                              |
+| Void Linux ![x86_64](https://github.com/cilki/goldboot-examples/workflows/VoidLinux/badge.svg)   |                                                                                                   |                                                                                          |                                                                                              |
 
 ## Example walkthrough
 

@@ -7,17 +7,21 @@ use anyhow::{Context, Result};
 use goldboot_image::ImageArch;
 use serde::{Serialize, ser::Serializer};
 
+pub mod alma_linux;
 pub mod alpine_linux;
 pub mod arch_linux;
 pub mod debian;
 pub mod fedora;
 pub mod free_bsd;
+pub mod kali;
+pub mod rocky_linux;
 pub mod tiny_core;
 // pub mod goldboot;
 pub mod nix;
 pub mod pop_os;
 pub mod steam_os;
 pub mod ubuntu;
+pub mod void_linux;
 pub mod windows_10;
 pub mod windows_11;
 
@@ -205,16 +209,20 @@ mod tests {
     #[test]
     fn configs_with_only_a_name_take_the_defaults() {
         for name in [
+            "AlmaLinux",
             "AlpineLinux",
             "ArchLinux",
             "Debian",
             "Fedora",
             "FreeBsd",
+            "Kali",
             "NixOs",
             "PopOs",
+            "RockyLinux",
             "SteamOs",
             "TinyCore",
             "Ubuntu",
+            "VoidLinux",
         ] {
             match os_config_from_ron(&format!(r#"{name}(name: "image")"#)) {
                 Ok(config) => assert_eq!(config.0.os_image_name(), "image"),
@@ -288,7 +296,8 @@ mod tests {
 
         for name in ["ArchLinux", "SteamOs"] {
             let mut os = (os_iter().find(|d| d.name == name).unwrap().default)();
-            os.prompt(&mut Packager(vec!["", "htop"], vec!["", "yay"])).unwrap();
+            os.prompt(&mut Packager(vec!["", "htop"], vec!["", "yay"]))
+                .unwrap();
             let ron = os
                 .serialize_ron(&ron::ser::PrettyConfig::default())
                 .unwrap();

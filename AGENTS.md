@@ -113,8 +113,11 @@ a secret alone doesn't discard checkpoints.
    run in its live system (e.g. `tiny_core`) ends its `build()` with
    `install_from_live_system(...)`, called once a root shell is on the screen.
    An installer that reads its answers from a labeled drive (e.g. Fedora's, with
-   `labeled_drive_files`) needs no agent and nothing typed. Installers can leave
-   a copy of their answers in the image, so check that no passwords are in it.
+   `labeled_drive_files`) needs no agent and nothing typed. Distributions
+   installed by Anaconda share `KickstartInstall` in `builder/kickstart.rs`,
+   and only say where their packages come from (see `rocky_linux`). Installers
+   can leave a copy of their answers in the image, so check that no passwords
+   are in it.
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the
@@ -285,7 +288,9 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
    the `iso` field, or `default_iso()` where `iso` is optional (e.g. `debian`,
    `ubuntu`, `alpine_linux`). There, a config that leaves out `iso` gets the
    pinned ISO for the default release, and any other release's ISO is looked
-   up from upstream when the build starts.
+   up from upstream when the build starts. `rocky_linux`, `alma_linux` and
+   `kali` pin none, because their mirrors only keep the latest ISO where it
+   can be found: every ISO is looked up.
 5. Run `cargo check` to confirm everything compiles.
 
 # TODO

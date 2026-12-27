@@ -10,8 +10,8 @@
 use crate::{
     api::{ApiError, images::existing_image},
     builder::{
-        find_open_port,
         ovmf::{self, Firmware},
+        ports::{ReservedPort, VNC_PORTS},
         qemu::{self, DiskBus, Hardware, OsCategory, QemuArgs},
         resources::VmResources,
         vnc::{self, VncScreenshot},
@@ -506,7 +506,9 @@ impl VmManager {
             None => None,
         };
 
-        let vnc_port = find_open_port(5900, 5999);
+        // Reserved until the VM stops
+        let reserved_port = ReservedPort::new(VNC_PORTS)?;
+        let vnc_port = reserved_port.get();
         let qmp_socket = dir.join("qmp.sock");
         let mut args = QemuArgs::new(Hardware {
             arch,

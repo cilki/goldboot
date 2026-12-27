@@ -15,7 +15,6 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::IsoRef;
 use goldboot_image::{ImageArch, qcow::Qcow3};
-use rand::RngExt;
 use std::{
     collections::HashMap,
     fs::OpenOptions,
@@ -931,8 +930,6 @@ impl QemuBuilder {
             .vm
             .as_ref()
             .expect("the VM is planned before building");
-        // TODO deterministic port for snapshots
-        let ssh_port = rand::rng().random_range(10000..11000);
         let ssh_private_key =
             crate::builder::ssh::load_or_generate_key(&vm.state.ssh_dir.join("id")).unwrap();
         let qmp_socket = worker.tmp.path().join("qmp.sock");
@@ -951,7 +948,7 @@ impl QemuBuilder {
                 .then_some(vm.state.vars.as_path()),
             disk: &vm.state.qcow,
             disk_bus: vm.disk_bus,
-            vnc_port: worker.vnc_port,
+            vnc_port: worker.vnc_port.get(),
             qmp_socket: &qmp_socket,
             resources: vm.resources,
         });
@@ -969,11 +966,11 @@ impl QemuBuilder {
             sources_dir: worker.work_dir.join("sources"),
             isos: worker.isos.clone(),
             os_category,
-            ssh_port,
+            ssh_port: worker.ssh_port.get(),
             ssh_private_key,
             agent_drive: vm.state.agent.clone(),
             temp: worker.tmp.path().to_path_buf(),
-            vnc_port: worker.vnc_port,
+            vnc_port: worker.vnc_port.get(),
             qmp_socket,
             serial_socket,
         }
@@ -1338,6 +1335,15 @@ impl QemuBuilder {
                 }
             }
         }?;
+
+        // Whatever answered on the port may not be this VM: QEMU exits when
+        // another program took the port first
+        human_monitor_command(&self.qmp_socket, "info status").with_context(|| {
+            format!(
+                "QEMU didn't start (is another program using port {} or {}?)",
+                self.vnc_port, self.ssh_port
+            )
+        })?;
 
         // The VM is up at this point, so the serial socket is ready. Unlike
         // VNC, this connection survives guest reboots because QEMU itself is

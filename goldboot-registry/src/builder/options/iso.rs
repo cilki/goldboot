@@ -20,11 +20,17 @@ impl Iso {
     /// The ISO of the newest version listed in the `SHA256SUMS` of a directory
     /// on a mirror, out of those named `<prefix><version><suffix>`.
     pub fn newest(directory: &str, prefix: &str, suffix: &str) -> Result<Self> {
-        let sums = reqwest::blocking::get(format!("{directory}/SHA256SUMS"))?
+        Self::newest_in(directory, "SHA256SUMS", prefix, suffix)
+    }
+
+    /// Like [`Self::newest`], for a directory whose checksums are in a file of
+    /// another name.
+    pub fn newest_in(directory: &str, sums_file: &str, prefix: &str, suffix: &str) -> Result<Self> {
+        let sums = reqwest::blocking::get(format!("{directory}/{sums_file}"))?
             .error_for_status()?
             .text()?;
         let (hash, filename) = find_newest(&sums, prefix, suffix)
-            .with_context(|| format!("No {prefix}*{suffix} listed in {directory}/SHA256SUMS"))?;
+            .with_context(|| format!("No {prefix}*{suffix} listed in {directory}/{sums_file}"))?;
         info!(filename, "Using the latest point release");
         Ok(Iso {
             url: format!("{directory}/{filename}").parse()?,
@@ -34,13 +40,22 @@ impl Iso {
 }
 
 /// The hash and name of the newest `<prefix><version><suffix>` in a
-/// `SHA256SUMS`. Files with something other than a version there, like Debian's
+/// `SHA256SUMS`, whose lines are either `<hash>  <name>` or
+/// `SHA256 (<name>) = <hash>`. Files with something other than a version there, like Debian's
 /// variants (`debian-edu-13.8.0-...`), don't count.
 fn find_newest<'a>(sums: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str, &'a str)> {
     sums.lines()
         .filter_map(|line| {
-            let (hash, filename) = line.split_once(char::is_whitespace)?;
-            let filename = filename.trim_start_matches([' ', '*']);
+            let (hash, filename) = match line.strip_prefix("SHA256 (") {
+                Some(line) => {
+                    let (filename, hash) = line.split_once(") = ")?;
+                    (hash.trim(), filename)
+                }
+                None => {
+                    let (hash, filename) = line.split_once(char::is_whitespace)?;
+                    (hash, filename.trim_start_matches([' ', '*']))
+                }
+            };
             let version = filename.strip_prefix(prefix)?.strip_suffix(suffix)?;
             let version: Vec<u32> = version
                 .split('.')
@@ -120,5 +135,23 @@ e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433 *ubuntu-24.04-l
             Some("ubuntu-24.04.10-live-server-arm64.iso")
         );
         assert_eq!(newest("-live-server-riscv64.iso"), None);
+    }
+
+    #[test]
+    fn bsd_style_sums_are_read() {
+        let sums = "\
+# Rocky-9.9-x86_64-boot.iso: 1326120960 bytes
+SHA256 (Rocky-9-latest-x86_64-boot.iso) = 2fda244142dcf746dcbfb476acd66f3ca757081edfa560f907c125142c47617c
+SHA256 (Rocky-9.9-20261112.0-x86_64-boot.iso) = ee3bc77985bb695b6701ce5ad7346f6e749f09b81790858bd115636e7b8368ef
+SHA256 (Rocky-9.9-x86_64-boot.iso) = 2fda244142dcf746dcbfb476acd66f3ca757081edfa560f907c125142c47617c
+SHA256 (Rocky-9.9-x86_64-boot.torrent) = 8b5da662e5f5663eef8a277caa5e513546800a2361ab391a415629cdb0d4c9fe
+";
+        assert_eq!(
+            find_newest(sums, "Rocky-", "-x86_64-boot.iso"),
+            Some((
+                "2fda244142dcf746dcbfb476acd66f3ca757081edfa560f907c125142c47617c",
+                "Rocky-9.9-x86_64-boot.iso"
+            ))
+        );
     }
 }

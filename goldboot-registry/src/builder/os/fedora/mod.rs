@@ -2,29 +2,25 @@ use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use std::collections::HashMap;
 use strum::Display;
 use validator::{Validate, ValidationError};
 
-use crate::{
-    builder::{
-        Builder,
-        options::{
-            arch::Arch,
-            hostname::Hostname,
-            image_name::ImageName,
-            iso::Iso,
-            locale::Locale,
-            minimum_size::MinimumSize,
-            ntp::Ntp,
-            packages::Packages,
-            timezone::Timezone,
-            unix_users::UnixUsers,
-            vm::{Cpus, Memory},
-        },
-        qemu::{OsCategory, QemuBuilder, serial_tty},
+use crate::builder::{
+    Builder,
+    kickstart::{KickstartInstall, validate_values},
+    options::{
+        arch::Arch,
+        hostname::Hostname,
+        image_name::ImageName,
+        iso::Iso,
+        locale::Locale,
+        minimum_size::MinimumSize,
+        ntp::Ntp,
+        packages::Packages,
+        timezone::Timezone,
+        unix_users::UnixUsers,
+        vm::{Cpus, Memory},
     },
-    screenshot, wait_text_serial,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -90,28 +86,16 @@ pub struct Fedora {
     pub iso: Option<Iso>,
 }
 
-/// What the installer writes to the serial console once it's done, right
-/// before it powers off.
-const INSTALL_DONE: &str = "goldboot: fedora installed";
+/// Where the packages come from
+const SOURCES: &str = "\
+url --metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
+# Not named \"updates\": the installer has a repository of that name, disabled,
+# and would leave it that way
+repo --name=goldboot-updates --metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch
+";
 
-/// These end up on lines of the kickstart, where a line break would start
-/// another command.
 fn validate_kickstart_values(os: &Fedora) -> std::result::Result<(), ValidationError> {
-    let packages = os.packages.iter().flat_map(|packages| &packages.0);
-    for value in packages.chain([
-        &os.timezone.0,
-        &os.locale.keyboard,
-        &os.locale.language,
-        &os.locale.encoding,
-    ]) {
-        if value.is_empty() || value.contains(char::is_whitespace) || value.starts_with(['%', '-'])
-        {
-            return Err(ValidationError::new("fedora").with_message(
-                format!("{value:?} can't be a package, or a locale or timezone setting").into(),
-            ));
-        }
-    }
-    Ok(())
+    validate_values(os.packages.as_ref(), &os.timezone, &os.locale)
 }
 
 impl Fedora {
@@ -148,113 +132,24 @@ impl Fedora {
         })
     }
 
-    /// The kickstart, which answers the installer's questions. The installer
-    /// leaves a copy of it in the image, so it has no passwords in it.
-    fn kickstart(&self) -> String {
-        let tty = serial_tty(self.arch.0);
-        let users: String = self
-            .users
-            .others()
-            .map(|user| {
-                let wheel = if user.sudo { " --groups=wheel" } else { "" };
-                format!("user --name={}{wheel}\n", user.username)
-            })
-            .collect();
-        let packages: String = self
-            .packages
-            .iter()
-            .flat_map(|packages| &packages.0)
-            .map(|package| format!("{package}\n"))
-            .collect();
-        let ntp = if self.ntp.0 {
-            ""
-        } else {
-            "timesource --ntp-disable\n"
-        };
-
-        format!(
-            r#"text
-url --metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
-# Not named "updates": the installer has a repository of that name, disabled,
-# and would leave it that way
-repo --name=goldboot-updates --metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch
-
-lang {language}.{encoding}
-keyboard --vckeymap={keyboard} --xlayouts={keyboard}
-timezone {timezone} --utc
-{ntp}network --hostname={hostname}
-firstboot --disable
-
-ignoredisk --only-use=vda
-zerombr
-clearpart --all --initlabel --disklabel=gpt
-part /boot/efi --fstype=efi --size=512
-# Last on the disk, where it can grow after a deploy
-part / --fstype=ext4 --size=1 --grow
-
-# The passwords are set in %post
-rootpw --lock
-{users}
-poweroff
-
-%packages
-@core
-# Drivers for more hardware than the build VM's
-dracut-config-generic
-{packages}%end
-
-# Shows that the install is getting somewhere
-%pre
-touch /tmp/anaconda.log /tmp/packaging.log /tmp/program.log
-tail -qF /tmp/anaconda.log /tmp/packaging.log /tmp/program.log >{tty} 2>/dev/null &
-%end
-
-%post --nochroot --erroronfail
-set -e
-mkdir /tmp/goldboot
-mount -o ro /dev/disk/by-label/OEMDRV /tmp/goldboot
-chroot /mnt/sysimage chpasswd </tmp/goldboot/passwd
-umount /tmp/goldboot
-# Leaves the downloaded packages out of the image
-fstrim -v /mnt/sysimage
-echo '{INSTALL_DONE}' >{tty}
-%end
-"#,
-            language = self.locale.language,
-            encoding = self.locale.encoding,
-            keyboard = self.locale.keyboard,
-            timezone = self.timezone.0,
-            hostname = self.hostname.0,
-        )
+    fn install(&self) -> KickstartInstall<'_> {
+        KickstartInstall {
+            os: "fedora",
+            arch: self.arch.0,
+            sources: SOURCES,
+            hostname: &self.hostname,
+            users: &self.users,
+            packages: self.packages.as_ref(),
+            timezone: &self.timezone,
+            locale: &self.locale,
+            ntp: &self.ntp,
+        }
     }
 }
 
 impl BuildImage for Fedora {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso()?)?
-            // The installer looks for its kickstart on a drive with this label
-            .labeled_drive_files(
-                *b"OEMDRV     ",
-                HashMap::from([
-                    ("ks.cfg".to_string(), self.kickstart().into_bytes()),
-                    (
-                        "passwd".to_string(),
-                        self.users.chpasswd_lines().into_bytes(),
-                    ),
-                ]),
-            )?
-            .start()?;
-
-        #[rustfmt::skip]
-        qemu.vnc.run(vec![
-            // The boot menu goes on by itself after a minute, and the
-            // kickstart does the rest
-            wait_text_serial!(INSTALL_DONE),
-            screenshot!(),
-        ])?;
-        qemu.shutdown_wait()?;
-        Ok(BuildOutput::default())
+        self.install().build(worker, &self.iso()?)
     }
 }
 
@@ -284,7 +179,7 @@ mod tests {
             password: Secret::new("a'b:c".into()),
             sudo: true,
         });
-        let kickstart = os.kickstart();
+        let kickstart = os.install().kickstart();
         for part in [
             "\nuser --name=alice --groups=wheel\n",
             "\ntmux\n@^kde-desktop\n%end\n",
@@ -295,7 +190,12 @@ mod tests {
         // The installer keeps a copy of it in the image
         assert!(!kickstart.contains("a'b:c"), "{kickstart}");
         assert_eq!(os.users.chpasswd_lines(), "root:root\nalice:a'b:c\n");
-        assert!(!Fedora::default().kickstart().contains("--ntp-disable"));
+        assert!(
+            !Fedora::default()
+                .install()
+                .kickstart()
+                .contains("--ntp-disable")
+        );
     }
 
     #[test]

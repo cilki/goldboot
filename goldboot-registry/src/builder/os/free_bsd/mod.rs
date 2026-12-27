@@ -149,7 +149,8 @@ impl BuildImage for FreeBsd {
             input!("s"),
             wait_text_ocr!("return"),
             enter!("dhclient vtnet0"),
-            wait_text_ocr!("DHCPACK"),
+            // OCR misreads the DHCPACK before it
+            wait_text_ocr!("bound to"),
         ])?;
         let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
         install_from_live_system(
