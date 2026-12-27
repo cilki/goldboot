@@ -10,8 +10,13 @@
 //! behind an HTTP proxy — so every request is logged with its peer address.
 
 use crate::{
-    api, builder::VmConfig, builds::BuildManager, isos::IsoLibrary, pxe::PxeState,
-    storage::Storage, vms::VmManager,
+    api,
+    builder::VmConfig,
+    builds::BuildManager,
+    isos::IsoLibrary,
+    pxe::{PxeState, RootAddress, nvme, targets::Targets},
+    storage::Storage,
+    vms::VmManager,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -60,7 +65,9 @@ pub struct StartArgs {
     #[clap(long, default_value_t = DEFAULT_MAX_UPLOAD)]
     pub max_upload_size: u64,
 
-    /// Enable PXE netboot: a TFTP server plus the /v1/pxe mapping API.
+    /// Netboot machines into the images that have a `netboot` option for them:
+    /// runs a TFTP server, an NVMe/TCP server for their root filesystems, and
+    /// the /v1/pxe API.
     #[clap(long)]
     pub pxe: bool,
 
@@ -69,6 +76,17 @@ pub struct StartArgs {
     /// CAP_NET_BIND_SERVICE or run in a container with -p 69:69/udp).
     #[clap(long, default_value = "0.0.0.0:69")]
     pub tftp_bind: String,
+
+    /// TCP bind address for the NVMe/TCP server, which netbooted machines get
+    /// their root filesystem from.
+    #[clap(long, default_value = "0.0.0.0:4420")]
+    pub nvme_bind: SocketAddr,
+
+    /// Address netbooted machines reach the NVMe/TCP server at. Defaults to
+    /// the address of this host they booted from, which is wrong when the
+    /// registry is in a container or its HTTP API is behind a proxy.
+    #[clap(long, value_name = "IP:PORT")]
+    pub nvme_address: Option<SocketAddr>,
 
     /// systemd-boot EFI stub used to assemble UKIs, as [ARCH=]PATH; a bare
     /// path means amd64. Repeat for more architectures, e.g.
@@ -123,7 +141,15 @@ pub async fn run(args: StartArgs) -> Result<()> {
                  will fail until a stub is configured"
             );
         }
-        Some(Arc::new(PxeState::new(storage.clone(), &data_dir, stubs)?))
+        Targets::scan(&storage)?.log();
+        Some(Arc::new(PxeState::new(
+            storage.clone(),
+            stubs,
+            match args.nvme_address {
+                Some(address) => RootAddress::Fixed(address),
+                None => RootAddress::Port(args.nvme_bind.port()),
+            },
+        )?))
     } else {
         None
     };
@@ -201,6 +227,11 @@ pub async fn run(args: StartArgs) -> Result<()> {
             .await
             .with_context(|| format!("bind TFTP server on {tftp_bind}"))?;
             info!(addr = %tftp_bind, "Starting TFTP server");
+            let nvme_listener = tokio::net::TcpListener::bind(args.nvme_bind)
+                .await
+                .with_context(|| format!("bind NVMe/TCP server on {}", args.nvme_bind))?;
+            info!(addr = %args.nvme_bind, "Starting NVMe/TCP server");
+            let disks = Arc::new(nvme::Disks::new(storage));
 
             tokio::select! {
                 result = http => {
@@ -210,6 +241,10 @@ pub async fn run(args: StartArgs) -> Result<()> {
                 result = tftpd.serve() => {
                     result?;
                     bail!("TFTP server exited");
+                }
+                result = nvme::serve(nvme_listener, disks) => {
+                    result?;
+                    bail!("NVMe/TCP server exited");
                 }
             }
         }

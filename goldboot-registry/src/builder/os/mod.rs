@@ -1,6 +1,6 @@
 use crate::builder::Builder;
 use crate::builder::options::{
-    hostname::Hostname, minimum_size::MinimumSize, unix_users::UnixUsers,
+    hostname::Hostname, minimum_size::MinimumSize, netboot::Netboot, unix_users::UnixUsers,
 };
 use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{GuestConnection, QemuProcess};
@@ -31,7 +31,7 @@ pub mod windows_11;
 #[derive(Default)]
 pub struct BuildOutput {
     /// Netboot payload collected from the installed system, when the element
-    /// opted in via its `netboot` option.
+    /// has a `netboot` option. The pipeline fills in the machines it's for.
     pub netboot: Option<goldboot_image::NetbootAssets>,
 }
 
@@ -97,6 +97,10 @@ pub trait OsTrait: BuildImage + Prompt + Send + Sync {
     /// Build for another architecture. Does nothing to an OS without an
     /// `arch` option, which only supports one.
     fn os_set_arch(&mut self, arch: ImageArch);
+    /// Which machines netboot the image (its `netboot`), if any do
+    fn os_netboot(&self) -> Option<&Netboot> {
+        None
+    }
     /// Check the configuration before a build starts.
     fn os_validate(&self) -> Result<()>;
     /// The values of the element's secrets, in the order they're serialized
@@ -137,6 +141,9 @@ fn validate_common(
     minimum_size.validate()?;
     if let Some(hostname) = hostname {
         hostname.validate()?;
+    }
+    if let Some(netboot) = os.os_netboot() {
+        netboot.patterns()?;
     }
     os.os_resources()?;
     Ok(())

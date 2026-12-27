@@ -13,6 +13,7 @@ use crate::{
     },
     cpu::{self, CpuSampler},
     isos::IsoLibrary,
+    pxe::targets::Targets,
     storage::Storage,
 };
 use anyhow::{Context, Result, anyhow};
@@ -441,6 +442,7 @@ impl BuildManager {
 
             build.session.set_phase(BuildPhase::Storing);
             self.storage.adopt(&build.name, &build.tag, &staged)?;
+            Targets::warn_about(&self.storage, &build.name, &build.tag);
             Ok(())
         });
 

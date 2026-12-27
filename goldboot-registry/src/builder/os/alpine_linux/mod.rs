@@ -1,6 +1,6 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Result, bail};
-use goldboot_image::ImageArch;
+use anyhow::{Context, Result, bail};
+use goldboot_image::{ImageArch, NetbootAssets};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::collections::HashMap;
@@ -15,7 +15,9 @@ use crate::{
             luks::Luks, minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
             timezone::Timezone, unix_users::UnixUsers,
         },
+        netboot,
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        ssh::SshConnection,
     },
     enter, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -71,9 +73,8 @@ pub struct AlpineLinux {
     #[serde(default)]
     pub ntp: Ntp,
 
-    /// Capture a netboot payload for PXE booting from a registry
-    #[serde(default)]
-    pub netboot: Netboot,
+    /// Netboot machines into the image from the registry
+    pub netboot: Option<Netboot>,
 
     /// LUKS disk encryption
     pub luks: Option<Luks>,
@@ -165,6 +166,49 @@ fn find_release_file<'a>(releases: &'a str, flavor: &str) -> Option<(&'a str, &'
         let file = field("file")?;
         (field("flavor")? == flavor && file.ends_with(".iso")).then_some((file, field("sha256")?))
     })
+}
+
+/// The kernel modules and files that the netboot initrd has besides those of
+/// mkinitfs' own features.
+const NETBOOT_MODULES: &str = "\
+kernel/drivers/nvme/host/nvme-tcp.ko*
+kernel/drivers/net/usb
+kernel/fs/overlayfs
+kernel/net/packet/af_packet.ko*
+kernel/arch/*/crypto/crc32*
+kernel/crypto/crc32*
+";
+const NETBOOT_FILES: &str = "/usr/share/udhcpc/default.script\n";
+
+/// Make an initrd that mounts the root filesystem from the registry, and
+/// collect it along with the kernel. It's made in memory, because the installed
+/// system has no use for it.
+fn netboot_payload(ssh: &mut SshConnection) -> Result<NetbootAssets> {
+    let init = netboot::init(ssh)?;
+    ssh.run("mkdir -p /run/netboot/features")?;
+    ssh.upload(init.as_bytes(), "/run/netboot/init")?;
+    ssh.upload(
+        NETBOOT_MODULES.as_bytes(),
+        "/run/netboot/features/goldboot.modules",
+    )?;
+    ssh.upload(
+        NETBOOT_FILES.as_bytes(),
+        "/run/netboot/features/goldboot.files",
+    )?;
+    ssh.run(
+        "mkinitfs -i /run/netboot/init -P /run/netboot/features \
+         -F 'base ext4 network usb virtio goldboot' -o /run/netboot/initrd $(uname -r)",
+    )?;
+
+    // Named after the flavor, e.g. `lts`
+    let release = ssh.exec_capture("uname -r")?;
+    let (_, flavor) = release
+        .trim()
+        .rsplit_once('-')
+        .with_context(|| format!("netboot: unexpected kernel release '{release}'"))?;
+    let assets = netboot::collect(ssh, &format!("/boot/vmlinuz-{flavor}"), "/run/netboot/initrd")?;
+    ssh.run("rm -r /run/netboot")?;
+    Ok(assets)
 }
 
 impl BuildImage for AlpineLinux {
@@ -291,8 +335,8 @@ grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$E
         self.users.set_passwords(&mut ssh)?;
 
         // Capture the netboot payload from the installed system
-        let netboot = if self.netboot.0 {
-            Some(crate::builder::netboot::collect(&mut ssh)?)
+        let netboot = if self.netboot.is_some() {
+            Some(netboot_payload(&mut ssh)?)
         } else {
             None
         };

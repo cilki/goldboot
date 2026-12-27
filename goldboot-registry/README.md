@@ -22,7 +22,8 @@ goldboot-registry \
   --data-dir /var/lib/goldboot-registry \
   [--no-accel] [--ovmf-path [ARCH=]CODE[,VARS]]... [--goldboot-efi PATH] \
   [--max-upload-size <bytes>] \
-  [--pxe] [--tftp-bind 0.0.0.0:69] [--pxe-stub [ARCH=]PATH]...
+  [--pxe] [--pxe-stub [ARCH=]PATH]... [--tftp-bind 0.0.0.0:69] \
+  [--nvme-bind 0.0.0.0:4420] [--nvme-address IP:PORT]
 ```
 
 ### Builds
@@ -134,17 +135,55 @@ The API behind it:
 
 ### PXE netboot
 
-With `--pxe`, the registry also runs a TFTP server that netboots machines
-straight into images it hosts. For each mapped MAC address it assembles a
-UKI (Unified Kernel Image: systemd-boot EFI stub + kernel + initrd +
-command line in one EFI binary) from the image's *netboot section* and
-serves it as the network boot program.
+With `--pxe`, the registry netboots machines into images it hosts, whether or
+not they have a disk. The config of an image says which machines it's for, by
+their MAC addresses:
+
+```ron
+AlpineLinux(
+    name: "web",
+    netboot: Netboot(macs: ["52:54:00:12:34:56", "3c:ec:ef:*"]),
+    ...
+)
+```
+
+A `*` stands for any octet, and at the end for all that remain, so `"*"` is
+every machine. The option works the same for every OS that has it, which so far
+is only `AlpineLinux`. Building the image, or pushing it from another registry,
+is all it takes.
+
+- Machines boot the newest build of an image, starting with their next boot. If
+  the newest build has no `netboot` option, they don't boot the image anymore.
+- When several images match a machine, it boots the one with the most specific
+  pattern (the most octets that aren't `*`).
+- When their patterns are equally specific, that's a conflict, and the machine
+  boots the image that was built last. There's a warning about it in the log of
+  the build, in `goldboot image list` and `goldboot image info`, in the
+  `goldboot` UI, and in the registry's log.
+
+A machine boots in two steps:
+
+1. Its firmware fetches a UKI (Unified Kernel Image: systemd-boot EFI stub +
+   kernel + initrd + command line in one EFI binary) over TFTP, which the
+   registry assembles from the image's *netboot section*. The build made the
+   initrd for this, and took the kernel and its command line from the installed
+   system.
+2. The initrd connects to the image's disk on the registry over NVMe/TCP and
+   mounts the root filesystem from it.
+
+The disk is read-only and shared by all machines that boot the image. What a
+machine writes stays in its memory and is gone when it reboots, so machines need
+the memory for that. The image's `fstab` entries for disks are ignored, and disks
+the machine has of its own aren't touched.
+
+A running machine reads from the registry all the time. While the registry is
+down, whatever needs the disk waits, and goes on once it's back. Machines keep
+the build they booted, so don't delete it before they've rebooted into a newer
+one: they'd lose their disk the next time the registry restarts.
 
 Requirements:
 
-- The image must be built with `netboot: true` in its OS config (the build
-  captures the kernel, initrd, and kernel command line from the installed
-  system) and must be **unencrypted**.
+- The image must be **unencrypted**, and can't be a multiboot image.
 - A systemd-boot EFI stub on the registry host, passed with `--pxe-stub`
   (package `systemd-boot`; e.g.
   `/usr/lib/systemd/boot/efi/linuxx64.efi.stub`). A bare path means amd64;
@@ -154,52 +193,55 @@ Requirements:
   dials 69). Either grant the capability
   (`setcap cap_net_bind_service=+ep goldboot-registry`) or publish the
   port from a container (`-p 69:69/udp`).
+- The NVMe/TCP server must be reachable on TCP port 4420 (`--nvme-bind`).
+  Machines are told to connect to the address they reached the registry at. In a
+  container that publishes ports, or when machines use HTTP boot through a proxy,
+  that's not an address they can reach: give the right one with
+  `--nvme-address <ip>:4420`.
+- A DHCP server that tells machines what to boot. With dnsmasq (DHCP only —
+  TFTP is served by the registry itself at `192.168.1.2` here):
 
-Manage MAC→image mappings through the HTTP API:
+  ```
+  # UEFI x86-64 clients
+  dhcp-match=set:efi-x64,option:client-arch,7
+  dhcp-boot=tag:efi-x64,netboot.efi,,192.168.1.2
+  ```
 
-```sh
-# Map a machine to an image (MAC forms aa:bb:.., aa-bb-.., aabb.ccdd.eeff all work)
-curl -X PUT http://registry:3000/v1/pxe/52:54:00:12:34:56 \
-  -H 'Content-Type: application/json' \
-  -d '{"name": "alpine", "tag": "v1"}'
-
-# Optionally override the kernel command line captured at build time
-curl -X PUT http://registry:3000/v1/pxe/52:54:00:12:34:56 \
-  -H 'Content-Type: application/json' \
-  -d '{"name": "alpine", "tag": "v1", "cmdline": "root=UUID=... single"}'
-
-# List / inspect / remove
-curl http://registry:3000/v1/pxe
-curl http://registry:3000/v1/pxe/52-54-00-12-34-56
-curl -X DELETE http://registry:3000/v1/pxe/52-54-00-12-34-56
-
-# Fetch the assembled UKI directly (debugging, or UEFI HTTP boot)
-curl -o boot.efi http://registry:3000/v1/pxe/52-54-00-12-34-56/uki
-```
-
-TFTP requests carry no MAC address, so the request path itself names the
-target: `<aa-bb-cc-dd-ee-ff>.efi`. Your DHCP server hands each host a
-bootfile name containing its own MAC. With dnsmasq (DHCP only — TFTP is
-served by the registry itself at `192.168.1.2` here):
+`netboot.efi` is a different file for each machine. TFTP requests carry no MAC
+address, so the registry looks it up in the kernel's ARP table, which has the
+machines on the host's own networks. For machines behind a router, or if the
+registry is in a container without `--network host`, DHCP has to give each
+machine the file named after its MAC address instead:
 
 ```
-# Tag UEFI x86-64 clients
-dhcp-match=set:efi-x64,option:client-arch,7
-
-# Per host: fixed address, tag, and a bootfile named after its MAC
 dhcp-host=52:54:00:12:34:56,set:host1,192.168.1.50
 dhcp-boot=tag:host1,tag:efi-x64,52-54-00-12-34-56.efi,,192.168.1.2
 ```
 
-Assembled UKIs are cached under `<data-dir>/.pxe/cache/`, keyed by image
-content, command line, and stub — re-pushing an image or editing a mapping
-automatically misses stale entries, and deleting the cache directory is
-always safe.
+UEFI HTTP boot fetches the same UKI from the HTTP API instead of over TFTP. The
+machine must be able to reach the API without logging in, so have the reverse
+proxy let through only `GET` and `HEAD` requests for `/v1/pxe/<mac>/uki`:
 
-**Security note:** TFTP cannot sit behind the nginx front, so `--pxe`
-exposes an unauthenticated surface: anyone who can reach UDP 69 and knows
-(or guesses) a mapped MAC can download that machine's UKI, which contains
-the image's kernel, initrd, and command line. Netboot images are
-unencrypted by design — don't bake secrets into them, and keep the TFTP
-port on a trusted network segment. Every TFTP request is logged with its
-peer address.
+```
+# Tag UEFI x86-64 HTTP boot clients, which only accept offers for HTTPClient
+dhcp-match=set:efi-http,option:client-arch,16
+dhcp-option-force=tag:efi-http,60,HTTPClient
+
+dhcp-host=52:54:00:12:34:56,set:host1,192.168.1.50
+dhcp-boot=tag:host1,tag:efi-http,http://192.168.1.2:3000/v1/pxe/52-54-00-12-34-56/uki
+```
+
+To see which image a machine would boot:
+
+```sh
+curl http://registry:3000/v1/pxe/52:54:00:12:34:56
+```
+
+**Security note:** TFTP and NVMe/TCP cannot sit behind the nginx front, so
+`--pxe` exposes unauthenticated surfaces: anyone who can reach UDP 69 and knows
+(or guesses) the MAC address of a machine can download its UKI, and with the
+image's ID that's in it, read the image's whole disk over TCP 4420, including
+password hashes. Nothing can be written. Don't bake secrets into images that are
+netbooted, and keep both ports on a trusted network segment: neither protocol is
+encrypted. Every TFTP request and NVMe/TCP connection is logged with its peer
+address.

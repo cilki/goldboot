@@ -96,6 +96,13 @@ a secret alone doesn't discard checkpoints.
    extensions `goldboot lsp` checks against, so a newtype is written as its
    value (`minimum_size: "16G"`, not `MinimumSize("16G")`). Parse RON in
    tests with it too.
+   An OS that can be netbooted has `netboot: Option<Netboot>`, which `#[Os]`
+   reads too, and returns the kernel and an initrd in its `BuildOutput`. The
+   initrd has the init from `builder::netboot::init`, which gets the root
+   filesystem from the registry's NVMe/TCP server (`src/pxe/nvme.rs`), and what
+   that needs: busybox with udhcpc's script, network drivers, `nvme-tcp`,
+   `overlay`, and the filesystem's module (see `netboot_payload` in
+   `alpine_linux`).
 4. Implement `BuildImage` with a `build()` method. We need to manipulate the VM
    until we get to a shell so we can finish the install through goldboot-agent
    (`prepare_agent()` attaches its drive, `qemu.start_agent()` starts it from a

@@ -270,6 +270,7 @@ fn info(label: &str, value: impl Into<SharedString>) -> InfoRow {
     InfoRow {
         label: label.into(),
         value: value.into(),
+        warn: false,
     }
 }
 
@@ -1798,6 +1799,10 @@ impl Controller {
                 images.sort_by(|a, b| a.name.cmp(&b.name).then(b.timestamp.cmp(&a.timestamp)));
                 for image in images {
                     let screen = self.screenshot(&image.id);
+                    let conflicts = image
+                        .netboot
+                        .as_ref()
+                        .is_some_and(|n| !n.conflicts.is_empty());
                     rows.push((
                         Row::Registry {
                             name: image.name.clone(),
@@ -1808,11 +1813,13 @@ impl Controller {
                             thumbnail: screen.cloned().unwrap_or_default(),
                             badge: format::arch(&image.arch).into(),
                             subtitle: format!(
-                                "{} expanded · built {}",
+                                "{} expanded · built {}{}",
                                 format::size(image.size),
-                                format::timestamp(image.timestamp)
+                                format::timestamp(image.timestamp),
+                                if conflicts { " · netboot conflict" } else { "" }
                             )
                             .into(),
+                            subtitle_warn: conflicts,
                             ..item(format!("{}:{}", image.name, image.tag))
                         },
                     ));
@@ -2111,6 +2118,17 @@ impl Controller {
                         info("Built", format::timestamp(entry.timestamp)),
                         info("ID", entry.id.chars().take(12).collect::<String>()),
                     ]);
+                    if let Some(netboot) = &entry.netboot {
+                        let mut machines = netboot.macs.join(", ");
+                        if netboot.superseded {
+                            machines += " (they boot a newer build)";
+                        }
+                        rows.push(info("Netboots", machines));
+                        rows.extend(netboot.conflicts.iter().map(|conflict| InfoRow {
+                            warn: true,
+                            ..info("⚠ Conflict", conflict.to_string())
+                        }));
+                    }
                 }
                 (format!("{name}:{tag}"), rows)
             }
@@ -2463,6 +2481,7 @@ mod tests {
                 id: name.into(),
                 os: Vec::new(),
                 has_screenshot: false,
+                netboot: None,
             }],
             builds: Vec::new(),
             vms: Vec::new(),

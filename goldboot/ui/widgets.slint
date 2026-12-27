@@ -30,6 +30,7 @@ export struct ListItem {
 export struct InfoRow {
     label: string,
     value: string,
+    warn: bool,
 }
 
 // A key and what it does. Clicking it does the same as pressing the key.
@@ -418,7 +419,7 @@ export component InfoPanel inherits Rectangle {
             Text {
                 horizontal-stretch: 1;
                 text: row.value;
-                color: Theme.text;
+                color: row.warn ? Theme.danger : Theme.text;
                 font-family: Theme.mono;
                 font-size: 12px;
                 wrap: word-wrap;

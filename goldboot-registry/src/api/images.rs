@@ -1,7 +1,11 @@
 //! Image endpoints: list, manifest, clusters, pull, screenshot, push, delete.
 
 use super::{ApiError, blocking};
-use crate::{storage::Storage, vms::VmManager};
+use crate::{
+    pxe::targets::{Target, Targets},
+    storage::Storage,
+    vms::VmManager,
+};
 use anyhow::Result;
 use axum::{
     Json,
@@ -24,26 +28,31 @@ use tracing::{info, warn};
 pub async fn list(storage: Extension<Arc<Storage>>) -> Result<Json<ImageListResponse>, ApiError> {
     let storage = storage.0.clone();
     let images = blocking(move || {
-        let mut out = Vec::new();
+        let mut images = Vec::new();
         for (name, tag) in storage.list()? {
             let path = storage.image_path(&name, &tag)?;
             match ImageHandle::open(&path) {
-                Ok(h) => out.push(RegistryImageEntry {
-                    name,
-                    tag,
-                    size: h.primary_header.size,
-                    file_size: h.file_size,
-                    arch: h.primary_header.arch,
-                    timestamp: h.primary_header.timestamp,
-                    os: h.primary_header.elements.iter().map(|e| e.os()).collect(),
-                    has_screenshot: h.primary_header.screenshot_region().is_some(),
-                    // `h.id` is the content_id hex string (cluster-region SHA256).
-                    id: h.id,
-                }),
+                Ok(h) => images.push((Target::new(&name, &tag, &h), h)),
                 Err(e) => warn!(error = ?e, path = %path.display(), "skipping unreadable image"),
             }
         }
-        Ok(out)
+        let targets = Targets::new(images.iter().map(|(target, _)| target.clone()).collect());
+        Ok(images
+            .into_iter()
+            .map(|(Target { name, tag, .. }, h)| RegistryImageEntry {
+                netboot: targets.status(&name, &tag, h.primary_header.netboot_macs()),
+                name,
+                tag,
+                size: h.primary_header.size,
+                file_size: h.file_size,
+                arch: h.primary_header.arch,
+                timestamp: h.primary_header.timestamp,
+                os: h.primary_header.elements.iter().map(|e| e.os()).collect(),
+                has_screenshot: h.primary_header.screenshot_region().is_some(),
+                // `h.id` is the content_id hex string (cluster-region SHA256).
+                id: h.id,
+            })
+            .collect())
     })
     .await?;
     Ok(Json(ImageListResponse { images }))
@@ -209,6 +218,7 @@ pub async fn push(
             tag = %tag,
             bytes = written
         );
+        Targets::warn_about(&storage, &name, &tag);
         Ok(())
     })
     .await?;

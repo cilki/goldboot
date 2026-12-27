@@ -47,6 +47,8 @@ fn start_registry_with_url() -> Result<(TempDir, tokio::runtime::Runtime, Client
         max_upload_size: 16 * 1024 * 1024,
         pxe: false,
         tftp_bind: "127.0.0.1:0".to_string(),
+        nvme_bind: "127.0.0.1:0".parse()?,
+        nvme_address: None,
         pxe_stub: vec![],
     };
 

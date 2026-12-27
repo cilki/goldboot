@@ -39,7 +39,7 @@ fn list(registry: &RegistryArgs) -> Result<()> {
         "{:50} {:12} {:12} {:31} {:12}",
         "Image", "Minimum Size", "Disk Size", "Build Date", "Content ID"
     );
-    for entry in images {
+    for entry in &images {
         println!(
             "{:50} {:12} {:12} {:31} {}",
             render_ref(Some(host_display), &entry.name, &entry.tag),
@@ -50,6 +50,18 @@ fn list(registry: &RegistryArgs) -> Result<()> {
                 .to_rfc2822(),
             &entry.id[..entry.id.len().min(12)],
         );
+    }
+
+    // From the side of the image that's served, so each is shown once
+    for entry in &images {
+        for conflict in entry.netboot.iter().flat_map(|n| &n.conflicts) {
+            if conflict.served {
+                eprintln!(
+                    "Warning: netboot conflict of {}:{}: {conflict}",
+                    entry.name, entry.tag
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -82,6 +94,21 @@ fn info(reference: &str, registry: &RegistryArgs) -> Result<()> {
             None => "no".to_string(),
         }
     );
+    let netboot = image
+        .client
+        .list_images()?
+        .into_iter()
+        .find(|entry| entry.name == image.name && entry.tag == image.tag)
+        .and_then(|entry| entry.netboot);
+    if let Some(netboot) = netboot {
+        println!("  Machines:  {}", netboot.macs.join(", "));
+        if netboot.superseded {
+            println!("  Machines boot a newer build of this image instead");
+        }
+        for conflict in netboot.conflicts {
+            println!("  Conflict:  {conflict}");
+        }
+    }
     println!("Elements:    {}", primary_header.elements.len());
     for (i, element) in primary_header.elements.iter().enumerate() {
         println!("  [{}] os={} name={}", i, element.os(), element.name());

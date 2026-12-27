@@ -1,4 +1,4 @@
-use crate::qcow::Qcow3;
+use crate::{mac::MacPattern, qcow::Qcow3};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, aead::Aead};
 use anyhow::{Context, Result, bail};
 use binrw::{BinRead, BinReaderExt, BinWrite, binrw};
@@ -10,12 +10,14 @@ use std::{
     fs::File,
     io::{BufReader, Cursor, Read, Seek, SeekFrom, Take, Write},
     ops::Range,
+    os::unix::fs::FileExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 use strum::{Display, EnumIter};
 use tracing::{debug, info, trace, warn};
 
+pub mod mac;
 pub mod qcow;
 
 /// Supported system architectures for goldboot images.
@@ -337,7 +339,7 @@ impl ElementHeader {
 #[brw(magic = b"\xc0\x1d\xb0\x01", big)]
 pub struct PrimaryHeader {
     /// Format version
-    #[br(assert((2..=4).contains(&version)))]
+    #[br(assert((2..=5).contains(&version)))]
     pub version: u8,
 
     /// Total size of all blocks combined in bytes
@@ -410,6 +412,23 @@ pub struct PrimaryHeader {
     /// absent).
     #[br(if(version >= 4))]
     pub screenshot_size: Option<u64>,
+
+    /// Which machines netboot the image (format v5+).
+    #[br(if(version >= 5))]
+    pub netboot_macs: Option<NetbootMacs>,
+}
+
+/// The patterns of the MAC addresses of machines that netboot an image.
+#[binrw]
+#[derive(Debug, Eq, PartialEq, Clone, Default)]
+#[brw(big)]
+pub struct NetbootMacs {
+    #[br(temp)]
+    #[bw(try_calc = u16::try_from(patterns.len()))]
+    count: u16,
+
+    #[br(count = count)]
+    pub patterns: Vec<MacPattern>,
 }
 
 impl PrimaryHeader {
@@ -441,6 +460,13 @@ impl PrimaryHeader {
         self.netboot_offset
             .zip(self.netboot_size)
             .filter(|&(offset, size)| offset != 0 && size != 0)
+    }
+
+    /// The patterns of the MAC addresses of machines that netboot the image.
+    pub fn netboot_macs(&self) -> &[MacPattern] {
+        self.netboot_macs
+            .as_ref()
+            .map_or(&[], |macs| macs.patterns.as_slice())
     }
 
     /// Byte range `(offset, size)` of the screenshot section, or `None` if
@@ -593,6 +619,10 @@ pub struct NetbootAssets {
 
     /// Kernel command line
     pub cmdline: String,
+
+    /// The machines that netboot the image. Kept in the [`PrimaryHeader`]
+    /// rather than the section, where they're quick to look up.
+    pub macs: Vec<MacPattern>,
 }
 
 impl NetbootSection {
@@ -605,12 +635,13 @@ impl NetbootSection {
         })
     }
 
-    /// Decompress the section back into usable assets.
-    pub fn into_assets(self) -> Result<NetbootAssets> {
+    /// Decompress the section back into usable assets for the given machines.
+    pub fn into_assets(self, macs: Vec<MacPattern>) -> Result<NetbootAssets> {
         Ok(NetbootAssets {
             kernel: zstd::decode_all(Cursor::new(self.kernel))?,
             initrd: zstd::decode_all(Cursor::new(self.initrd))?,
             cmdline: String::from_utf8_lossy(&self.cmdline).into_owned(),
+            macs,
         })
     }
 }
@@ -954,6 +985,78 @@ pub fn parse_manifest(blob: &ManifestBlob, password: Option<String>) -> Result<M
     })
 }
 
+/// Random access to the disk of an image, without expanding it first.
+///
+/// The image file is held open, so the disk stays readable when the image is
+/// deleted or replaced.
+pub struct DiskReader {
+    file: File,
+    size: u64,
+    header: ProtectedHeader,
+    cipher: Aes256Gcm,
+    /// The blocks that aren't zero, by their offset
+    blocks: Vec<DigestTableEntry>,
+    nonce_idx_by_offset: HashMap<u64, usize>,
+}
+
+impl DiskReader {
+    /// The size of the disk in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Fill `buf` with the disk's contents at `offset`. What's past the end of
+    /// the disk reads as zeros.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        buf.fill(0);
+        let end = offset + buf.len() as u64;
+        let block_size = u64::from(self.header.block_size);
+        let first = self
+            .blocks
+            .partition_point(|block| block.block_offset + block_size <= offset);
+
+        for block in self.blocks[first..]
+            .iter()
+            .take_while(|block| block.block_offset < end)
+        {
+            let data = self.read_block(block)?;
+            let from = offset.max(block.block_offset);
+            let to = end.min(block.block_offset + data.len() as u64);
+            if from < to {
+                buf[(from - offset) as usize..(to - offset) as usize].copy_from_slice(
+                    &data[(from - block.block_offset) as usize..(to - block.block_offset) as usize],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn read_block(&self, block: &DigestTableEntry) -> Result<Vec<u8>> {
+        let offset = block.cluster_offset;
+        let mut size = [0u8; 4];
+        self.file.read_exact_at(&mut size, offset)?;
+        let size = u32::from_be_bytes(size);
+        if u64::from(size) > u64::from(self.header.block_size) * 4 {
+            bail!("cluster at offset {offset} declares an excessive size of {size}");
+        }
+        let mut data = vec![0u8; size as usize];
+        self.file
+            .read_exact_at(&mut data, offset + 4)
+            .with_context(|| format!("read cluster at offset {offset}"))?;
+        let data = decode_cluster(
+            &self.header,
+            &self.cipher,
+            self.nonce_idx_by_offset[&offset],
+            data,
+            offset,
+        )?;
+        if Sha256::digest(&data)[..] != block.digest {
+            bail!("cluster at offset {offset} doesn't match its digest: the image is corrupt");
+        }
+        Ok(data)
+    }
+}
+
 /// The identity and encryption config written into a goldboot image when it is
 /// created from a qcow source. Grouping these together keeps `from_qcow`'s
 /// signature focused on the I/O it performs (source, destination, progress).
@@ -1094,6 +1197,25 @@ impl ImageHandle {
         })
     }
 
+    /// Open the disk of an image that isn't encrypted for random access.
+    pub fn disk_reader(&self) -> Result<DiskReader> {
+        self.plain_directory()?;
+        let manifest = self.load(None)?;
+        let nonce_idx_by_offset = build_cluster_ordinal_map(&manifest.digest_table.digest_table);
+        let mut blocks = manifest.digest_table.digest_table;
+        blocks.sort_unstable_by_key(|block| block.block_offset);
+        Ok(DiskReader {
+            file: File::open(&self.path)?,
+            size: manifest.primary_header.size,
+            cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(
+                manifest.protected_header.cluster_key,
+            )),
+            header: manifest.protected_header,
+            blocks,
+            nonce_idx_by_offset,
+        })
+    }
+
     /// Read and decompress the image's netboot payload, if any. Returns
     /// `None` for images without one; a present-but-unreadable section
     /// (e.g. truncated by a client that predates the format) is also
@@ -1104,7 +1226,7 @@ impl ImageHandle {
             NETBOOT_SECTION_CAP,
             "netboot",
         )?
-        .map(NetbootSection::into_assets)
+        .map(|section| section.into_assets(self.primary_header.netboot_macs().to_vec()))
         .transpose()
     }
 
@@ -1493,7 +1615,7 @@ impl ImageWriter {
         // The directory, content_id and trailing section fields are filled in
         // by finish(), once everything else has been written
         let primary_header = PrimaryHeader {
-            version: 4,
+            version: 5,
             arch,
             size,
             directory_nonce: rng.random(),
@@ -1513,6 +1635,13 @@ impl ImageWriter {
             netboot_size: Some(0),
             screenshot_offset: Some(0),
             screenshot_size: Some(0),
+            // An encrypted image doesn't get the netboot payload either
+            netboot_macs: Some(NetbootMacs {
+                patterns: match &netboot {
+                    Some(netboot) if !encrypted => netboot.macs.clone(),
+                    _ => vec![],
+                },
+            }),
         };
 
         // The protected header precedes the clusters, so it's written before
@@ -1766,6 +1895,60 @@ mod tests {
         manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         assert_eq!(std::fs::read(&dest_path)?, blocks[0]);
+        Ok(())
+    }
+
+    /// Reads that span blocks, and ones shorter than a block, return the same
+    /// bytes as the disk the image is written to, including the parts that
+    /// aren't in the image because they're zero.
+    #[test]
+    fn disk_reader_reads_any_range() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let mut writer = ImageWriter::create(
+            &img_path,
+            ImageConfig {
+                name: "synthetic".to_string(),
+                tag: "test".to_string(),
+                arch: ImageArch::Amd64,
+                metadata: vec![],
+                password: None,
+                netboot: None,
+                screenshot: None,
+            },
+            4 * 4096 + 1000,
+            4096,
+            4,
+        )?;
+        // The second block is zero, the third repeats the first, and the last
+        // is cut off by the end of the disk
+        let block = |seed: usize, len: usize| -> Vec<u8> {
+            (0..len).map(|i| (i * seed % 251) as u8).collect()
+        };
+        writer.push(0, block(3, 4096))?;
+        writer.push(2 * 4096, block(3, 4096))?;
+        writer.push(3 * 4096, block(5, 4096))?;
+        writer.push(4 * 4096, block(7, 1000))?;
+        writer.finish()?;
+
+        let mut disk = vec![0; 4 * 4096 + 1000];
+        disk[..4096].copy_from_slice(&block(3, 4096));
+        disk[2 * 4096..3 * 4096].copy_from_slice(&block(3, 4096));
+        disk[3 * 4096..4 * 4096].copy_from_slice(&block(5, 4096));
+        disk[4 * 4096..].copy_from_slice(&block(7, 1000));
+
+        let reader = ImageHandle::open(&img_path)?.disk_reader()?;
+        assert_eq!(reader.size(), disk.len() as u64);
+        // It doesn't need the file's name anymore
+        std::fs::remove_file(&img_path)?;
+        for start in (0..disk.len()).step_by(500) {
+            for len in [1, 512, 4096, 9000, disk.len()] {
+                let end = (start + len).min(disk.len());
+                let mut buf = vec![0xEE; end - start];
+                reader.read_at(start as u64, &mut buf)?;
+                assert!(buf == disk[start..end], "{start}..{end}");
+            }
+        }
         Ok(())
     }
 
@@ -2106,6 +2289,7 @@ mod tests {
             kernel: b"KERNEL-MARKER-BYTES".repeat(100),
             initrd: b"INITRD-MARKER-BYTES".repeat(200),
             cmdline: "root=UUID=1234 rw quiet".to_string(),
+            macs: vec!["52:54:00:*".parse().unwrap()],
         }
     }
 
@@ -2122,7 +2306,7 @@ mod tests {
         build_synthetic_image(&img_path, &blocks, block_size, None, Some(&assets))?;
 
         let handle = ImageHandle::open(&img_path)?;
-        assert_eq!(handle.primary_header.version, 4);
+        assert_eq!(handle.primary_header.version, 5);
         assert!(handle.primary_header.netboot_region().is_some());
         let read_back = handle.read_netboot()?.expect("netboot section present");
         assert_eq!(read_back, assets);
@@ -2212,6 +2396,7 @@ mod tests {
             netboot_size: None,
             screenshot_offset: None,
             screenshot_size: None,
+            netboot_macs: None,
         };
         let mut v2_bytes = Cursor::new(Vec::new());
         header.write(&mut v2_bytes)?;
@@ -2248,7 +2433,13 @@ mod tests {
         v4.screenshot_size = Some(0);
         let mut v4_bytes = Cursor::new(Vec::new());
         v4.write(&mut v4_bytes)?;
-        assert_eq!(v4_bytes.into_inner().len(), v3_bytes.len() + 16);
+        let v4_bytes = v4_bytes.into_inner();
+        assert_eq!(v4_bytes.len(), v3_bytes.len() + 16);
+
+        // Nor does a v4 header grow v5 fields
+        let parsed: PrimaryHeader = Cursor::new(&v4_bytes).read_be()?;
+        assert_eq!(parsed.netboot_macs, None);
+        assert!(parsed.netboot_macs().is_empty());
         Ok(())
     }
 }

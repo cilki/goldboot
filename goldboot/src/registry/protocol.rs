@@ -28,6 +28,51 @@ pub struct RegistryImageEntry {
     /// served at `GET /v1/images/{name}/tags/{tag}/screenshot`.
     #[serde(default)]
     pub has_screenshot: bool,
+    /// Which machines netboot the image, if any do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netboot: Option<ImageNetboot>,
+}
+
+/// Which machines netboot an image.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageNetboot {
+    /// Patterns of the machines' MAC addresses (e.g. `52:54:00:*`).
+    pub macs: Vec<String>,
+    /// Whether there's a newer build of the image, which machines boot
+    /// instead of this one.
+    #[serde(default)]
+    pub superseded: bool,
+    #[serde(default)]
+    pub conflicts: Vec<NetbootConflict>,
+}
+
+/// Another image that some of the same machines are supposed to netboot.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NetbootConflict {
+    /// The other image, as `<name>:<tag>`.
+    pub image: String,
+    /// Patterns of the MAC addresses that both images are for.
+    pub macs: Vec<String>,
+    /// Whether machines boot this image rather than the other one.
+    pub served: bool,
+}
+
+impl std::fmt::Display for NetbootConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { image, macs, .. } = self;
+        let macs = macs.join(", ");
+        if self.served {
+            write!(
+                f,
+                "{image} is for {macs} too, but was built earlier, so machines boot this image"
+            )
+        } else {
+            write!(
+                f,
+                "{image} is for {macs} too, and was built later, so machines boot that one"
+            )
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -149,38 +194,12 @@ pub struct ErrorResponse {
     pub message: String,
 }
 
-/// A PXE netboot mapping: which image a machine with the given MAC address
-/// boots. Served and managed at `/v1/pxe`.
+/// The image that a machine netboots. Served at `GET /v1/pxe/{mac}`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct PxeMappingEntry {
-    /// Normalized MAC address: lowercase, dash-separated
-    /// (`aa-bb-cc-dd-ee-ff`).
+pub struct PxeResponse {
     pub mac: String,
-
-    /// Image name in the registry.
-    pub name: String,
-
-    /// Image tag in the registry.
-    pub tag: String,
-
-    /// Overrides the kernel command line stored in the image's netboot
-    /// section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cmdline: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct PxeMappingListResponse {
-    pub mappings: Vec<PxeMappingEntry>,
-}
-
-/// `PUT /v1/pxe/{mac}` request body; the MAC comes from the path.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct PxeMappingRequest {
     pub name: String,
     pub tag: String,
-    #[serde(default)]
-    pub cmdline: Option<String>,
 }
 
 // ── Operating systems ───────────────────────────────────────────────────────

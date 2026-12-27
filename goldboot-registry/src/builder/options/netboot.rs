@@ -1,18 +1,32 @@
-use crate::builder::prompt::{Prompt, Prompter};
-use anyhow::Result;
+use crate::builder::prompt::Prompt;
+use anyhow::{Context, Result, ensure};
+use goldboot_image::mac::MacPattern;
 use serde::{Deserialize, Serialize};
-use smart_default::SmartDefault;
 
-/// Whether to capture a netboot payload (kernel, initrd, and kernel command
-/// line) from the installed system and embed it in the image so the registry
-/// can serve it over PXE. Requires an unencrypted image.
-#[derive(Clone, Serialize, Deserialize, Debug, SmartDefault)]
-pub struct Netboot(pub bool);
+/// Netboots machines into the image, with their root filesystem on the
+/// registry. Requires an unencrypted image.
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct Netboot {
+    /// MAC addresses of the machines, where `*` stands for any octet and, at
+    /// the end, for all that remain: `"52:54:00:12:34:56"`, `"52:54:00:*"` or
+    /// `"*"`. If several images match a machine, it boots the one whose
+    /// pattern is the most specific.
+    pub macs: Vec<String>,
+}
 
-impl Prompt for Netboot {
-    fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        self.0 = prompter.confirm("Capture a netboot payload for PXE booting?", self.0)?;
-
-        Ok(())
+impl Netboot {
+    pub fn patterns(&self) -> Result<Vec<MacPattern>> {
+        ensure!(
+            !self.macs.is_empty(),
+            "netboot: `macs` is empty, so no machine would boot the image"
+        );
+        self.macs
+            .iter()
+            .map(|mac| mac.parse())
+            .collect::<Result<_>>()
+            .context("netboot")
     }
 }
+
+// Only configured in goldboot.ron
+impl Prompt for Netboot {}

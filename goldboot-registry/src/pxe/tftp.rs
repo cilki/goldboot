@@ -1,15 +1,24 @@
 //! TFTP server for PXE clients.
 //!
-//! The canonical request path is `<aa-bb-cc-dd-ee-ff>.efi` — TFTP requests
-//! carry no MAC address, so the operator's DHCP server hands each host a
-//! bootfile name containing its own MAC (e.g. dnsmasq per-host
-//! `dhcp-boot`). See the registry README for a worked example.
+//! Every machine can request the same path, [`BOOT_FILE`]. TFTP requests carry
+//! no MAC address, but the kernel knows the ones of machines on the networks
+//! that this host is on. For machines that are behind a router, or if the
+//! registry can't see the network (e.g. in a container), the DHCP server has to
+//! hand out `<aa-bb-cc-dd-ee-ff>.efi` instead.
 
 use super::{PxeError, PxeState};
 use async_tftp::packet;
 use async_tftp::server::Handler;
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use goldboot_image::mac::MacAddress;
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 use tracing::{info, warn};
+
+/// The path that gives each machine its own image.
+const BOOT_FILE: &str = "netboot.efi";
 
 pub struct TftpHandler {
     state: Arc<PxeState>,
@@ -23,12 +32,31 @@ impl TftpHandler {
 
 /// Extract the MAC from a TFTP request path: optional leading `/` and
 /// `uki/` prefix, optional `.efi` suffix, any supported MAC form between.
-fn mac_from_path(path: &Path) -> Option<String> {
+fn mac_from_path(path: &Path) -> Option<MacAddress> {
     let path = path.to_str()?;
     let path = path.trim_start_matches('/');
     let path = path.strip_prefix("uki/").unwrap_or(path);
     let path = path.strip_suffix(".efi").unwrap_or(path);
-    super::mapping::normalize_mac(path).ok()
+    path.parse().ok()
+}
+
+/// The MAC address of a machine on one of this host's networks.
+fn mac_from_ip(ip: IpAddr) -> Option<MacAddress> {
+    let table = std::fs::read_to_string("/proc/net/arp").ok()?;
+    find_neighbor(&table, ip.to_canonical())
+}
+
+/// Look up an address in the kernel's ARP table, whose columns are the IP
+/// address, hardware type, flags, MAC address, mask, and device.
+fn find_neighbor(table: &str, ip: IpAddr) -> Option<MacAddress> {
+    table.lines().skip(1).find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let [address, _, flags, mac, ..] = columns[..] else {
+            return None;
+        };
+        // Without flags, the kernel is still waiting for an answer
+        (address.parse() == Ok(ip) && flags != "0x0").then(|| mac.parse().ok())?
+    })
 }
 
 impl Handler for TftpHandler {
@@ -44,13 +72,25 @@ impl Handler for TftpHandler {
         // HTTP API expects), so log every request with the peer address.
         info!(client = %client, path = %path.display(), "TFTP read request");
 
-        let Some(mac) = mac_from_path(path) else {
-            warn!(client = %client, path = %path.display(), "TFTP path is not a MAC address");
+        let mac = if path.to_str().map(|p| p.trim_start_matches('/')) == Some(BOOT_FILE) {
+            let Some(mac) = mac_from_ip(client.ip()) else {
+                warn!(
+                    client = %client,
+                    "The machine's MAC address is unknown; have DHCP give it <MAC address>.efi to boot"
+                );
+                return Err(packet::Error::FileNotFound);
+            };
+            mac
+        } else if let Some(mac) = mac_from_path(path) {
+            mac
+        } else {
+            warn!(client = %client, path = %path.display(), "There's no such file to boot");
             return Err(packet::Error::FileNotFound);
         };
 
         let state = self.state.clone();
-        let result = tokio::task::spawn_blocking(move || state.uki_for_mac(&mac))
+        let ip = client.ip();
+        let result = tokio::task::spawn_blocking(move || state.uki_for_mac(mac, ip))
             .await
             .map_err(|_| packet::Error::UnknownError)?;
 
@@ -60,7 +100,7 @@ impl Handler for TftpHandler {
                 info!(client = %client, size = len, "Serving UKI");
                 Ok((futures_util::io::Cursor::new(bytes), Some(len)))
             }
-            Err(e @ (PxeError::NoMapping(_) | PxeError::ImageNotFound(_))) => {
+            Err(e @ PxeError::NoImage(_)) => {
                 warn!(client = %client, error = %e, "TFTP request refused");
                 Err(packet::Error::FileNotFound)
             }
@@ -95,11 +135,24 @@ mod tests {
             "aabbccddeeff",
         ] {
             assert_eq!(
-                mac_from_path(Path::new(path)).as_deref(),
-                Some("aa-bb-cc-dd-ee-ff"),
+                mac_from_path(Path::new(path)),
+                Some(MacAddress([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])),
                 "path '{path}'"
             );
         }
+    }
+
+    #[test]
+    fn neighbors_are_found_in_the_arp_table() {
+        let table = "\
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.1.50     0x1         0x2         52:54:00:12:34:56     *        eth0
+192.168.1.5      0x1         0x0         00:00:00:00:00:00     *        eth0
+";
+        let find = |ip: &str| find_neighbor(table, ip.parse().unwrap()).map(|m| m.to_string());
+        assert_eq!(find("192.168.1.50").as_deref(), Some("52:54:00:12:34:56"));
+        assert_eq!(find("192.168.1.5"), None);
+        assert_eq!(find("192.168.1.51"), None);
     }
 
     #[test]

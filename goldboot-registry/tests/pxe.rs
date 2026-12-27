@@ -2,15 +2,20 @@
 //! assembly through `PxeState`, and the `/v1/pxe` HTTP API.
 
 use anyhow::Result;
-use goldboot::registry::protocol::{PxeMappingEntry, PxeMappingListResponse, PxeMappingRequest};
-use goldboot_image::{NetbootAssets, test_support::build_synthetic_image};
+use goldboot::registry::protocol::{ImageListResponse, PxeResponse};
+use goldboot_image::{NetbootAssets, mac::MacAddress, test_support::build_synthetic_image};
 use goldboot_registry::{
-    pxe::{PxeError, PxeState},
+    pxe::{PxeError, PxeState, RootAddress, nvme},
     storage::Storage,
 };
 use object::read::pe::PeFile64;
 use object::{Object, ObjectSection};
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 use tempfile::TempDir;
 
 fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
@@ -63,21 +68,19 @@ fn sample_assets() -> NetbootAssets {
     NetbootAssets {
         kernel: b"FAKE-KERNEL".repeat(500),
         initrd: b"FAKE-INITRD".repeat(800),
-        cmdline: "root=UUID=abcd rw quiet".to_string(),
+        cmdline: "rw quiet".to_string(),
+        macs: vec!["aa:bb:cc:*".parse().unwrap()],
     }
 }
 
-/// Set up a data dir holding one image (with the given netboot payload and
-/// password) and a PxeState with a synthetic amd64 stub.
-fn setup(
-    netboot: Option<&NetbootAssets>,
-    password: Option<&str>,
-) -> Result<(TempDir, Arc<PxeState>)> {
+/// Set up a data dir holding one image (with the given netboot payload) and a
+/// PxeState with a synthetic amd64 stub.
+fn setup(netboot: Option<&NetbootAssets>) -> Result<(TempDir, Arc<PxeState>)> {
     let dir = TempDir::new()?;
     let image_dir = dir.path().join("img");
     std::fs::create_dir_all(&image_dir)?;
     let blocks = vec![vec![0x42u8; 4096]];
-    build_synthetic_image(&image_dir.join("v1.gb"), &blocks, 4096, password, netboot)?;
+    build_synthetic_image(&image_dir.join("v1.gb"), &blocks, 4096, None, netboot)?;
 
     let stub_path = dir.path().join("stub.efi");
     std::fs::write(&stub_path, synthetic_stub())?;
@@ -85,24 +88,20 @@ fn setup(
     let storage = Arc::new(Storage::new(dir.path())?);
     let state = Arc::new(PxeState::new(
         storage,
-        dir.path(),
         vec![(goldboot_image::ImageArch::Amd64, stub_path)],
+        RootAddress::Port(4420),
     )?);
     Ok((dir, state))
 }
 
-const MAC: &str = "aa-bb-cc-dd-ee-ff";
+const MAC: MacAddress = MacAddress([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-fn map(state: &PxeState, cmdline: Option<&str>) {
-    state
-        .mappings
-        .put(PxeMappingEntry {
-            mac: MAC.to_string(),
-            name: "img".to_string(),
-            tag: "v1".to_string(),
-            cmdline: cmdline.map(str::to_string),
-        })
-        .unwrap();
+/// The content ID of the image made by [`setup`].
+fn content_id(dir: &TempDir) -> String {
+    goldboot_image::ImageHandle::open(dir.path().join("img/v1.gb"))
+        .unwrap()
+        .id
 }
 
 fn section_data<'a>(pe: &'a PeFile64<'a, &'a [u8]>, name: &str) -> Vec<u8> {
@@ -116,95 +115,154 @@ fn section_data<'a>(pe: &'a PeFile64<'a, &'a [u8]>, name: &str) -> Vec<u8> {
 #[test]
 fn uki_for_mac_assembles_from_netboot_section() -> Result<()> {
     let assets = sample_assets();
-    let (dir, state) = setup(Some(&assets), None)?;
-    map(&state, None);
+    let (dir, state) = setup(Some(&assets))?;
 
-    let uki = state.uki_for_mac(MAC).unwrap();
+    let uki = state.uki_for_mac(MAC, CLIENT).unwrap();
     let pe = PeFile64::parse(uki.as_slice()).expect("UKI parses as PE32+");
     assert_eq!(section_data(&pe, ".linux"), assets.kernel);
     assert_eq!(section_data(&pe, ".initrd"), assets.initrd);
-    assert_eq!(section_data(&pe, ".cmdline"), assets.cmdline.as_bytes());
+    // Whichever of the registry's addresses the client reaches
+    let id = content_id(&dir);
+    assert_eq!(
+        String::from_utf8(section_data(&pe, ".cmdline"))?,
+        format!("rw quiet goldboot.root=127.0.0.1:4420/{id} goldboot.mac={MAC}")
+    );
     let osrel = String::from_utf8(section_data(&pe, ".osrel"))?;
     assert!(osrel.contains("img"), "osrel should mention image name: {osrel}");
-
-    // Second call is served from the cache and is identical
-    let cached = state.uki_for_mac(MAC).unwrap();
-    assert_eq!(*cached, *uki);
-    let cache_dir = dir.path().join(".pxe").join("cache");
-    assert_eq!(std::fs::read_dir(&cache_dir)?.count(), 1);
     Ok(())
 }
 
 #[test]
-fn cmdline_override_wins_and_gets_its_own_cache_entry() -> Result<()> {
-    let assets = sample_assets();
-    let (dir, state) = setup(Some(&assets), None)?;
-
-    map(&state, None);
-    let default = state.uki_for_mac(MAC).unwrap();
-
-    map(&state, Some("root=/dev/nvme0n1p2 single"));
-    let overridden = state.uki_for_mac(MAC).unwrap();
-
-    let pe = PeFile64::parse(overridden.as_slice()).unwrap();
-    assert_eq!(
-        section_data(&pe, ".cmdline"),
-        b"root=/dev/nvme0n1p2 single"
-    );
-    assert_ne!(*default, *overridden);
-    let cache_dir = dir.path().join(".pxe").join("cache");
-    assert_eq!(std::fs::read_dir(&cache_dir)?.count(), 2);
-    Ok(())
-}
-
-#[test]
-fn image_without_netboot_section_is_rejected() -> Result<()> {
-    let (_dir, state) = setup(None, None)?;
-    map(&state, None);
-    match state.uki_for_mac(MAC) {
-        Err(PxeError::NoNetboot(msg)) => assert!(msg.contains("img:v1")),
-        other => panic!("expected NoNetboot, got {other:?}"),
+fn machines_without_an_image_are_refused() -> Result<()> {
+    let (_dir, state) = setup(Some(&sample_assets()))?;
+    let other: MacAddress = "11:22:33:44:55:66".parse()?;
+    match state.uki_for_mac(other, CLIENT) {
+        Err(PxeError::NoImage(mac)) => assert_eq!(mac, other),
+        other => panic!("expected NoImage, got {other:?}"),
     }
+
+    // Nor is an image served that isn't for netbooting
+    let (_dir, state) = setup(None)?;
+    assert!(matches!(
+        state.uki_for_mac(MAC, CLIENT),
+        Err(PxeError::NoImage(_))
+    ));
     Ok(())
 }
 
-#[test]
-fn encrypted_image_is_rejected() -> Result<()> {
-    let assets = sample_assets();
-    // netboot payload is skipped for encrypted images at build time, but
-    // the encryption check must fire first regardless
-    let (_dir, state) = setup(Some(&assets), Some("secret"))?;
-    map(&state, None);
-    match state.uki_for_mac(MAC) {
-        Err(PxeError::Encrypted(msg)) => assert!(msg.contains("img:v1")),
-        other => panic!("expected Encrypted, got {other:?}"),
+/// A minimal NVMe/TCP client: one connection, which is one queue.
+struct NvmeQueue(TcpStream);
+
+impl NvmeQueue {
+    /// Returns the status of the `Connect` command too.
+    fn connect(port: u16, queue: u16, nqn: &str) -> Result<(Self, u16)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut request = [0u8; 128];
+        request[2] = 128;
+        request[4] = 128;
+        stream.write_all(&request)?;
+        let mut response = [0u8; 128];
+        stream.read_exact(&mut response)?;
+        assert_eq!(response[0], 1);
+
+        let mut sqe = [0u8; 64];
+        sqe[0] = 0x7f;
+        sqe[4] = 0x01;
+        sqe[42..44].copy_from_slice(&queue.to_le_bytes());
+        sqe[44..46].copy_from_slice(&31u16.to_le_bytes());
+        let mut data = [0u8; 1024];
+        data[256..][..nqn.len()].copy_from_slice(nqn.as_bytes());
+        let mut queue = Self(stream);
+        let (status, _) = queue.command(sqe, &data)?;
+        Ok((queue, status))
     }
-    Ok(())
+
+    /// Send a command, and return its status and the data that came back.
+    fn command(&mut self, mut sqe: [u8; 64], data: &[u8]) -> Result<(u16, Vec<u8>)> {
+        sqe[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+        let mut pdu = vec![4, 0, 72, if data.is_empty() { 0 } else { 72 }];
+        pdu.extend((72 + data.len() as u32).to_le_bytes());
+        pdu.extend(sqe);
+        pdu.extend(data);
+        self.0.write_all(&pdu)?;
+
+        let mut received = vec![];
+        loop {
+            let mut header = [0u8; 24];
+            self.0.read_exact(&mut header)?;
+            let len = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+            if header[0] == 7 {
+                assert_eq!(header[8..10], sqe[2..4]);
+                received.resize(len - 24, 0);
+                self.0.read_exact(&mut received)?;
+            } else {
+                assert_eq!((header[0], len), (5, 24));
+                assert_eq!(header[20..22], sqe[2..4]);
+                let status = u16::from_le_bytes(header[22..24].try_into()?) >> 1;
+                return Ok((status & 0x7ff, received));
+            }
+        }
+    }
+
+    fn io(&mut self, opcode: u8, sector: u64, sectors: u16) -> Result<(u16, Vec<u8>)> {
+        let mut sqe = [0u8; 64];
+        sqe[0] = opcode;
+        sqe[4] = 1;
+        sqe[40..48].copy_from_slice(&sector.to_le_bytes());
+        sqe[48..50].copy_from_slice(&(sectors - 1).to_le_bytes());
+        self.command(sqe, &[])
+    }
 }
 
+/// The root disk of a netbooted machine is the image's, and only that can be
+/// read and nothing written.
 #[test]
-fn unmapped_and_missing_images_are_not_found() -> Result<()> {
-    let assets = sample_assets();
-    let (_dir, state) = setup(Some(&assets), None)?;
+fn root_disk_is_served_over_nvme_tcp() -> Result<()> {
+    let dir = TempDir::new()?;
+    let blocks: Vec<Vec<u8>> = (1..=4u8)
+        .map(|seed| (0..4096).map(|i| (i % 251) as u8 ^ seed).collect())
+        .collect();
+    for (name, netboot) in [("img", Some(sample_assets())), ("plain", None)] {
+        std::fs::create_dir_all(dir.path().join(name))?;
+        let blocks = if name == "img" { &blocks[..] } else { &blocks[1..] };
+        let path = dir.path().join(name).join("v1.gb");
+        build_synthetic_image(&path, blocks, 4096, None, netboot.as_ref())?;
+    }
+    let storage = Arc::new(Storage::new(dir.path())?);
+    let rt = tokio::runtime::Runtime::new()?;
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let port = listener.local_addr()?.port();
+    rt.spawn(nvme::serve(listener, Arc::new(nvme::Disks::new(storage))));
 
-    assert!(matches!(
-        state.uki_for_mac(MAC),
-        Err(PxeError::NoMapping(_))
-    ));
+    // Without a netboot payload, an image isn't there
+    let plain = goldboot_image::ImageHandle::open(dir.path().join("plain/v1.gb"))?.id;
+    for nqn in [format!("{}{plain}", nvme::NQN_PREFIX), "img".to_string()] {
+        assert_eq!(NvmeQueue::connect(port, 0, &nqn)?.1, 0x182);
+    }
 
-    state
-        .mappings
-        .put(PxeMappingEntry {
-            mac: MAC.to_string(),
-            name: "nonexistent".to_string(),
-            tag: "v1".to_string(),
-            cmdline: None,
-        })
-        .unwrap();
-    assert!(matches!(
-        state.uki_for_mac(MAC),
-        Err(PxeError::ImageNotFound(_))
-    ));
+    let nqn = format!("{}{}", nvme::NQN_PREFIX, content_id(&dir));
+    let (mut admin, status) = NvmeQueue::connect(port, 0, &nqn)?;
+    assert_eq!(status, 0);
+    let mut identify = [0u8; 64];
+    identify[0] = 0x06;
+    identify[4] = 1;
+    let (status, namespace) = admin.command(identify, &[])?;
+    assert_eq!((status, namespace.len()), (0, 4096));
+    assert_eq!(namespace[..8], 32u64.to_le_bytes());
+    assert_eq!(namespace[99] & 1, 1, "must be write protected");
+
+    let (mut queue, status) = NvmeQueue::connect(port, 1, &nqn)?;
+    assert_eq!(status, 0);
+    // A machine keeps its disk when the image is deleted
+    std::fs::remove_file(dir.path().join("img/v1.gb"))?;
+    let disk = blocks.concat();
+    assert!(queue.io(2, 0, 32)? == (0, disk.clone()));
+    assert!(queue.io(2, 7, 3)? == (0, disk[7 * 512..10 * 512].to_vec()));
+    // Past the end, and writes
+    assert_eq!(queue.io(2, 31, 2)?, (0x80, vec![]));
+    assert_eq!(queue.io(2, u64::MAX, 2)?, (0x80, vec![]));
+    assert_eq!(queue.io(1, 0, 1)?, (0x20, vec![]));
     Ok(())
 }
 
@@ -235,6 +293,8 @@ fn http_pxe_api_end_to_end() -> Result<()> {
         max_upload_size: 1024 * 1024,
         pxe: true,
         tftp_bind: format!("127.0.0.1:{tftp_port}"),
+        nvme_bind: "127.0.0.1:0".parse()?,
+        nvme_address: None,
         pxe_stub: vec![stub_path.to_string_lossy().into_owned()],
     };
 
@@ -251,7 +311,7 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     // Wait for the server to come up
     let mut up = false;
     for _ in 0..50 {
-        if client.get(format!("{base}/pxe")).send().is_ok() {
+        if client.get(format!("{base}/images")).send().is_ok() {
             up = true;
             break;
         }
@@ -259,27 +319,27 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     }
     assert!(up, "server did not start");
 
-    // PUT with a colon-separated MAC; stored normalized
-    let resp = client
-        .put(format!("{base}/pxe/AA:BB:CC:DD:EE:FF"))
-        .json(&PxeMappingRequest {
-            name: "img".to_string(),
-            tag: "v1".to_string(),
-            cmdline: None,
-        })
-        .send()?;
-    assert_eq!(resp.status(), 201);
-
-    let list: PxeMappingListResponse = client.get(format!("{base}/pxe")).send()?.json()?;
-    assert_eq!(list.mappings.len(), 1);
-    assert_eq!(list.mappings[0].mac, MAC);
+    // Any form of the address will do
+    let served = |mac: &str| -> Result<PxeResponse> {
+        Ok(client
+            .get(format!("{base}/pxe/{mac}"))
+            .send()?
+            .error_for_status()?
+            .json()?)
+    };
+    let expected = PxeResponse {
+        mac: MAC.to_string(),
+        name: "img".to_string(),
+        tag: "v1".to_string(),
+    };
+    assert_eq!(served("AA-BB-CC-DD-EE-FF")?, expected);
 
     // Fetch the UKI over HTTP and verify the payload
     let resp = client.get(format!("{base}/pxe/{MAC}/uki")).send()?;
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers()["content-type"].to_str().unwrap(),
-        "application/efi-image"
+        "application/efi"
     );
     let uki = resp.bytes()?.to_vec();
     let pe = PeFile64::parse(uki.as_slice()).expect("UKI parses as PE32+");
@@ -295,10 +355,28 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     let resp = client.get(format!("{base}/pxe/not-a-mac")).send()?;
     assert_eq!(resp.status(), 400);
 
-    // DELETE then GET → 404
-    let resp = client.delete(format!("{base}/pxe/{MAC}")).send()?;
-    assert_eq!(resp.status(), 204);
-    let resp = client.get(format!("{base}/pxe/{MAC}")).send()?;
-    assert_eq!(resp.status(), 404);
+    // An image for the same machines that appears in the library conflicts
+    // with the first, and both say so
+    std::fs::create_dir_all(dir.path().join("other"))?;
+    std::fs::copy(
+        dir.path().join("img/v1.gb"),
+        dir.path().join("other/v1.gb"),
+    )?;
+    let list: ImageListResponse = client.get(format!("{base}/images")).send()?.json()?;
+    let conflicts: Vec<(String, bool)> = list
+        .images
+        .iter()
+        .flat_map(|image| &image.netboot.as_ref().unwrap().conflicts)
+        .map(|conflict| {
+            assert_eq!(conflict.macs, ["aa:bb:cc:*"]);
+            (conflict.image.clone(), conflict.served)
+        })
+        .collect();
+    // They're equally old, so it goes by name
+    assert_eq!(
+        conflicts,
+        [("other:v1".to_string(), true), ("img:v1".to_string(), false)]
+    );
+    assert_eq!(served(&MAC.to_string())?, expected);
     Ok(())
 }

@@ -1,42 +1,36 @@
 //! PXE netboot support: serves per-MAC UKIs assembled from the netboot
-//! section of images in the registry.
+//! section of images in the registry, and the images' disks, which the
+//! netbooted machines have their root filesystems on.
 
-pub mod mapping;
+pub mod nvme;
+pub mod targets;
 pub mod tftp;
 pub mod uki;
 
 use crate::storage::Storage;
 use anyhow::{Context, Result};
-use goldboot_image::{HeaderEncryptionType, ImageArch, ImageHandle};
-use mapping::MappingStore;
-use sha2::{Digest, Sha256};
+use goldboot_image::{ImageArch, ImageHandle, mac::MacAddress};
+use targets::{Target, Targets};
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    path::PathBuf,
     sync::Arc,
 };
-use tracing::{debug, info};
+use tracing::info;
 
 /// A systemd-boot EFI stub loaded at startup.
 pub struct Stub {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
-    /// SHA256 of the stub bytes, hex-encoded; part of the UKI cache key.
-    pub sha256: String,
 }
 
 /// Why a UKI could not be produced for a MAC address.
 #[derive(Debug)]
 pub enum PxeError {
-    /// No mapping exists for this MAC.
-    NoMapping(String),
-    /// The mapped image is not in the registry.
-    ImageNotFound(String),
-    /// The mapped image is encrypted.
-    Encrypted(String),
-    /// The mapped image has no netboot section.
-    NoNetboot(String),
+    /// No image is for this machine.
+    NoImage(MacAddress),
     /// No EFI stub was configured for the image's architecture.
     NoStub(ImageArch),
     Internal(anyhow::Error),
@@ -45,16 +39,7 @@ pub enum PxeError {
 impl std::fmt::Display for PxeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PxeError::NoMapping(mac) => write!(f, "no PXE mapping for MAC {mac}"),
-            PxeError::ImageNotFound(image) => write!(f, "image {image} not found"),
-            PxeError::Encrypted(image) => write!(
-                f,
-                "image {image} is encrypted; only unencrypted images can be netbooted"
-            ),
-            PxeError::NoNetboot(image) => write!(
-                f,
-                "image {image} has no netboot payload; rebuild it with `netboot: true`"
-            ),
+            PxeError::NoImage(mac) => write!(f, "no image has a `netboot` option for {mac}"),
             PxeError::NoStub(arch) => write!(
                 f,
                 "no EFI stub configured for {arch:?}; pass --pxe-stub for this architecture"
@@ -73,102 +58,94 @@ impl From<anyhow::Error> for PxeError {
 /// Shared state for the TFTP server and the `/v1/pxe` HTTP API.
 pub struct PxeState {
     pub storage: Arc<Storage>,
-    pub mappings: MappingStore,
     pub stubs: HashMap<ImageArch, Stub>,
-    cache_dir: PathBuf,
+    root_address: RootAddress,
+}
+
+/// Where netbooted machines connect to for their root filesystem.
+#[derive(Debug, Clone, Copy)]
+pub enum RootAddress {
+    Fixed(SocketAddr),
+    /// This port of whichever of the host's addresses a machine reaches it at.
+    Port(u16),
+}
+
+impl RootAddress {
+    fn for_client(self, client: IpAddr) -> Result<SocketAddr> {
+        match self {
+            RootAddress::Fixed(address) => Ok(address),
+            RootAddress::Port(port) => {
+                // Connecting a UDP socket sends nothing, but selects the
+                // address that packets to the client come from
+                let client = client.to_canonical();
+                let any: IpAddr = match client {
+                    IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+                    IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+                };
+                let socket = UdpSocket::bind((any, 0))?;
+                socket
+                    .connect((client, port))
+                    .with_context(|| format!("no route to {client}"))?;
+                Ok(SocketAddr::new(socket.local_addr()?.ip(), port))
+            }
+        }
+    }
 }
 
 impl PxeState {
     pub fn new(
         storage: Arc<Storage>,
-        data_dir: &Path,
         stub_paths: Vec<(ImageArch, PathBuf)>,
+        root_address: RootAddress,
     ) -> Result<Self> {
         let mut stubs = HashMap::new();
         for (arch, path) in stub_paths {
             let bytes = fs::read(&path)
                 .with_context(|| format!("read EFI stub {}", path.display()))?;
-            let sha256 = hex::encode(Sha256::digest(&bytes));
             info!(arch = ?arch, path = %path.display(), size = bytes.len(), "Loaded EFI stub");
-            stubs.insert(
-                arch,
-                Stub {
-                    path,
-                    bytes,
-                    sha256,
-                },
-            );
+            stubs.insert(arch, Stub { path, bytes });
         }
-
-        let cache_dir = data_dir.join(".pxe").join("cache");
-        fs::create_dir_all(&cache_dir)
-            .with_context(|| format!("create UKI cache dir {}", cache_dir.display()))?;
 
         Ok(Self {
             storage,
-            mappings: MappingStore::load(data_dir)?,
             stubs,
-            cache_dir,
+            root_address,
         })
     }
 
-    /// Produce the UKI for a (normalized) MAC address, assembling and
-    /// caching it on first use. Blocking — call from `spawn_blocking`.
-    ///
-    /// The cache is content-addressed over (image content, effective
-    /// cmdline override, stub), so re-pushed images and edited mappings
-    /// naturally miss the old entries; stale cache files are inert and
-    /// deleting the cache directory is always safe.
-    pub fn uki_for_mac(&self, mac: &str) -> Result<Vec<u8>, PxeError> {
-        let entry = self
-            .mappings
-            .get(mac)
-            .ok_or_else(|| PxeError::NoMapping(mac.to_string()))?;
-        let image_ref = format!("{}:{}", entry.name, entry.tag);
+    /// The image that a machine netboots.
+    pub fn target(&self, mac: MacAddress) -> Result<Target, PxeError> {
+        let targets = Targets::scan(&self.storage)?;
+        targets.find(mac).cloned().ok_or(PxeError::NoImage(mac))
+    }
 
-        let path = self
-            .storage
-            .image_path(&entry.name, &entry.tag)
-            .map_err(PxeError::Internal)?;
-        if !path.is_file() {
-            return Err(PxeError::ImageNotFound(image_ref));
-        }
-        let handle = ImageHandle::open(&path)
-            .with_context(|| format!("open image {image_ref}"))
-            .map_err(PxeError::Internal)?;
-        if handle.primary_header.encryption_type != HeaderEncryptionType::None {
-            return Err(PxeError::Encrypted(image_ref));
-        }
+    /// Assemble the UKI for the machine with the given MAC address, requested
+    /// by `client`. Blocking — call from `spawn_blocking`.
+    ///
+    /// It takes about as long as reading it from a cache would, and every
+    /// machine's is different, so it's done again for each request.
+    pub fn uki_for_mac(&self, mac: MacAddress, client: IpAddr) -> Result<Vec<u8>, PxeError> {
+        let Target { name, tag, .. } = self.target(mac)?;
+        let image_ref = format!("{name}:{tag}");
+        let handle = ImageHandle::open(self.storage.image_path(&name, &tag)?)
+            .with_context(|| format!("open image {image_ref}"))?;
 
         let arch = handle.primary_header.arch;
         let stub = self.stubs.get(&arch).ok_or(PxeError::NoStub(arch))?;
 
-        let cache_key = {
-            let mut hasher = Sha256::new();
-            hasher.update(handle.primary_header.content_id);
-            hasher.update([0]);
-            hasher.update(entry.cmdline.as_deref().unwrap_or(""));
-            hasher.update([0]);
-            hasher.update(&stub.sha256);
-            hasher.update([0]);
-            hasher.update(b"v1");
-            hex::encode(hasher.finalize())
-        };
-        let cache_path = self.cache_dir.join(format!("{cache_key}.efi"));
-        if let Ok(bytes) = fs::read(&cache_path) {
-            debug!(mac, image = %image_ref, "Serving cached UKI");
-            return Ok(bytes);
-        }
-
         let assets = handle
-            .read_netboot()
-            .map_err(PxeError::Internal)?
-            .ok_or_else(|| PxeError::NoNetboot(image_ref.clone()))?;
-        let cmdline = entry.cmdline.as_deref().unwrap_or(&assets.cmdline);
-        let osrel = os_release(&entry.name, &entry.tag);
+            .read_netboot()?
+            .with_context(|| format!("image {image_ref} has no readable netboot payload"))?;
+        // Read by the init in the image's netboot initrd
+        let root = self.root_address.for_client(client)?;
+        let cmdline = format!(
+            "{} goldboot.root={root}/{} goldboot.mac={mac}",
+            assets.cmdline, handle.id
+        );
+        let osrel = os_release(&name, &tag);
 
-        info!(mac, image = %image_ref, %cmdline, "Assembling UKI");
-        let uki = uki::assemble_uki(
+        info!(%mac, image = %image_ref, %cmdline, "Assembling UKI");
+        uki::assemble_uki(
             &stub.bytes,
             &uki::UkiSections {
                 osrel: osrel.as_bytes(),
@@ -177,15 +154,7 @@ impl PxeState {
                 linux: &assets.kernel,
             },
         )
-        .map_err(PxeError::Internal)?;
-
-        // Cache atomically; serving proceeds even if caching fails.
-        let tmp = cache_path.with_extension("efi.partial");
-        if fs::write(&tmp, &uki).and_then(|_| fs::rename(&tmp, &cache_path)).is_err() {
-            debug!(path = %cache_path.display(), "Failed to cache UKI");
-        }
-
-        Ok(uki)
+        .map_err(PxeError::Internal)
     }
 }
 

@@ -334,10 +334,11 @@ iso: Iso(url: "registry:windows-11:24h2-amd64", checksum: Some("sha256:...")),
 
 ### PXE netboot
 
-The registry can netboot machines directly: build an image with `netboot: true`
-in its OS config, map the machine's MAC address to the image, and the registry
-serves a bootable UKI (kernel + initrd + cmdline in a single EFI binary) over
-TFTP. See the
+The registry can netboot machines directly, even ones without a disk: say which
+machines an image is for in its OS config, by their MAC addresses, e.g.
+`netboot: Netboot(macs: ["52:54:00:*"])`. The registry serves them a bootable UKI
+(kernel + initrd + cmdline in a single EFI binary) over TFTP, and the image's root
+filesystem over NVMe/TCP. See the
 [goldboot-registry README](goldboot-registry/README.md#pxe-netboot) for setup
 details and a dnsmasq example.
 

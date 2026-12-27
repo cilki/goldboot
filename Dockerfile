@@ -49,8 +49,8 @@ WORKDIR /root
 # Images, the ISO library, and build state
 VOLUME /var/lib/goldboot-registry
 
-# The HTTP API, and TFTP for --pxe
-EXPOSE 3000 69/udp
+# The HTTP API, and TFTP and NVMe/TCP for --pxe
+EXPOSE 3000 69/udp 4420
 
 ENTRYPOINT ["/usr/local/bin/goldboot-registry"]
 

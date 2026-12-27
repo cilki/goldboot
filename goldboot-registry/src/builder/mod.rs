@@ -307,8 +307,11 @@ impl Builder {
             // Becomes `Running` once the element's VM is up
             self.session.set_phase(BuildPhase::Preparing);
             let output = self.elements[i].0.build(self)?;
-            if netboot.is_none() {
-                netboot = output.netboot;
+            if let (None, Some(mut assets), Some(option)) =
+                (&netboot, output.netboot, self.elements[i].0.os_netboot())
+            {
+                assets.macs = option.patterns()?;
+                netboot = Some(assets);
             }
         }
 

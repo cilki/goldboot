@@ -1,0 +1,124 @@
+#!/bin/sh
+#
+# The init of netboot initrds. It mounts the root filesystem of the image from
+# the registry the machine booted from, below a layer in memory that takes the
+# machine's writes, and starts the system in it.
+#
+# The registry adds what this needs to know to the kernel command line:
+#   goldboot.root=<ip>:<port>/<content ID>   the image's disk, over NVMe/TCP
+#   goldboot.mac=<aa-bb-cc-dd-ee-ff>         the network interface that booted
+#
+# The build fills in where the root filesystem is on that disk.
+PARTITION=@PARTITION@
+FSTYPE=@FSTYPE@
+
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp /etc /bin /sbin /usr/bin /usr/sbin \
+	/lower /upper /newroot
+/bin/busybox --install -s
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mount -t devtmpfs -o nosuid,mode=0755 devtmpfs /dev
+
+log() {
+	echo "goldboot: $*"
+	echo "goldboot: $*" >/dev/kmsg
+}
+
+fail() {
+	log "$*"
+	# With panic=<seconds>, the machine tries again by rebooting
+	case " $(cat /proc/cmdline) " in
+	*" panic="*) exit 1 ;;
+	esac
+	echo "Starting a recovery shell"
+	exec sh
+}
+
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	goldboot.root=*) root=${arg#*=} ;;
+	goldboot.mac=*) mac=$(echo "${arg#*=}" | tr - :) ;;
+	esac
+done
+[ -n "$root" ] && [ -n "$mac" ] || fail "goldboot.root or goldboot.mac isn't on the kernel command line"
+
+# IPv6 addresses are in brackets
+nqn="nqn.2026-12.org.goldboot:${root#*/}"
+address=${root%%/*}
+port=${address##*:}
+address=$(echo "${address%:*}" | tr -d '[]')
+
+# Loading a bus's driver can bring up more devices that need drivers
+log "Looking for network interface $mac"
+tries=0
+while :; do
+	find /sys/devices -name modalias -type f -exec cat {} + 2>/dev/null |
+		sort -u | xargs modprobe -a -b -q 2>/dev/null
+	for path in /sys/class/net/*; do
+		if [ "$(cat "$path/address" 2>/dev/null)" = "$mac" ]; then
+			interface=${path##*/}
+			break 2
+		fi
+	done
+	tries=$((tries + 1))
+	[ $tries -lt 60 ] || fail "There's no network interface $mac, or the initrd has no driver for it"
+	sleep 0.5
+done
+
+modprobe -q af_packet
+ip link set lo up
+ip link set "$interface" up
+log "Requesting an address for $interface"
+udhcpc -i "$interface" -f -q -n -t 20 -T 3 || fail "No DHCP server answered on $interface"
+
+# The kernel holds I/O and keeps reconnecting while the registry is away
+modprobe -a nvme-tcp overlay "$FSTYPE" || fail "The initrd lacks a kernel module"
+log "Connecting to $nqn at $address port $port"
+tries=0
+until echo "transport=tcp,traddr=$address,trsvcid=$port,nqn=$nqn,nr_io_queues=4,reconnect_delay=2,ctrl_loss_tmo=-1" \
+	2>/dev/null >/dev/nvme-fabrics; do
+	tries=$((tries + 1))
+	[ $tries -lt 30 ] || fail "Couldn't connect to the root disk"
+	sleep 2
+done
+
+# The machine may have NVMe disks of its own
+tries=0
+while :; do
+	for path in /sys/class/nvme/*; do
+		[ "$(cat "$path/subsysnqn" 2>/dev/null)" = "$nqn" ] || continue
+		for namespace in "$path"/nvme*n*; do
+			device=/dev/${namespace##*/}p$PARTITION
+			[ -b "$device" ] && break 3
+		done
+	done
+	tries=$((tries + 1))
+	[ $tries -lt 100 ] || fail "The root disk has no partition $PARTITION"
+	sleep 0.1
+done
+
+mount -t "$FSTYPE" -o ro "$device" /lower || fail "Couldn't mount $device"
+mount -t tmpfs -o mode=0755 goldboot-writes /upper
+mkdir /upper/root /upper/work
+mount -t overlay -o lowerdir=/lower,upperdir=/upper/root,workdir=/upper/work goldboot /newroot ||
+	fail "Couldn't mount the root filesystem"
+
+# The image's fstab is for a machine it's deployed to. If this one is, those
+# are its own disks, which must be left alone.
+if [ -f /newroot/etc/fstab ]; then
+	grep -vE '^[[:space:]]*(UUID=|LABEL=|PARTUUID=|PARTLABEL=|/dev/)' /newroot/etc/fstab >/tmp/fstab
+	cat /tmp/fstab >/newroot/etc/fstab
+fi
+
+# When the system configures its network, udhcpc starts by removing the
+# interface's address, and with it the disk that udhcpc runs from
+mkdir -p /newroot/etc/udhcpc
+echo "[ \"\$1 \$interface\" != \"deconfig $interface\" ] || exit 0" >>/newroot/etc/udhcpc/udhcpc.conf
+
+log "Starting the system"
+mount -o move /dev /newroot/dev
+mount -o move /sys /newroot/sys
+mount -o move /proc /newroot/proc
+exec switch_root /newroot /sbin/init

@@ -88,7 +88,8 @@ struct OsArgs {
 ///
 /// The struct must have the fields `name: ImageName`, `minimum_size:
 /// MinimumSize`, `cpus: Cpus` and `memory: Memory`. They're checked before a
-/// build starts, as are `arch: Arch` and `hostname: Hostname` if it has them.
+/// build starts, as are `arch: Arch`, `hostname: Hostname` and `netboot:
+/// Option<Netboot>` if it has them.
 ///
 /// Generates:
 /// - `impl OsTrait for StructName { ... }`
@@ -155,6 +156,16 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
 
             fn os_set_arch(&mut self, _arch: goldboot_image::ImageArch) {}
         }
+    };
+
+    let os_netboot_impl = if has_field("netboot") {
+        quote! {
+            fn os_netboot(&self) -> Option<&crate::builder::options::netboot::Netboot> {
+                self.netboot.as_ref()
+            }
+        }
+    } else {
+        quote! {}
     };
 
     let pre_steps_impl = if has_field("pre_steps") {
@@ -237,6 +248,8 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             fn os_resources(&self) -> anyhow::Result<crate::builder::resources::VmResources> {
                 crate::builder::resources::VmResources::requested(&self.cpus, &self.memory)
             }
+
+            #os_netboot_impl
 
             #pre_steps_impl
 

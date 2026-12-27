@@ -136,9 +136,9 @@ fn ocr_engine() -> Result<&'static ocrs::OcrEngine> {
 
     debug!("Loading OCR models");
     let detection_model =
-        rten::Model::load_static_slice(include_bytes!("../../../models/text-detection.rten"))?;
+        rten::Model::load_static_slice(include_bytes!("../../../models/text-detection.onnx"))?;
     let recognition_model =
-        rten::Model::load_static_slice(include_bytes!("../../../models/text-recognition.rten"))?;
+        rten::Model::load_static_slice(include_bytes!("../../../models/text-recognition.onnx"))?;
     let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
         detection_model: Some(detection_model),
         recognition_model: Some(recognition_model),
@@ -819,7 +819,25 @@ mod tests {
     }
 
     #[test]
-    fn ocr_models_load() {
-        ocr_engine().unwrap();
+    fn ocr_reads_console_text() {
+        let png = include_bytes!("../../tests/fixtures/console.png");
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut rgb).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+
+        let screenshot = VncScreenshot {
+            data: rgb
+                .chunks_exact(3)
+                .flat_map(|p| [p[2], p[1], p[0], 0])
+                .collect(),
+            width: info.width as u16,
+            height: info.height as u16,
+        };
+
+        let text = screenshot.ocr_text().unwrap();
+        assert!(text.contains("Installation complete"), "{text}");
     }
 }
