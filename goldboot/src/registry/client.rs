@@ -10,8 +10,8 @@
 //! (typically nginx) sits in front of the registry.
 //!
 //! Custom CA roots (for homelab self-signed certs) are loaded from
-//! `~/.config/goldboot/registry-cas.pem` when present. The client never
-//! disables certificate verification.
+//! `$GOLDBOOT_REGISTRY_CAS`, or else `~/.config/goldboot/registry-cas.pem` when
+//! present. The client never disables certificate verification.
 
 use crate::registry::protocol::{
     BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ClustersRequest,
@@ -100,10 +100,17 @@ pub fn registry_root(address: &str) -> Result<Url> {
     Ok(v1)
 }
 
+/// Names the file with the custom CA roots, instead of the one in `$HOME`.
+pub const CA_VAR: &str = "GOLDBOOT_REGISTRY_CAS";
+
 /// Optional custom CA roots for the client (e.g. homelab self-signed cert).
-fn custom_ca_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".config/goldboot/registry-cas.pem")
+pub(crate) fn custom_ca_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(CA_VAR) {
+        // Absolute, for a process started with it as root
+        return Some(std::path::absolute(&path).unwrap_or(path.into()));
+    }
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/goldboot/registry-cas.pem"))
+        .filter(|path| path.exists())
 }
 
 /// Build a `rustls::ClientConfig` with bundled Mozilla roots plus any custom
@@ -113,8 +120,7 @@ fn build_tls_config() -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let ca = custom_ca_path();
-    if ca.exists() {
+    if let Some(ca) = custom_ca_path() {
         let certs =
             CertificateDer::pem_file_iter(&ca).with_context(|| format!("read {}", ca.display()))?;
         for cert in certs {

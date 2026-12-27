@@ -150,7 +150,8 @@ pub fn run(
             return Ok(ExitCode::FAILURE);
         }
 
-        let status = crate::sudo::reinvoke().context("Failed to run sudo")?;
+        let status = crate::sudo::reinvoke(std::env::args_os().skip(1), &[])
+            .context("Failed to run sudo")?;
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
 

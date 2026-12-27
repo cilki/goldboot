@@ -1,10 +1,12 @@
+use crate::registry::client::{CA_VAR, custom_ca_path};
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
 
 /// Variables the root process needs from the user's session: the display to
-/// draw on, and the registry to talk to.
+/// draw on, the registry to talk to, and where goldboot's files are.
 const PRESERVED_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
@@ -13,7 +15,9 @@ const PRESERVED_ENV: &[&str] = &[
     "GOLDBOOT_REGISTRY",
     "GOLDBOOT_REGISTRY_USERNAME",
     "GOLDBOOT_REGISTRY_PASSWORD",
+    CA_VAR,
     "GOLDBOOT_EFI",
+    "GOLDBOOT_IMAGE_DIR",
     "RUST_LOG",
 ];
 
@@ -22,20 +26,42 @@ pub fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
-/// Run this program again, with the same arguments, as root through sudo.
-pub fn reinvoke() -> std::io::Result<ExitStatus> {
-    let mut args = std::env::args_os();
-    let argv0 = args.next().unwrap_or_default();
+/// Run this program again with `args`, as root through sudo. `env` sets some of
+/// [`PRESERVED_ENV`], or unsets those without a value.
+pub fn reinvoke(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, Option<&str>)],
+) -> std::io::Result<ExitStatus> {
+    command(args, env, custom_ca_path().as_deref()).status()
+}
+
+fn command(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, Option<&str>)],
+    ca: Option<&Path>,
+) -> Command {
+    let argv0 = std::env::args_os().next().unwrap_or_default();
     let exe = resolve_executable(Path::new(&argv0))
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from(&argv0));
 
-    Command::new("sudo")
+    let mut command = Command::new("sudo");
+    command
         .arg(format!("--preserve-env={}", PRESERVED_ENV.join(",")))
         .arg("--")
         .arg(exe)
-        .args(args)
-        .status()
+        .args(args);
+    // It's looked up in $HOME, which is root's own under sudo
+    if let Some(ca) = ca {
+        command.env(CA_VAR, ca);
+    }
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command
 }
 
 /// The absolute path of the program as it was invoked. sudo resets `PATH`, so
@@ -76,5 +102,35 @@ mod tests {
             Some(PathBuf::from("/usr/bin/goldboot"))
         );
         assert_eq!(resolve_executable(Path::new("")), None);
+    }
+
+    #[test]
+    fn root_gets_the_registry_and_its_ca() {
+        let command = command(
+            ["--fullscreen"],
+            &[
+                ("GOLDBOOT_REGISTRY", Some("https://registry.lan")),
+                ("GOLDBOOT_REGISTRY_PASSWORD", None),
+            ],
+            Some(Path::new("/home/alice/ca.pem")),
+        );
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args.last(), Some(&"--fullscreen"));
+        let preserved: Vec<_> = args[0]
+            .strip_prefix("--preserve-env=")
+            .unwrap()
+            .split(',')
+            .collect();
+
+        let env: Vec<_> = command.get_envs().collect();
+        for (name, value) in [
+            (CA_VAR, Some("/home/alice/ca.pem")),
+            ("GOLDBOOT_REGISTRY", Some("https://registry.lan")),
+            ("GOLDBOOT_REGISTRY_PASSWORD", None),
+        ] {
+            assert!(env.contains(&(name.as_ref(), value.map(OsStr::new))));
+            // sudo drops what isn't listed
+            assert!(preserved.contains(&name), "{name}");
+        }
     }
 }

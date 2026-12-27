@@ -314,7 +314,8 @@ goldboot image push archlinux.gb --registry registry.example.com
 
 If your proxy uses a self-signed TLS certificate (homelab, internal CA), drop
 the CA bundle at `~/.config/goldboot/registry-cas.pem` and the client will trust
-it without disabling certificate verification.
+it without disabling certificate verification. `$GOLDBOOT_REGISTRY_CAS` names a
+bundle that's somewhere else.
 
 ### Install media that can't be downloaded
 

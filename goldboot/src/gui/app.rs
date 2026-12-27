@@ -628,6 +628,21 @@ impl Controller {
         self.vms.iter().find(|vm| vm.id == id)
     }
 
+    /// Run the GUI again as root, connected to the registry it's connected to
+    /// now, which may be another than the one it was started with.
+    fn reinvoke_as_root(&self) -> std::io::Result<std::process::ExitStatus> {
+        let fullscreen = self.app.window().is_fullscreen();
+        let (username, password) = self.auth.as_ref().map(|(u, p)| (&**u, &**p)).unzip();
+        crate::sudo::reinvoke(
+            fullscreen.then_some("--fullscreen"),
+            &[
+                ("GOLDBOOT_REGISTRY", Some(&self.address)),
+                ("GOLDBOOT_REGISTRY_USERNAME", username),
+                ("GOLDBOOT_REGISTRY_PASSWORD", password),
+            ],
+        )
+    }
+
     fn show_error(&mut self, error: impl Into<String>) {
         let error = error.into();
         warn!(error, "Showing an error");
@@ -1141,7 +1156,7 @@ impl Controller {
             "yes" => {
                 self.app.invoke_focus_main();
                 match self.question.take() {
-                    Some(Question::Sudo) => match crate::sudo::reinvoke() {
+                    Some(Question::Sudo) => match self.reinvoke_as_root() {
                         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
                         Err(e) => {
                             error!(error = %e, "Failed to run sudo");
