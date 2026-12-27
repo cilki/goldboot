@@ -94,7 +94,11 @@ enum Event {
         /// Which attempt it was; only the latest counts
         attempt: u64,
     },
-    Refreshed(Result<Snapshot, String>),
+    Refreshed {
+        /// The registry the snapshot is of
+        client: Arc<Client>,
+        result: Result<Snapshot, String>,
+    },
     /// Something done in the background, and why it failed if it did
     Done(Result<(), String>),
     /// The registry was asked to remove what a row stands for
@@ -391,10 +395,12 @@ struct Controller {
     /// Whether the process can write to devices
     is_root: bool,
 
-    /// The registry the UI is (or is trying to get) connected to
+    /// The registry the UI is connected to, or without one, the one to offer
+    /// in the login dialog
     address: String,
     auth: Option<(String, String)>,
-    connecting: bool,
+    /// The address and credentials of the registry being connected to
+    connecting: Option<(String, Option<(String, String)>)>,
     /// The latest attempt to connect, so earlier ones that finish later are
     /// ignored
     connect_attempt: u64,
@@ -459,15 +465,6 @@ pub fn run(options: Options) -> std::process::ExitCode {
         app.window().set_fullscreen(true);
     }
 
-    let models = Models::default();
-    app.set_items(ModelRc::from(models.items.clone()));
-    app.set_hotkeys(ModelRc::from(models.hotkeys.clone()));
-    app.set_image_info(ModelRc::from(models.image_info.clone()));
-    app.set_device_info(ModelRc::from(models.device_info.clone()));
-    app.set_apply_speeds(ModelRc::from(models.apply_speeds.clone()));
-    app.set_apply_choices(ModelRc::from(models.apply_choices.clone()));
-    app.set_addresses(ModelRc::from(models.addresses.clone()));
-
     #[cfg(debug_assertions)]
     app.set_version(
         format!(
@@ -479,59 +476,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
         .into(),
     );
 
-    let state = AppState::new();
-    #[cfg(feature = "uki")]
-    let page = if state.boot_targets.is_empty() {
-        Page::Images
-    } else {
-        Page::BootTargets
-    };
-    #[cfg(not(feature = "uki"))]
-    let page = Page::Images;
-
-    let controller = Controller {
-        app: app.as_weak(),
-        models,
-        #[cfg(feature = "uki")]
-        countdown: (page == Page::BootTargets).then(|| Instant::now() + BOOT_COUNTDOWN),
-        page,
-        state,
-        is_root: crate::sudo::is_root(),
-        address: options.registry.clone(),
-        auth: options.auth.clone(),
-        connecting: false,
-        connect_attempt: 0,
-        builds: Vec::new(),
-        vms: Vec::new(),
-        build_screens: HashMap::new(),
-        vm_screens: HashMap::new(),
-        screenshots: HashMap::new(),
-        registry_error: None,
-        hidden: Vec::new(),
-        refreshing: false,
-        last_refresh: None,
-        image_row: None,
-        action_row: None,
-        device_row: None,
-        #[cfg(feature = "uki")]
-        target_row: None,
-        #[cfg(feature = "uki")]
-        last_addresses: None,
-        error: None,
-        login: Login::default(),
-        question: None,
-        next: None,
-        boot: BootSetup::default(),
-        last_progress: None,
-        console: None,
-        console_title: String::new(),
-        console_status: String::new(),
-        pending_console: None,
-        #[cfg(feature = "debug-shell")]
-        terminal: None,
-        #[cfg(feature = "debug-shell")]
-        terminal_redraw: false,
-    };
+    let controller = Controller::new(&app, &options);
     CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
 
     connect_callbacks(&app);
@@ -648,6 +593,71 @@ fn connect_callbacks(app: &App) {
 }
 
 impl Controller {
+    fn new(app: &App, options: &Options) -> Self {
+        let models = Models::default();
+        app.set_items(ModelRc::from(models.items.clone()));
+        app.set_hotkeys(ModelRc::from(models.hotkeys.clone()));
+        app.set_image_info(ModelRc::from(models.image_info.clone()));
+        app.set_device_info(ModelRc::from(models.device_info.clone()));
+        app.set_apply_speeds(ModelRc::from(models.apply_speeds.clone()));
+        app.set_apply_choices(ModelRc::from(models.apply_choices.clone()));
+        app.set_addresses(ModelRc::from(models.addresses.clone()));
+
+        let state = AppState::new();
+        #[cfg(feature = "uki")]
+        let page = if state.boot_targets.is_empty() {
+            Page::Images
+        } else {
+            Page::BootTargets
+        };
+        #[cfg(not(feature = "uki"))]
+        let page = Page::Images;
+
+        Self {
+            app: app.as_weak(),
+            models,
+            #[cfg(feature = "uki")]
+            countdown: (page == Page::BootTargets).then(|| Instant::now() + BOOT_COUNTDOWN),
+            page,
+            state,
+            is_root: crate::sudo::is_root(),
+            address: options.registry.clone(),
+            auth: options.auth.clone(),
+            connecting: None,
+            connect_attempt: 0,
+            builds: Vec::new(),
+            vms: Vec::new(),
+            build_screens: HashMap::new(),
+            vm_screens: HashMap::new(),
+            screenshots: HashMap::new(),
+            registry_error: None,
+            hidden: Vec::new(),
+            refreshing: false,
+            last_refresh: None,
+            image_row: None,
+            action_row: None,
+            device_row: None,
+            #[cfg(feature = "uki")]
+            target_row: None,
+            #[cfg(feature = "uki")]
+            last_addresses: None,
+            error: None,
+            login: Login::default(),
+            question: None,
+            next: None,
+            boot: BootSetup::default(),
+            last_progress: None,
+            console: None,
+            console_title: String::new(),
+            console_status: String::new(),
+            pending_console: None,
+            #[cfg(feature = "debug-shell")]
+            terminal: None,
+            #[cfg(feature = "debug-shell")]
+            terminal_redraw: false,
+        }
+    }
+
     fn client(&self) -> Option<Arc<Client>> {
         self.state.registry_client.clone()
     }
@@ -731,8 +741,14 @@ impl Controller {
                     debug!(attempt, "Ignoring an earlier attempt to connect");
                     return;
                 }
-                self.connecting = false;
+                let Some((address, auth)) = self.connecting.take() else {
+                    return;
+                };
                 self.login.busy = false;
+                if result.is_ok() || self.client().is_none() {
+                    self.address = address.clone();
+                    self.auth = auth;
+                }
                 match result {
                     Ok(client) => {
                         info!(registry = %client.address(), "Connected to the registry");
@@ -741,6 +757,9 @@ impl Controller {
                         self.state.registry_images.clear();
                         self.builds.clear();
                         self.vms.clear();
+                        // Those of the previous registry
+                        self.hidden.clear();
+                        self.refreshing = false;
                         self.registry_error = None;
                         self.login = Login::default();
                         if let Some(app) = self.app.upgrade() {
@@ -751,13 +770,17 @@ impl Controller {
                     }
                     Err(e) if asked => self.login.error = e,
                     Err(e) => {
-                        info!(registry = %self.address, error = %e, "No registry");
-                        self.login.error = format!("Couldn't reach {}: {e}", self.address);
+                        info!(registry = %address, error = %e, "No registry");
+                        self.login.error = format!("Couldn't reach {address}: {e}");
                         self.login.deferred = true;
                     }
                 }
             }
-            Event::Refreshed(result) => {
+            Event::Refreshed { client, result } => {
+                if !self.client().is_some_and(|c| Arc::ptr_eq(&c, &client)) {
+                    debug!("Ignoring what the previous registry reported");
+                    return;
+                }
                 self.refreshing = false;
                 match result {
                     Ok(snapshot) => {
@@ -879,13 +902,11 @@ impl Controller {
     fn connect(&mut self, address: String, auth: Option<(String, String)>, asked: bool) {
         self.connect_attempt += 1;
         let attempt = self.connect_attempt;
-        self.connecting = true;
+        self.connecting = Some((address.clone(), auth.clone()));
         // The login dialog stays usable while the startup attempt waits for
         // the network
         self.login.busy = asked;
         self.login.error.clear();
-        self.address = address.clone();
-        self.auth = auth.clone();
         std::thread::spawn(move || {
             #[cfg(feature = "uki")]
             if !asked {
@@ -963,7 +984,7 @@ impl Controller {
                 })
             })()
             .map_err(|e| format!("{e:#}"));
-            post(Event::Refreshed(result));
+            post(Event::Refreshed { client, result });
         });
     }
 
@@ -1231,6 +1252,12 @@ impl Controller {
             "login-cancel" => {
                 self.login.open = false;
                 self.login.error.clear();
+                // Don't switch to a registry that answers after this
+                if self.login.busy {
+                    self.login.busy = false;
+                    self.connecting = None;
+                    self.connect_attempt += 1;
+                }
                 if let Some(app) = self.app.upgrade() {
                     app.set_login_password("".into());
                 }
@@ -2005,8 +2032,8 @@ impl Controller {
                 )
             }
             Page::Images => {
-                let (status, error) = if self.connecting {
-                    (format!("Connecting to {}…", self.address), false)
+                let (status, error) = if let Some((address, _)) = &self.connecting {
+                    (format!("Connecting to {address}…"), false)
                 } else if self.client().is_none() {
                     (
                         "Not connected to a registry — press F5 to log in".into(),
@@ -2178,6 +2205,7 @@ impl Controller {
                 format!("Elapsed: {}", format::duration(p.elapsed_seconds())).into(),
             );
             app.set_apply_error(p.error.clone().unwrap_or_default().into());
+            app.set_apply_warning(p.warning.clone().unwrap_or_default().into());
             app.set_apply_expanding(p.expanding_fs);
             app.set_apply_finished_title(
                 if p.error.is_some() {
@@ -2235,7 +2263,7 @@ impl Controller {
         app.set_status_error(status_error);
         app.set_empty_text(
             match self.page {
-                Page::Images if self.connecting => "Loading…",
+                Page::Images if self.connecting.is_some() => "Loading…",
                 Page::Images => "No images found",
                 Page::Devices => "No devices found",
                 _ => "",
@@ -2378,5 +2406,140 @@ mod tests {
         assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5, 3]);
         update(&model, vec![4]);
         assert_eq!(model.iter().collect::<Vec<_>>(), [4]);
+    }
+
+    /// Draws nowhere, so the UI can be driven without a display.
+    struct TestPlatform;
+
+    impl slint::platform::Platform for TestPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default()))
+        }
+    }
+
+    /// Start the UI connected to a registry, without its event loop.
+    fn connected_ui() -> App {
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let app = App::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1280, 800));
+        app.show().unwrap();
+        let options = Options {
+            fullscreen: false,
+            registry: "http://127.0.0.1:1".into(),
+            auth: None,
+        };
+        let mut controller = Controller::new(&app, &options);
+        controller.page = Page::Images;
+        CONTROLLER.with(|cell| *cell.borrow_mut() = Some(controller));
+        connect_callbacks(&app);
+        with(|c| {
+            c.connect("http://127.0.0.1:1".into(), None, false);
+            answer(c, Ok(()));
+        });
+        app
+    }
+
+    /// Have the registry being connected to answer, or fail to.
+    fn answer(c: &mut Controller, result: Result<(), String>) {
+        let address = c.connecting.as_ref().unwrap().0.clone();
+        c.event(Event::Connected {
+            result: result.map(|()| Arc::new(Client::new(&address, None).unwrap())),
+            asked: c.login.busy,
+            attempt: c.connect_attempt,
+        });
+    }
+
+    fn snapshot_of(name: &str) -> Snapshot {
+        Snapshot {
+            images: vec![RegistryImageEntry {
+                name: name.into(),
+                tag: "latest".into(),
+                size: 0,
+                file_size: 0,
+                arch: goldboot_image::ImageArch::Amd64,
+                timestamp: 0,
+                id: name.into(),
+                os: Vec::new(),
+                has_screenshot: false,
+            }],
+            builds: Vec::new(),
+            vms: Vec::new(),
+            build_screens: HashMap::new(),
+            vm_screens: HashMap::new(),
+        }
+    }
+
+    /// The UI goes on showing the registry it's connected to, which is the
+    /// one images are deleted from, until another one answers.
+    #[test]
+    fn failed_logins_keep_the_registry() {
+        let app = connected_ui();
+        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+
+        let other = || ("http://127.0.0.1:2".to_string(), None, true);
+        with(move |c| {
+            c.action("login");
+            let (address, auth, asked) = other();
+            c.connect(address, auth, asked);
+            answer(c, Err("connection refused".into()));
+        });
+        assert_eq!(app.get_login_error(), "connection refused");
+        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+
+        // Nor does one that answers after the login was cancelled count
+        with(move |c| {
+            let (address, auth, asked) = other();
+            c.connect(address, auth, asked);
+            let attempt = c.connect_attempt;
+            c.action("login-cancel");
+            c.event(Event::Connected {
+                result: Ok(Arc::new(Client::new("http://127.0.0.1:2", None).unwrap())),
+                asked: true,
+                attempt,
+            });
+        });
+        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+
+        // Once one answers, what the previous one still reports is ignored
+        with(move |c| {
+            let previous = c.client().unwrap();
+            let (address, auth, asked) = other();
+            c.connect(address, auth, asked);
+            answer(c, Ok(()));
+            c.event(Event::Refreshed {
+                client: previous,
+                result: Ok(snapshot_of("previous")),
+            });
+            assert!(c.state.registry_images.is_empty());
+            c.event(Event::Refreshed {
+                client: c.client().unwrap(),
+                result: Ok(snapshot_of("current")),
+            });
+            assert_eq!(c.state.registry_images.len(), 1);
+        });
+        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:2");
+    }
+
+    /// The dialog's text fields have the keyboard while it's open.
+    #[test]
+    fn escape_closes_the_login_dialog() {
+        let app = connected_ui();
+        with(|c| c.action("login"));
+        assert!(app.get_login_open());
+        // Creates the dialog, which focuses its first field
+        app.window().take_snapshot().unwrap();
+
+        let press = |text: &str| {
+            let text = SharedString::from(text);
+            app.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
+        };
+        press("x");
+        assert!(app.get_login_address().contains('x'));
+        assert!(app.get_login_open());
+        press(KEY_ESCAPE);
+        assert!(!app.get_login_open());
     }
 }

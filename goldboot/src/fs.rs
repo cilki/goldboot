@@ -1,5 +1,5 @@
 use crate::gpt::PartitionEntry;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
@@ -158,7 +158,8 @@ fn resize_ext(partition_path: &Path) -> Result<()> {
         .arg("-f")
         .arg("-p")
         .arg(partition_path)
-        .status()?;
+        .status()
+        .context("Failed to run e2fsck")?;
     let fsck_code = fsck.code().unwrap_or(-1);
     if !matches!(fsck_code, 0..=2) {
         return Err(anyhow!(
@@ -168,7 +169,10 @@ fn resize_ext(partition_path: &Path) -> Result<()> {
         ));
     }
 
-    let status = Command::new("resize2fs").arg(partition_path).status()?;
+    let status = Command::new("resize2fs")
+        .arg(partition_path)
+        .status()
+        .context("Failed to run resize2fs")?;
     if !status.success() {
         return Err(anyhow!(
             "resize2fs {} exited with status {:?}",
@@ -190,7 +194,8 @@ fn resize_ntfs(partition_path: &Path) -> Result<()> {
         .arg("--no-progress-bar")
         .arg(partition_path)
         .stdin(Stdio::null())
-        .status()?;
+        .status()
+        .context("Failed to run ntfsresize")?;
     if !status.success() {
         return Err(anyhow!(
             "ntfsresize {} exited with status {:?}",

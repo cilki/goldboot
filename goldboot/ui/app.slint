@@ -218,6 +218,7 @@ export component App inherits Window {
     in property <bool> apply-blocks-warn;
     in property <string> apply-elapsed;
     in property <string> apply-error;
+    in property <string> apply-warning;
     in property <bool> apply-expanding;
     in property <bool> apply-finished;
     in property <string> apply-finished-title;
@@ -360,6 +361,7 @@ export component App inherits Window {
                 blocks-warn: root.apply-blocks-warn;
                 elapsed: root.apply-elapsed;
                 error: root.apply-error;
+                warning: root.apply-warning;
                 expanding: root.apply-expanding;
                 finished: root.apply-finished;
                 finished-title: root.apply-finished-title;
@@ -453,23 +455,31 @@ export component App inherits Window {
         }
     }
 
-    if root.login-open: LoginDialog {
-        address <=> root.login-address;
-        username <=> root.login-username;
-        password <=> root.login-password;
-        hint: root.login-hint;
-        hint-color: root.login-hint-color;
-        error: root.login-error;
-        busy: root.login-busy;
-        can-connect: root.login-can-connect;
-        edited => {
-            root.login-edited();
+    // Gets the keys the dialog's text fields don't use, such as Escape
+    if root.login-open: FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            root.key(event.text, event.modifiers.control) ? EventResult.accept : EventResult.reject
         }
-        connect => {
-            root.login-connect();
-        }
-        cancel => {
-            root.action("login-cancel");
+
+        LoginDialog {
+            address <=> root.login-address;
+            username <=> root.login-username;
+            password <=> root.login-password;
+            hint: root.login-hint;
+            hint-color: root.login-hint-color;
+            error: root.login-error;
+            busy: root.login-busy;
+            can-connect: root.login-can-connect;
+            edited => {
+                root.login-edited();
+            }
+            connect => {
+                root.login-connect();
+            }
+            cancel => {
+                root.action("login-cancel");
+            }
         }
     }
 

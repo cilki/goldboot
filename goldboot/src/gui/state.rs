@@ -59,6 +59,9 @@ pub struct WriteProgress {
     pub finished: bool,
     /// Set if write or verify failed
     pub error: Option<String>,
+    /// What went wrong after the image was written, which doesn't keep it
+    /// from being used
+    pub warning: Option<String>,
     /// When the operation started
     start_time: Instant,
     /// Final elapsed time when operation completes
@@ -85,6 +88,7 @@ impl WriteProgress {
             expanding_fs: false,
             finished: false,
             error: None,
+            warning: None,
             start_time: now,
             elapsed_final: None,
             last_sample_time: now,
@@ -196,11 +200,14 @@ fn post_write_hooks(
             p.expanding_fs = true;
         }
         let resize_result = resize_partition_fs(device_path, ext);
+        if let Err(err) = &resize_result {
+            warn!(error = ?err, "Failed to resize filesystem after partition extension");
+        }
         if let Ok(mut p) = progress.lock() {
             p.expanding_fs = false;
-        }
-        if let Err(err) = resize_result {
-            warn!(error = ?err, "Failed to resize filesystem after partition extension");
+            p.warning = resize_result
+                .err()
+                .map(|e| format!("The filesystem wasn't grown to fill the device: {e:#}"));
         }
     }
 

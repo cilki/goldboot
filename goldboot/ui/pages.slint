@@ -210,6 +210,8 @@ export component ApplyPage inherits Rectangle {
     in property <bool> blocks-warn;
     in property <string> elapsed;
     in property <string> error;
+    // What went wrong after a write that succeeded
+    in property <string> warning;
     // Growing the filesystem after the write, which has no progress to show
     in property <bool> expanding;
     in property <bool> finished;
@@ -316,6 +318,12 @@ export component ApplyPage inherits Rectangle {
         }
         if root.error != "": Text {
             text: "Error: " + root.error;
+            color: Theme.danger;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        if root.warning != "": Text {
+            text: "⚠ " + root.warning;
             color: Theme.danger;
             font-size: 12px;
             wrap: word-wrap;
