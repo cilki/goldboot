@@ -185,8 +185,16 @@ pub struct WindowsInstall<'a> {
 }
 
 impl WindowsInstall<'_> {
-    /// Check the user accounts before anything is installed.
+    /// Check the user accounts, and the name of the computer they're on,
+    /// before anything is installed.
     pub fn validate_users(&self) -> Result<()> {
+        if self.hostname.0.contains('.') {
+            bail!(
+                "The hostname '{}' can't have dots in it on Windows",
+                self.hostname.0
+            );
+        }
+
         self.users
             .validate()
             .map_err(|errors| anyhow::anyhow!("Invalid users: {errors}"))?;

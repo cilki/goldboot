@@ -1,10 +1,13 @@
 use crate::builder::Builder;
-use crate::builder::options::{hostname::Hostname, unix_users::UnixUsers};
+use crate::builder::options::{
+    hostname::Hostname, minimum_size::MinimumSize, unix_users::UnixUsers,
+};
 use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{GuestConnection, QemuProcess};
 use crate::builder::steps::{PostStep, PreStep};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use goldboot_image::ImageArch;
+use validator::Validate;
 
 pub mod alma_linux;
 pub mod alpine_linux;
@@ -112,6 +115,31 @@ pub trait OsTrait: BuildImage + Prompt + Send + Sync {
         &[]
     }
     fn serialize_ron(&self, config: &ron::ser::PrettyConfig) -> anyhow::Result<String>;
+}
+
+/// Check the options that OSes have in common. `#[Os]` calls this from
+/// [`OsTrait::os_validate`], so an OS only has to check the rest of its own.
+fn validate_common(
+    os: &dyn OsTrait,
+    architectures: &[ImageArch],
+    minimum_size: &MinimumSize,
+    hostname: Option<&Hostname>,
+) -> Result<()> {
+    let arch = os.os_arch();
+    if !architectures.contains(&arch) {
+        let supported: Vec<String> = architectures.iter().map(ToString::to_string).collect();
+        bail!(
+            "arch: goldboot can't build {} for {arch}, only for {}",
+            os.os_name(),
+            supported.join(" and ")
+        );
+    }
+    minimum_size.validate()?;
+    if let Some(hostname) = hostname {
+        hostname.validate()?;
+    }
+    os.os_resources()?;
+    Ok(())
 }
 
 /// Descriptor registered at link time via `inventory` for each OS type.
@@ -278,6 +306,42 @@ mod tests {
                 .serialize_ron(&ron::ser::PrettyConfig::default())
                 .unwrap();
             assert!(ron.contains("\"htop\"") && ron.contains("\"yay\""), "{ron}");
+        }
+    }
+
+    /// Mistakes in the options every OS has are reported when a build is
+    /// submitted, not by a panic or an installer that gives up.
+    #[test]
+    fn common_options_are_validated() {
+        let validate = |os: &str, options: &str| {
+            os_config_from_ron(&format!(
+                r#"{os}(
+                    name: "image",
+                    users: [UnixUser(username: "root", password: Plaintext("root"))],
+                    {options}
+                )"#
+            ))
+            .unwrap()
+            .0
+            .os_validate()
+        };
+        for os in ["AlpineLinux", "RockyLinux"] {
+            for good in [
+                "",
+                r#"arch: Arm64, minimum_size: "20 GiB", hostname: "web""#,
+            ] {
+                validate(os, good).unwrap();
+            }
+            for (bad, message) in [
+                ("arch: S390x", "only for"),
+                (r#"minimum_size: "5 bananas""#, "'5 bananas'"),
+                (r#"hostname: "my host""#, "'my host'"),
+                ("cpus: 0", "at least one CPU"),
+                (r#"memory: "lots""#, "'lots'"),
+            ] {
+                let e = validate(os, bad).unwrap_err();
+                assert!(e.to_string().contains(message), "{os}, {bad}: {e:#}");
+            }
         }
     }
 

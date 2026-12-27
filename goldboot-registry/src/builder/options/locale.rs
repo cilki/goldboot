@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use validator::Validate;
 
-/// Locale and keyboard settings.
+/// Locale and keyboard settings. The ones that are left out take their
+/// default.
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault)]
+#[serde(default)]
 pub struct Locale {
     /// Keyboard layout (e.g. "us", "de")
     #[default("us".to_string())]
@@ -25,5 +27,20 @@ impl Prompt for Locale {
         self.encoding = prompter.input("System encoding", Some(&self.encoding), false)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_can_be_left_out() {
+        let locale: Locale = roniker::ron_options()
+            .from_str(r#"(keyboard: "de")"#)
+            .unwrap();
+        assert_eq!(locale.keyboard, "de");
+        assert_eq!(locale.language, "en_US");
+        assert_eq!(locale.encoding, "UTF-8");
     }
 }

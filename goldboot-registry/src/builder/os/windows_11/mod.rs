@@ -365,6 +365,11 @@ mod tests {
                 "{users:?} accepted"
             );
         }
+
+        // The name of a computer isn't its domain name on Windows
+        let mut dotted = windows(vec![user("admin", true)]);
+        dotted.hostname = Hostname("web.example.com".to_string());
+        assert!(dotted.install().validate_users().is_err());
         Ok(())
     }
 

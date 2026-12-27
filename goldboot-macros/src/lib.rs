@@ -87,7 +87,8 @@ struct OsArgs {
 /// Usage: `#[goldboot_macros::Os(architectures(Amd64, Arm64))]`
 ///
 /// The struct must have the fields `name: ImageName`, `minimum_size:
-/// MinimumSize`, `cpus: Cpus` and `memory: Memory`.
+/// MinimumSize`, `cpus: Cpus` and `memory: Memory`. They're checked before a
+/// build starts, as are `arch: Arch` and `hostname: Hostname` if it has them.
 ///
 /// Generates:
 /// - `impl OsTrait for StructName { ... }`
@@ -127,6 +128,12 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
         .iter()
         .map(|p| quote! { goldboot_image::ImageArch::#p })
         .collect();
+
+    let hostname = if has_field("hostname") {
+        quote! { Some(&self.hostname) }
+    } else {
+        quote! { None }
+    };
 
     let os_arch_impl = if has_field("arch") {
         quote! {
@@ -209,6 +216,12 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
             }
 
             fn os_validate(&self) -> anyhow::Result<()> {
+                crate::builder::os::validate_common(
+                    self,
+                    &[#(#architectures),*],
+                    &self.minimum_size,
+                    #hostname,
+                )?;
                 validator::Validate::validate(self)
                     .map_err(|errors| anyhow::anyhow!("{errors}"))
             }

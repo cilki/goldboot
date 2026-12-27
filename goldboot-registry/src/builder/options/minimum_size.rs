@@ -3,7 +3,7 @@ use anyhow::Result;
 use byte_unit::Byte;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
-use validator::Validate;
+use validator::{Validate, ValidationError, ValidationErrors};
 
 /// Minimum on-disk size of an image element. Images may expand beyond this at deployment time.
 #[derive(Clone, Serialize, Deserialize, Debug, SmartDefault)]
@@ -28,30 +28,21 @@ impl Prompt for MinimumSize {
 }
 
 impl Validate for MinimumSize {
-    fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
-        // Try to parse the size string using byte-unit
-        match self.0.parse::<Byte>() {
-            Ok(byte) => {
-                // Ensure the size is greater than zero
-                if byte.as_u64() == 0 {
-                    let mut errors = validator::ValidationErrors::new();
-                    errors.add(
-                        "size",
-                        validator::ValidationError::new("Size must be greater than zero"),
-                    );
-                    return Err(errors);
-                }
-                Ok(())
-            }
-            Err(_) => {
-                let mut errors = validator::ValidationErrors::new();
-                errors.add(
-                    "size",
-                    validator::ValidationError::new("Invalid size format. Expected format: number followed by unit (e.g., '16G', '512M', '1T')"),
-                );
-                Err(errors)
-            }
-        }
+    fn validate(&self) -> std::result::Result<(), ValidationErrors> {
+        let message = match self.0.parse::<Byte>() {
+            Ok(byte) if byte.as_u64() > 0 => return Ok(()),
+            Ok(_) => "the size must be greater than zero".to_string(),
+            Err(_) => format!(
+                "'{}' isn't a size: it's a number followed by a unit, e.g. '16G' or '512M'",
+                self.0
+            ),
+        };
+        let mut errors = ValidationErrors::new();
+        errors.add(
+            "minimum_size",
+            ValidationError::new("size").with_message(message.into()),
+        );
+        Err(errors)
     }
 }
 

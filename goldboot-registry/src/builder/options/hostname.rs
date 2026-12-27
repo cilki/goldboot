@@ -18,16 +18,15 @@ impl Display for Hostname {
 
 impl Validate for Hostname {
     fn validate(&self) -> std::result::Result<(), validator::ValidationErrors> {
-        // RFC 1123: 1-63 alphanumeric characters or hyphens per label, no
-        // leading/trailing hyphen
-        let valid = !self.0.is_empty()
-            && self.0.len() <= 63
-            && !self.0.starts_with('-')
-            && !self.0.ends_with('-')
-            && self
-                .0
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        // RFC 1123: labels of 1-63 alphanumeric characters or hyphens, with no
+        // leading/trailing hyphen. Linux takes 64 characters in all.
+        let valid = self.0.len() <= 64
+            && self.0.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
 
         if valid {
             Ok(())
@@ -35,8 +34,13 @@ impl Validate for Hostname {
             let mut errors = validator::ValidationErrors::new();
             errors.add(
                 "hostname",
-                validator::ValidationError::new(
-                    "Hostname must be 1-63 alphanumeric characters or hyphens and cannot start or end with a hyphen",
+                validator::ValidationError::new("hostname").with_message(
+                    format!(
+                        "'{}' isn't a hostname: it's up to 64 letters, digits, hyphens and dots, \
+                         and no part of it can be empty or start or end with a hyphen",
+                        self.0
+                    )
+                    .into(),
                 ),
             );
             Err(errors)
@@ -59,7 +63,7 @@ mod tests {
 
     #[test]
     fn test_valid_hostnames() {
-        for hostname in ["goldboot", "a", "web-01", "HOST123"] {
+        for hostname in ["goldboot", "a", "web-01", "HOST123", "web.example.com"] {
             assert!(
                 Hostname(hostname.to_string()).validate().is_ok(),
                 "Expected '{hostname}' to be valid"
@@ -75,7 +79,11 @@ mod tests {
             "web-",
             "host name",
             "host_name",
+            "web..com",
+            "web.",
+            "web.-com",
             &"a".repeat(64),
+            &["a"; 33].join("."),
         ] {
             assert!(
                 Hostname(hostname.to_string()).validate().is_err(),
