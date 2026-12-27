@@ -1,5 +1,5 @@
-use anyhow::Result;
-use anyhow::bail;
+use crate::builder::session::BuildSession;
+use anyhow::{Context, Result, bail};
 use bzip2::bufread::MultiBzDecoder;
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha512};
@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tracing::{debug, info};
 
@@ -24,20 +25,100 @@ impl<D: sha2::Digest> Write for DigestWriter<D> {
     }
 }
 
+/// The hex digest of everything `reader` returns.
+fn digest<D: sha2::Digest>(reader: &mut dyn Read) -> std::io::Result<String> {
+    let mut hasher = DigestWriter(D::new());
+    std::io::copy(reader, &mut hasher)?;
+    Ok(hex::encode(hasher.0.finalize()))
+}
+
+/// The checksum of install media as configs have it: `<algorithm>:<hex digest>`.
+pub(crate) struct Checksum<'a> {
+    digest: fn(&mut dyn Read) -> std::io::Result<String>,
+    expected: &'a str,
+}
+
+impl<'a> Checksum<'a> {
+    /// Returns nothing for `none`, which turns the check off.
+    pub(crate) fn parse(checksum: &'a str) -> Result<Option<Self>> {
+        if checksum == "none" {
+            return Ok(None);
+        }
+        let (algorithm, expected) = checksum.split_once(':').with_context(|| {
+            format!("Invalid checksum '{checksum}': it should look like sha256:<hash>")
+        })?;
+        let digest = match algorithm.to_ascii_lowercase().as_str() {
+            "sha1" => digest::<Sha1>,
+            "sha256" => digest::<Sha256>,
+            "sha512" => digest::<Sha512>,
+            _ => bail!("Unsupported checksum algorithm '{algorithm}': use sha1, sha256 or sha512"),
+        };
+        Ok(Some(Self { digest, expected }))
+    }
+
+    /// Whether this is the checksum of everything `reader` returns.
+    pub(crate) fn matches(&self, reader: &mut dyn Read) -> Result<bool> {
+        info!("Computing checksum");
+        let computed = (self.digest)(reader)?;
+        debug!(computed, expected = self.expected, "Computed checksum");
+        Ok(computed.eq_ignore_ascii_case(self.expected))
+    }
+}
+
+/// Fails reads once the build has been aborted, because going through a whole
+/// ISO can take minutes.
+struct Abortable<'a, R> {
+    reader: R,
+    session: &'a BuildSession,
+}
+
+impl<R: Read> Read for Abortable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.session
+            .check_aborted()
+            .map_err(std::io::Error::other)?;
+        self.reader.read(buf)
+    }
+}
+
 /// Simple cache for source installation media like ISOs.
 pub struct SourceCache {
     /// Cache location on disk
-    pub directory: PathBuf,
+    directory: PathBuf,
+    /// The build the media is for
+    session: Arc<BuildSession>,
 }
 
 impl SourceCache {
     /// Open the source cache in the given directory, creating it if needed.
-    pub fn open(directory: PathBuf) -> Result<Self> {
+    pub fn open(directory: PathBuf, session: Arc<BuildSession>) -> Result<Self> {
         std::fs::create_dir_all(&directory)?;
-        Ok(Self { directory })
+        Ok(Self { directory, session })
+    }
+
+    fn abortable<R: Read>(&self, reader: R) -> Abortable<'_, R> {
+        Abortable {
+            reader,
+            session: &self.session,
+        }
+    }
+
+    /// Whether a file has the given checksum, if there's one to check.
+    fn verify(&self, path: &Path, checksum: Option<&Checksum>) -> Result<bool> {
+        match checksum {
+            Some(checksum) => checksum.matches(&mut self.abortable(File::open(path)?)),
+            None => Ok(true),
+        }
     }
 
     pub fn get(&self, url: String, checksum: Option<String>) -> Result<String> {
+        // A checksum that can't be checked is no reason to download anything,
+        // or to give up a cached file
+        let checksum = match &checksum {
+            Some(checksum) => Checksum::parse(checksum)?,
+            None => None,
+        };
+
         // Local media (e.g. an ISO that can't be downloaded) is used in place
         if let Ok(parsed) = url::Url::parse(&url) {
             if parsed.scheme() == "file" {
@@ -47,8 +128,8 @@ impl SourceCache {
                 if !path.is_file() {
                     bail!("Install media not found at {}", path.display());
                 }
-                if let Some(checksum) = checksum {
-                    Self::verify_checksum(path.to_string_lossy().to_string(), &checksum)?;
+                if !self.verify(&path, checksum.as_ref())? {
+                    bail!("{url}: Hash mismatch");
                 }
                 return Ok(path.to_string_lossy().to_string());
             }
@@ -58,14 +139,9 @@ impl SourceCache {
         let path = self.directory.join(id);
 
         // Delete file if the checksum doesn't match
-        if let Some(checksum) = checksum.clone() {
-            if path.is_file()
-                && Self::verify_checksum(path.to_string_lossy().to_string(), checksum.as_str())
-                    .is_err()
-            {
-                info!("Deleting corrupt cached file");
-                std::fs::remove_file(&path)?;
-            }
+        if path.is_file() && !self.verify(&path, checksum.as_ref())? {
+            info!("Deleting corrupt cached file");
+            std::fs::remove_file(&path)?;
         }
 
         if !path.is_file() {
@@ -75,7 +151,7 @@ impl SourceCache {
             }
 
             // Try to download it
-            let mut rs = reqwest::blocking::get(&url)?;
+            let rs = reqwest::blocking::get(&url)?;
             if !rs.status().is_success() {
                 bail!("Failed to download {url}: {}", rs.status());
             }
@@ -85,12 +161,11 @@ impl SourceCache {
             // media) never leaves a partial file where the cache looks
             let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
             info!(url, "Downloading install media");
-            let bytes = std::io::copy(&mut rs, &mut file)?;
+            let bytes = std::io::copy(&mut self.abortable(rs), &mut file)?;
             info!(bytes, "Saved install media");
 
-            if let Some(checksum) = checksum {
-                Self::verify_checksum(file.path().to_string_lossy().to_string(), &checksum)
-                    .map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
+            if !self.verify(file.path(), checksum.as_ref())? {
+                bail!("{url}: Hash mismatch");
             }
             Self::persist(file, &path)?;
         }
@@ -126,7 +201,7 @@ impl SourceCache {
         info!(path = %path.display(), "Decompressing install media");
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         let bytes = std::io::copy(
-            &mut MultiBzDecoder::new(BufReader::new(File::open(path)?)),
+            &mut MultiBzDecoder::new(BufReader::new(self.abortable(File::open(path)?))),
             &mut file,
         )?;
         info!(bytes, "Decompressed install media");
@@ -146,51 +221,6 @@ impl SourceCache {
         file.persist(path)?;
         Ok(())
     }
-
-    pub(crate) fn verify_checksum(path: String, checksum: &str) -> Result<()> {
-        // "None" shortcut
-        if checksum == "none" {
-            return Ok(());
-        }
-
-        let c: Vec<&str> = checksum.split(":").collect();
-        if c.len() != 2 {
-            bail!("Invalid checksum: {}", checksum);
-        }
-
-        let mut file = File::open(&path)?;
-
-        let hash = match c[0] {
-            "sha1" | "SHA1" => {
-                info!("Computing SHA1 checksum");
-                let mut hasher = DigestWriter(Sha1::new());
-                std::io::copy(&mut file, &mut hasher)?;
-                hex::encode(hasher.0.finalize())
-            }
-            "sha256" | "SHA256" => {
-                info!("Computing SHA256 checksum");
-                let mut hasher = DigestWriter(Sha256::new());
-                std::io::copy(&mut file, &mut hasher)?;
-                hex::encode(hasher.0.finalize())
-            }
-            "sha512" | "SHA512" => {
-                info!("Computing SHA512 checksum");
-                let mut hasher = DigestWriter(Sha512::new());
-                std::io::copy(&mut file, &mut hasher)?;
-                hex::encode(hasher.0.finalize())
-            }
-            _ => bail!("Unsupported hash"),
-        };
-
-        debug!("Computed: {}", &hash);
-        debug!("Expected: {}", &c[1]);
-
-        if hash != c[1] {
-            bail!("Hash mismatch");
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -200,7 +230,7 @@ mod tests {
     #[test]
     fn only_bzip2_files_are_decompressed() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let cache = SourceCache::open(dir.path().join("sources"))?;
+        let cache = SourceCache::open(dir.path().join("sources"), BuildSession::new(false))?;
 
         let raw = dir.path().join("disk.img");
         std::fs::write(&raw, b"a disk")?;
@@ -219,6 +249,92 @@ mod tests {
         let decompressed = cache.decompress(&compressed)?;
         assert_eq!(std::fs::read(&decompressed)?, b"a disk\0\0");
         assert_eq!(cache.decompress(&compressed)?, decompressed);
+        Ok(())
+    }
+
+    /// Serve `chunks` pieces of 64 KiB once over HTTP, calling `sent` after
+    /// each. Returns the URL.
+    fn serve(chunks: usize, sent: impl Fn(usize) + Send + 'static) -> Result<String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/disk.iso", listener.local_addr()?);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let length = chunks * 65536;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n"
+            );
+            for chunk in 1..=chunks {
+                if stream.write_all(&[0; 65536]).is_err() {
+                    break;
+                }
+                sent(chunk);
+            }
+        });
+        Ok(url)
+    }
+
+    #[test]
+    fn aborting_a_build_stops_its_download() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = BuildSession::new(false);
+        let cache = SourceCache::open(dir.path().to_path_buf(), session.clone())?;
+
+        // The server never sends the last chunk, so only the abort ends this
+        let (abort, aborted) = std::sync::mpsc::channel::<()>();
+        let url = serve(1000, move |chunk| {
+            if chunk == 10 {
+                session.abort();
+            }
+            if chunk == 999 {
+                let _ = aborted.recv();
+            }
+        })?;
+        let error = cache.get(url, None).unwrap_err();
+        drop(abort);
+        assert!(format!("{error:#}").contains("build aborted"), "{error:#}");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_media_is_only_deleted_when_it_is_corrupt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let session = BuildSession::new(false);
+        let cache = SourceCache::open(dir.path().to_path_buf(), session.clone())?;
+        let sha256 = hex::encode(Sha256::digest([0; 65536]));
+
+        // The server only answers once, so everything after this has to come
+        // from the cache
+        let url = serve(1, |_| ())?;
+        let get = |checksum: &str| cache.get(url.clone(), Some(checksum.to_string()));
+        let path = get(&format!("sha256:{sha256}"))?;
+        assert_eq!(get(&format!("SHA256:{}", sha256.to_uppercase()))?, path);
+
+        for unusable in [sha256.clone(), format!("md5:{sha256}")] {
+            assert!(get(&unusable).is_err());
+            assert!(Path::new(&path).is_file(), "{unusable}");
+        }
+
+        session.abort();
+        assert!(get(&format!("sha256:{sha256}")).is_err());
+        assert!(Path::new(&path).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_cached_media_is_deleted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = SourceCache::open(dir.path().to_path_buf(), BuildSession::new(false))?;
+        let url = serve(1, |_| ())?;
+        let path = cache.get(url.clone(), None)?;
+        std::fs::write(&path, b"corrupt")?;
+
+        // It's downloaded again, which fails here
+        let sha256 = hex::encode(Sha256::digest([0; 65536]));
+        assert!(cache.get(url, Some(format!("sha256:{sha256}"))).is_err());
+        assert!(!Path::new(&path).exists());
         Ok(())
     }
 }

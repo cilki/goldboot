@@ -982,6 +982,10 @@ impl QemuBuilder {
         }
     }
 
+    fn source_cache(&self) -> Result<SourceCache> {
+        SourceCache::open(self.sources_dir.clone(), self.session.clone())
+    }
+
     /// Find install media in the registry's library or the download cache.
     fn resolve_media(&self, iso: &Iso) -> Result<String> {
         match IsoRef::from_url(&iso.url) {
@@ -990,7 +994,8 @@ impl QemuBuilder {
                 .resolve(&r?, iso.checksum.as_deref())?
                 .to_string_lossy()
                 .to_string()),
-            None => SourceCache::open(self.sources_dir.clone())?
+            None => self
+                .source_cache()?
                 .get(iso.url.clone().to_string(), iso.checksum.clone()),
         }
     }
@@ -1014,7 +1019,7 @@ impl QemuBuilder {
             );
         }
         let path = self.resolve_media(media)?;
-        let path = SourceCache::open(self.sources_dir.clone())?.decompress(Path::new(&path))?;
+        let path = self.source_cache()?.decompress(Path::new(&path))?;
         self.args.attach_usb_scratch(&path);
 
         Ok(self)

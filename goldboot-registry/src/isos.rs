@@ -9,7 +9,7 @@
 //! match the ones it was made for, so replacing an ISO by hand can't leave a
 //! stale hash behind.
 
-use crate::builder::sources::SourceCache;
+use crate::builder::sources::Checksum;
 use crate::builds::unix_now;
 use crate::storage::{UPLOAD_PREFIX, list_tagged, remove_interrupted_uploads, remove_tagged};
 use anyhow::{Context, Result, bail};
@@ -231,8 +231,15 @@ impl IsoLibrary {
                         bail!("Hash mismatch for ISO {r}: expected {expected}, found {actual}");
                     }
                 }
-                _ => SourceCache::verify_checksum(path.to_string_lossy().to_string(), checksum)
-                    .with_context(|| format!("checksum of ISO {r}"))?,
+                _ => {
+                    let checksum = Checksum::parse(checksum)
+                        .with_context(|| format!("checksum of ISO {r}"))?;
+                    if let Some(checksum) = checksum
+                        && !checksum.matches(&mut fs::File::open(&path)?)?
+                    {
+                        bail!("Hash mismatch for ISO {r}");
+                    }
+                }
             },
         }
         Ok(path)
