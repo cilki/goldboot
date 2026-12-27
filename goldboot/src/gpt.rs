@@ -1,7 +1,8 @@
 use anyhow::Result;
+use binrw::{BinRead, BinWrite, binrw};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use tracing::{debug, info, trace};
@@ -14,31 +15,73 @@ pub const ESP_TYPE_GUID: Uuid = Uuid::from_u128(0xC12A7328_F81F_11D2_BA4B_00A0C9
 /// (alloy) disks.
 pub const GOLDBOOT_ESP_NAME: &str = "goldboot-esp";
 
-/// Parsed primary GPT header fields plus the raw 512-byte sector.
+/// The size of the fields of a header, and of an entry; both can be larger.
+const HEADER_SIZE: u32 = 92;
+const ENTRY_SIZE: u32 = 128;
+
+/// A GPT header, as it is on disk: it takes up a whole sector.
+#[binrw]
+#[brw(little, magic = b"EFI PART")]
 #[derive(Clone)]
 pub struct GptHeader {
-    pub header_size: usize,
+    revision: u32,
+    /// How many bytes of the sector `header_crc` covers
+    pub header_size: u32,
+    header_crc: u32,
+    reserved: u32,
     pub my_lba: u64,
     pub alternate_lba: u64,
     pub first_usable_lba: u64,
     pub last_usable_lba: u64,
+    #[br(map = Uuid::from_bytes_le)]
+    #[bw(map = Uuid::to_bytes_le)]
+    disk_guid: Uuid,
     pub part_entry_lba: u64,
     pub num_entries: u32,
-    pub entry_size: usize,
-    /// Raw header sector (512 bytes) as read from disk.
-    pub raw_sector: [u8; 512],
+    pub entry_size: u32,
+    entries_crc: u32,
+    /// The rest of the sector, kept as it was read
+    rest: [u8; 420],
 }
 
-/// Parsed GPT partition entry.
+impl GptHeader {
+    fn to_sector(&self) -> Result<Vec<u8>> {
+        let mut sector = Cursor::new(Vec::with_capacity(512));
+        self.write(&mut sector)?;
+        Ok(sector.into_inner())
+    }
+}
+
+/// A GPT partition entry, as it is on disk except for `index`.
+///
+/// GUIDs are stored in mixed-endian form (first three fields little-endian,
+/// last two big-endian), which is `Uuid`'s `_le` byte order.
+#[binrw]
+#[brw(little)]
+#[br(import(partition: u32))]
 #[derive(Clone, Debug)]
 pub struct PartitionEntry {
     /// 1-based partition number (index in the entries array + 1).
+    #[br(calc = partition)]
+    #[bw(ignore)]
     pub index: u32,
+    #[br(map = Uuid::from_bytes_le)]
+    #[bw(map = Uuid::to_bytes_le)]
     pub type_guid: Uuid,
+    #[br(map = Uuid::from_bytes_le)]
+    #[bw(map = Uuid::to_bytes_le)]
     pub unique_guid: Uuid,
     pub first_lba: u64,
     pub last_lba: u64,
     pub attributes: u64,
+    /// Truncated to 36 UTF-16 code units on disk.
+    #[br(map = |raw: [u16; 36]| {
+        String::from_utf16_lossy(raw.split(|&c| c == 0).next().unwrap_or_default())
+    })]
+    #[bw(map = |name| {
+        let mut units = name.encode_utf16();
+        [(); 36].map(|_| units.next().unwrap_or(0))
+    })]
     pub name: String,
 }
 
@@ -62,89 +105,42 @@ pub struct Gpt {
     pub entries_raw: Vec<u8>,
 }
 
-/// GUIDs are stored on disk in mixed-endian form (first three fields
-/// little-endian, last two big-endian), which is `Uuid`'s `_le` byte order.
-fn parse_entry(index: u32, raw: &[u8]) -> PartitionEntry {
-    let type_guid = Uuid::from_bytes_le(raw[0..16].try_into().unwrap());
-    let unique_guid = Uuid::from_bytes_le(raw[16..32].try_into().unwrap());
-    let first_lba = u64::from_le_bytes(raw[32..40].try_into().unwrap());
-    let last_lba = u64::from_le_bytes(raw[40..48].try_into().unwrap());
-    let attributes = u64::from_le_bytes(raw[48..56].try_into().unwrap());
-    let name = {
-        let utf16: Vec<u16> = raw[56..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&c| c != 0)
-            .collect();
-        String::from_utf16_lossy(&utf16)
-    };
-    PartitionEntry {
-        index,
-        type_guid,
-        unique_guid,
-        first_lba,
-        last_lba,
-        attributes,
-        name,
-    }
-}
-
 /// Read and parse the primary GPT from `dest`. Returns `Ok(None)` if the GPT
 /// signature is missing or the header fails basic sanity checks.
 pub fn read_gpt<D: Read + Seek>(dest: &mut D) -> Result<Option<Gpt>> {
     dest.seek(SeekFrom::Start(512))?;
-    let mut hdr = [0u8; 512];
-    dest.read_exact(&mut hdr)?;
-
-    if &hdr[0..8] != b"EFI PART" {
+    let mut sector = [0u8; 512];
+    dest.read_exact(&mut sector)?;
+    let Ok(header) = GptHeader::read(&mut Cursor::new(sector)) else {
         trace!("No GPT signature found");
         return Ok(None);
-    }
+    };
 
-    let header_size = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-    let my_lba = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-    let alternate_lba = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
-    let first_usable_lba = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
-    let last_usable_lba = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
-    let part_entry_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
-    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap());
-    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
-
-    if my_lba != 1 || alternate_lba == 0 || header_size < 92 || entry_size == 0 || num_entries == 0
+    if header.my_lba != 1
+        || header.alternate_lba == 0
+        || !(HEADER_SIZE..=512).contains(&header.header_size)
+        || header.entry_size < ENTRY_SIZE
+        || header.num_entries == 0
     {
         trace!(
-            my_lba,
-            alternate_lba, header_size, "GPT header looks invalid"
+            header.my_lba,
+            header.alternate_lba, header.header_size, "GPT header looks invalid"
         );
         return Ok(None);
     }
 
-    dest.seek(SeekFrom::Start(part_entry_lba * 512))?;
-    let entries_size = num_entries as usize * entry_size;
-    let mut entries_raw = vec![0u8; entries_size];
+    dest.seek(SeekFrom::Start(header.part_entry_lba * 512))?;
+    let entry_size = header.entry_size as usize;
+    let mut entries_raw = vec![0u8; header.num_entries as usize * entry_size];
     dest.read_exact(&mut entries_raw)?;
 
-    let entries: Vec<PartitionEntry> = (0..num_entries as usize)
-        .map(|i| {
-            parse_entry(
-                (i + 1) as u32,
-                &entries_raw[i * entry_size..(i + 1) * entry_size],
-            )
-        })
-        .filter(|e| e.is_used())
-        .collect();
-
-    let header = GptHeader {
-        header_size,
-        my_lba,
-        alternate_lba,
-        first_usable_lba,
-        last_usable_lba,
-        part_entry_lba,
-        num_entries,
-        entry_size,
-        raw_sector: hdr,
-    };
+    let mut entries = Vec::new();
+    for (index, raw) in (1..).zip(entries_raw.chunks_exact(entry_size)) {
+        let entry = PartitionEntry::read_args(&mut Cursor::new(raw), (index,))?;
+        if entry.is_used() {
+            entries.push(entry);
+        }
+    }
 
     Ok(Some(Gpt {
         header,
@@ -153,58 +149,34 @@ pub fn read_gpt<D: Read + Seek>(dest: &mut D) -> Result<Option<Gpt>> {
     }))
 }
 
-/// Write `entries_raw` and the GPT header `primary` where its MyLBA and
-/// PartitionEntryLBA fields say, then the backup copies of both at the end of
-/// the disk: the backup header at the primary's AlternateLBA and the entries
-/// just before it. The backup header is the primary with MyLBA and
-/// AlternateLBA swapped and PartitionEntryLBA pointing at its own copy of the
-/// entries. Both headers get their CRCs recomputed; every other field is the
+/// Write `entries_raw` and the GPT header `primary` where its `my_lba` and
+/// `part_entry_lba` say, then the backup copies of both at the end of the disk:
+/// the backup header at the primary's `alternate_lba` and the entries just
+/// before it. Both headers get their CRCs recomputed; every other field is the
 /// caller's to set.
 fn write_gpt_headers<D: Write + Seek>(
     dest: &mut D,
-    mut primary: [u8; 512],
-    header_size: usize,
+    mut primary: GptHeader,
     entries_raw: &[u8],
 ) -> Result<()> {
-    let field =
-        |hdr: &[u8; 512], at: usize| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
-    let my_lba = field(&primary, 24);
-    let alternate_lba = field(&primary, 32);
-    let backup_entries_lba = alternate_lba - entries_raw.len().div_ceil(512) as u64;
+    primary.entries_crc = crc32fast::hash(entries_raw);
+    let backup = GptHeader {
+        my_lba: primary.alternate_lba,
+        alternate_lba: primary.my_lba,
+        part_entry_lba: primary.alternate_lba - entries_raw.len().div_ceil(512) as u64,
+        ..primary.clone()
+    };
 
-    let mut backup = primary;
-    backup[24..32].copy_from_slice(&alternate_lba.to_le_bytes());
-    backup[32..40].copy_from_slice(&my_lba.to_le_bytes());
-    backup[72..80].copy_from_slice(&backup_entries_lba.to_le_bytes());
+    for mut header in [primary, backup] {
+        header.header_crc = 0;
+        header.header_crc = crc32fast::hash(&header.to_sector()?[..header.header_size as usize]);
 
-    let entries_crc = crc32fast::hash(entries_raw).to_le_bytes();
-    for hdr in [&mut primary, &mut backup] {
-        hdr[88..92].copy_from_slice(&entries_crc);
-        hdr[16..20].fill(0);
-        let header_crc = crc32fast::hash(&hdr[..header_size]);
-        hdr[16..20].copy_from_slice(&header_crc.to_le_bytes());
-
-        dest.seek(SeekFrom::Start(field(hdr, 72) * 512))?;
+        dest.seek(SeekFrom::Start(header.part_entry_lba * 512))?;
         dest.write_all(entries_raw)?;
-        dest.seek(SeekFrom::Start(field(hdr, 24) * 512))?;
-        dest.write_all(&hdr[..])?;
+        dest.seek(SeekFrom::Start(header.my_lba * 512))?;
+        dest.write_all(&header.to_sector()?)?;
     }
     Ok(())
-}
-
-/// Serialize a partition entry into its on-disk form (inverse of `parse_entry`).
-/// The name is truncated to 36 UTF-16 code units.
-fn entry_to_disk(entry: &PartitionEntry, entry_size: usize) -> Vec<u8> {
-    let mut raw = vec![0u8; entry_size];
-    raw[0..16].copy_from_slice(&entry.type_guid.to_bytes_le());
-    raw[16..32].copy_from_slice(&entry.unique_guid.to_bytes_le());
-    raw[32..40].copy_from_slice(&entry.first_lba.to_le_bytes());
-    raw[40..48].copy_from_slice(&entry.last_lba.to_le_bytes());
-    raw[48..56].copy_from_slice(&entry.attributes.to_le_bytes());
-    for (i, c) in entry.name.encode_utf16().take(36).enumerate() {
-        raw[56 + i * 2..58 + i * 2].copy_from_slice(&c.to_le_bytes());
-    }
-    raw
 }
 
 /// Write a complete GPT onto a blank disk of `disk_size` bytes: protective MBR
@@ -219,11 +191,9 @@ pub fn write_gpt<D: Write + Seek>(
     entries: &[PartitionEntry],
 ) -> Result<()> {
     const NUM_ENTRIES: u32 = 128;
-    const ENTRY_SIZE: usize = 128;
-    const HEADER_SIZE: usize = 92;
 
     let disk_last_lba = disk_size / 512 - 1;
-    let entry_sectors = NUM_ENTRIES as u64 * ENTRY_SIZE as u64 / 512;
+    let entry_sectors = (NUM_ENTRIES * ENTRY_SIZE) as u64 / 512;
     let first_usable_lba = 2 + entry_sectors;
     let last_usable_lba = disk_last_lba - 1 - entry_sectors;
 
@@ -243,10 +213,9 @@ pub fn write_gpt<D: Write + Seek>(
         }
     }
 
-    let mut entries_raw = vec![0u8; NUM_ENTRIES as usize * ENTRY_SIZE];
-    for (i, entry) in entries.iter().enumerate() {
-        entries_raw[i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE]
-            .copy_from_slice(&entry_to_disk(entry, ENTRY_SIZE));
+    let mut entries_raw = Cursor::new(vec![0u8; (NUM_ENTRIES * ENTRY_SIZE) as usize]);
+    for entry in entries {
+        entry.write(&mut entries_raw)?;
     }
 
     // Protective MBR: one 0xEE entry covering LBA 1 to the end of the disk.
@@ -262,21 +231,23 @@ pub fn write_gpt<D: Write + Seek>(
     dest.seek(SeekFrom::Start(0))?;
     dest.write_all(&mbr)?;
 
-    // The primary header; `write_gpt_headers` derives the backup from it
-    let mut hdr = [0u8; 512];
-    hdr[0..8].copy_from_slice(b"EFI PART");
-    hdr[8..12].copy_from_slice(&[0x00, 0x00, 0x01, 0x00]);
-    hdr[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
-    hdr[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
-    hdr[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    hdr[56..72].copy_from_slice(&Uuid::new_v4().to_bytes_le());
-    hdr[80..84].copy_from_slice(&NUM_ENTRIES.to_le_bytes());
-    hdr[84..88].copy_from_slice(&(ENTRY_SIZE as u32).to_le_bytes());
-
-    hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
-    hdr[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
-    hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
-    write_gpt_headers(dest, hdr, HEADER_SIZE, &entries_raw)?;
+    let primary = GptHeader {
+        revision: 0x0001_0000,
+        header_size: HEADER_SIZE,
+        header_crc: 0,
+        reserved: 0,
+        my_lba: 1,
+        alternate_lba: disk_last_lba,
+        first_usable_lba,
+        last_usable_lba,
+        disk_guid: Uuid::new_v4(),
+        part_entry_lba: 2,
+        num_entries: NUM_ENTRIES,
+        entry_size: ENTRY_SIZE,
+        entries_crc: 0,
+        rest: [0; 420],
+    };
+    write_gpt_headers(dest, primary, entries_raw.get_ref())?;
 
     debug!(disk_size, partitions = entries.len(), "Wrote fresh GPT");
     Ok(())
@@ -318,29 +289,27 @@ pub fn fit_to_disk(path: &Path, extend: bool) -> Result<Option<PartitionEntry>> 
                 "Skipping partition extension: already at end of disk"
             );
         } else {
-            let offset = (last.index as usize - 1) * gpt.header.entry_size;
-            gpt.entries_raw[offset + 40..offset + 48]
-                .copy_from_slice(&last_usable_lba.to_le_bytes());
             info!(
                 partition = last.index,
                 first_lba = last.first_lba,
                 last_lba = last_usable_lba,
                 "Extended trailing partition to end of disk"
             );
-            extended = Some(PartitionEntry {
+            let grown = PartitionEntry {
                 last_lba: last_usable_lba,
                 ..last.clone()
-            });
+            };
+            let offset = (last.index as usize - 1) * gpt.header.entry_size as usize;
+            grown.write(&mut Cursor::new(&mut gpt.entries_raw[offset..]))?;
+            extended = Some(grown);
         }
     }
 
     fix_protective_mbr(&mut dest, disk_last_lba)?;
 
-    let mut primary = gpt.header.raw_sector;
-    // AlternateLBA and LastUsableLBA
-    primary[32..40].copy_from_slice(&disk_last_lba.to_le_bytes());
-    primary[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    write_gpt_headers(&mut dest, primary, gpt.header.header_size, &gpt.entries_raw)?;
+    gpt.header.alternate_lba = disk_last_lba;
+    gpt.header.last_usable_lba = last_usable_lba;
+    write_gpt_headers(&mut dest, gpt.header, &gpt.entries_raw)?;
     debug!(disk_last_lba, "Moved the backup GPT to the end of the disk");
 
     // The kernel is asked to re-read the partition table next, and would
@@ -389,7 +358,6 @@ pub fn find_esp(path: &Path) -> Result<Option<PartitionEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     fn test_entries() -> Vec<PartitionEntry> {
         vec![
@@ -497,8 +465,8 @@ mod tests {
         let backup_entries = &buf[(disk_last_lba - 32) as usize * 512..][..32 * 512];
         assert_eq!(backup_entries, gpt.entries_raw);
 
-        for sector in [&gpt.header.raw_sector[..], backup] {
-            let mut header = sector[..gpt.header.header_size].to_vec();
+        for sector in [&buf[512..1024], backup] {
+            let mut header = sector[..gpt.header.header_size as usize].to_vec();
             let stored = u32::from_le_bytes(header[16..20].try_into().unwrap());
             header[16..20].fill(0);
             assert_eq!(crc32fast::hash(&header), stored, "header CRC");
