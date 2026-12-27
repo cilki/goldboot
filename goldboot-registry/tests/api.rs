@@ -347,6 +347,33 @@ fn images_are_listed_verified_and_deleted_over_http() -> Result<()> {
     let manifest = client.fetch_manifest("img", "v1")?;
     client.stream_write("img", "v1", &manifest, &deployed, |_, _| {})?;
     assert_eq!(std::fs::read(&deployed)?, blocks.concat());
+
+    // The registry only serves ranges of the clusters, in order
+    let (start, end) = manifest.cluster_region;
+    let image = std::fs::read(&stored)?;
+    let fetch = |ranges: Vec<std::ops::Range<u64>>| -> Result<Vec<u8>> {
+        Ok(client
+            .stream_clusters("img", "v1", ranges)?
+            .bytes()?
+            .to_vec())
+    };
+    assert_eq!(
+        fetch(vec![start..start + 3, end - 5..end])?,
+        [
+            &image[start as usize..start as usize + 3],
+            &image[end as usize - 5..end as usize]
+        ]
+        .concat()
+    );
+    for refused in [
+        vec![0..start + 1],
+        vec![start..end + 1],
+        vec![start + 4..end, start..start + 4],
+    ] {
+        let error = fetch(refused).unwrap_err().to_string();
+        assert!(error.contains("400"), "{error}");
+    }
+
     let (protected, digest) = (manifest.protected_header, manifest.digest_table);
 
     let mismatches = std::cell::Cell::new(0);

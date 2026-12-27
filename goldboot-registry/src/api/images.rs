@@ -5,16 +5,18 @@ use crate::{storage::Storage, vms::VmManager};
 use anyhow::Result;
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Extension, Path, Request},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::TryStreamExt;
-use goldboot::registry::protocol::{ImageListResponse, MANIFEST_CONTENT_TYPE, RegistryImageEntry};
+use futures_util::{Stream, StreamExt, TryStreamExt};
+use goldboot::registry::protocol::{
+    ClustersRequest, ImageListResponse, MANIFEST_CONTENT_TYPE, RegistryImageEntry,
+};
 use goldboot_image::ImageHandle;
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
@@ -99,7 +101,7 @@ pub async fn pull(
 ) -> Result<Response, ApiError> {
     let file = tokio::fs::File::open(existing_image(&storage, &name, &tag)?).await?;
     let len = file.metadata().await?.len();
-    Ok(octet_stream(len, file))
+    Ok(octet_stream(len, ReaderStream::new(file)))
 }
 
 /// `GET /v1/images/:name/tags/:tag/screenshot` — a PNG of the build VM's
@@ -123,10 +125,13 @@ pub async fn screenshot(
         .into_response())
 }
 
-/// `GET /v1/images/:name/tags/:tag/clusters` — streams the cluster region.
+/// `POST /v1/images/:name/tags/:tag/clusters` — streams the requested byte
+/// ranges of the cluster region. A POST because a disk that changed all over
+/// needs more ranges than fit in a `Range` header.
 pub async fn clusters(
     storage: Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
+    Json(ClustersRequest { ranges }): Json<ClustersRequest>,
 ) -> Result<Response, ApiError> {
     let storage = storage.0.clone();
     let (path, start, end) = blocking(move || {
@@ -140,13 +145,39 @@ pub async fn clusters(
     })
     .await?;
 
-    let mut file = tokio::fs::File::open(&path).await?;
-    file.seek(std::io::SeekFrom::Start(start)).await?;
-    Ok(octet_stream(end - start, file.take(end - start)))
+    let mut len = 0;
+    let mut position = start;
+    for range in &ranges {
+        if range.start < position || range.end < range.start || range.end > end {
+            return Err(ApiError::bad_request(format!(
+                "{range:?} is out of order or not within the image's clusters ({start}..{end})"
+            )));
+        }
+        len += range.end - range.start;
+        position = range.end;
+    }
+
+    // The clones share a position, but each range is only opened once the one
+    // before it was read
+    let file = Arc::new(tokio::fs::File::open(&path).await?);
+    let body = futures_util::stream::iter(ranges)
+        .then(move |range| {
+            let file = file.clone();
+            async move {
+                let mut file = file.try_clone().await?;
+                file.seek(std::io::SeekFrom::Start(range.start)).await?;
+                Ok::<_, std::io::Error>(ReaderStream::new(file.take(range.end - range.start)))
+            }
+        })
+        .try_flatten();
+    Ok(octet_stream(len, body))
 }
 
 /// A response streaming the `len` bytes of `body`.
-fn octet_stream(len: u64, body: impl AsyncRead + Send + 'static) -> Response {
+fn octet_stream(
+    len: u64,
+    body: impl Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+) -> Response {
     (
         [
             (
@@ -155,7 +186,7 @@ fn octet_stream(len: u64, body: impl AsyncRead + Send + 'static) -> Response {
             ),
             (header::CONTENT_LENGTH, HeaderValue::from(len)),
         ],
-        Body::from_stream(ReaderStream::new(body)),
+        Body::from_stream(body),
     )
         .into_response()
 }

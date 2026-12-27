@@ -18,7 +18,11 @@ use crate::{
     vms::{TestVmConfig, VmManager},
 };
 use anyhow::{Context, Result, bail};
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    routing::{get, post},
+};
 use clap::Args;
 use goldboot_image::ImageArch;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -148,7 +152,9 @@ pub async fn run(args: StartArgs) -> Result<()> {
         )
         .route(
             "/v1/images/{name}/tags/{tag}/clusters",
-            get(api::images::clusters),
+            // axum's own limit of 2 MB is too low for the ranges of a large
+            // disk that changed all over
+            post(api::images::clusters).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/v1/images/{name}/tags/{tag}/screenshot",

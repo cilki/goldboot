@@ -98,7 +98,8 @@ impl WriteProgress {
     /// Called by the background thread for each cluster event. `event` is
     /// what `ImageHandle::write` or `ImageHandle::verify` passes to its
     /// callback: `None` when it starts on a cluster, then whether the cluster
-    /// had to be written, or whether its hash matched.
+    /// had to be written, or whether its hash matched. A write first reads
+    /// every cluster, and reports the ones it has to write a second time.
     pub fn record_cluster(&mut self, idx: usize, event: Option<bool>) {
         self.block_states[idx] = match (event, self.verifying) {
             (None, _) => BlockState::Active,
@@ -107,13 +108,10 @@ impl WriteProgress {
             (Some(true), true) => BlockState::Verified,
             (Some(false), true) => BlockState::Failed,
         };
-        if event.is_none() {
-            return;
-        }
-
-        self.bytes_read += self.block_size;
-        if self.block_states[idx] == BlockState::Written {
-            self.bytes_written += self.block_size;
+        match self.block_states[idx] {
+            BlockState::Written => self.bytes_written += self.block_size,
+            BlockState::Active if self.verifying => return,
+            _ => self.bytes_read += self.block_size,
         }
 
         // Update speed estimate every ~0.25 s

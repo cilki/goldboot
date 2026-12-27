@@ -27,7 +27,7 @@ pub fn upload_bar(len: u64) -> indicatif::ProgressBar {
 /// cluster.
 #[derive(Clone, Copy)]
 pub enum ClusterPass {
-    /// `ImageHandle::write`: `None` when a dirty cluster is read,
+    /// `ImageHandle::write`: `None` when a dirty cluster is found,
     /// `Some(true)` once it is written, `Some(false)` for a clean cluster
     Write,
     /// `ImageHandle::verify_with`: `None` when a cluster is read,

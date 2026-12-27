@@ -246,6 +246,11 @@ of the disks, without mounting anything. If anything fails, the build logs a
 warning and stores the image as it was built. The crate is young and pinned:
 when moving to a newer version, build an image twice and boot the second one.
 
+A deploy hashes the whole disk before it downloads anything, then asks the
+registry for just the clusters of the blocks that differ, as byte ranges in one
+request (`ImageHandle::stream_write`, `POST .../clusters`). A regular file is
+emptied first, so deploying to one always downloads everything.
+
 ## Firmware
 
 The registry doesn't bundle UEFI firmware. `builder/ovmf.rs` finds it for each

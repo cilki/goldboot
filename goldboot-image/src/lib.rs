@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom, Take, Write},
+    ops::Range,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -841,6 +842,69 @@ fn read_region(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Open the file or block device at `dest` to write a disk of `size` bytes.
+fn open_dest(dest: &Path, size: u64) -> Result<File> {
+    info!(dest = ?dest, "Preparing to stream-write image");
+
+    let mut dest_file = std::fs::OpenOptions::new()
+        .create(true)
+        // Truncation only makes sense for regular files; they are emptied
+        // with set_len below instead.
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(dest)?;
+
+    if dest_file.metadata()?.is_file() {
+        // Blocks of zeros have no cluster and are never written, so empty
+        // the file first: whatever it held before must not show through.
+        dest_file.set_len(0)?;
+        dest_file.set_len(size)?;
+    } else {
+        // Block devices can't be resized, so verify up front that they're
+        // large enough rather than failing partway through the write.
+        // metadata().len() reports 0 for them, so seek to the end instead.
+        let capacity = dest_file.seek(SeekFrom::End(0))?;
+        if capacity < size {
+            bail!(
+                "destination is too small: {capacity} bytes available but the image requires {size} bytes"
+            );
+        }
+    }
+    Ok(dest_file)
+}
+
+/// Reads byte ranges of a file back-to-back.
+struct RangeReader {
+    current: Take<File>,
+    rest: std::vec::IntoIter<Range<u64>>,
+}
+
+impl RangeReader {
+    fn open(path: &Path, ranges: Vec<Range<u64>>) -> Result<Self> {
+        Ok(Self {
+            current: File::open(path)?.take(0),
+            rest: ranges.into_iter(),
+        })
+    }
+}
+
+impl Read for RangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let read = self.current.read(buf)?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            let Some(range) = self.rest.next() else {
+                return Ok(0);
+            };
+            self.current.get_mut().seek(SeekFrom::Start(range.start))?;
+            self.current.set_limit(range.end - range.start);
+        }
+    }
+}
+
 /// What an image's manifest tells: everything needed to write or verify the
 /// image without its cluster region.
 #[derive(Debug)]
@@ -848,9 +912,9 @@ pub struct Manifest {
     pub primary_header: PrimaryHeader,
     pub protected_header: ProtectedHeader,
     pub digest_table: DigestTable,
-    /// Offset of the cluster region in the original `.gb` file (the end of the
-    /// protected header), as `ImageHandle::stream_write` wants it.
-    pub cluster_start: u64,
+    /// Where the cluster region of the original `.gb` file starts and ends,
+    /// as `ImageHandle::stream_write` wants it.
+    pub cluster_region: (u64, u64),
 }
 
 /// Parse a manifest blob, decrypting each section if the source image is
@@ -889,7 +953,10 @@ pub fn parse_manifest(blob: &ManifestBlob, password: Option<String>) -> Result<M
         primary_header: primary,
         protected_header: protected,
         digest_table: digest,
-        cluster_start: blob.primary_bytes.len() as u64 + blob.protected_bytes.len() as u64,
+        cluster_region: (
+            blob.primary_bytes.len() as u64 + blob.protected_bytes.len() as u64,
+            directory.digest_table_offset,
+        ),
     })
 }
 
@@ -1153,7 +1220,7 @@ impl ImageHandle {
     /// Write the image contents out to disk.
     ///
     /// The progress callback receives `(cluster_index, state)` for each cluster:
-    /// - `None`        — cluster is dirty and is now being written
+    /// - `None`        — cluster is dirty and is going to be written
     /// - `Some(true)`  — cluster was dirty and has been written
     /// - `Some(false)` — cluster was already up to date, no write needed
     pub fn write<F: Fn(usize, Option<bool>)>(
@@ -1167,119 +1234,127 @@ impl ImageHandle {
             bail!("Image not loaded");
         };
 
-        // Feed the image's own cluster region through the streaming writer,
-        // which reads each unique cluster once in file order.
-        let (start, end) = self.cluster_region_bounds()?;
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(start))?;
-
         Self::stream_write(
             &self.primary_header,
             protected_header,
             digest_table,
-            file.take(end - start),
-            start,
+            self.cluster_region_bounds()?,
+            |ranges| RangeReader::open(&self.path, ranges),
             dest,
             progress,
         )
     }
 
-    /// Write image contents to `dest` by consuming a *stream* of cluster
-    /// bytes (no local seekable copy of the `.gb` file required).
+    /// Write image contents to `dest` without a local copy of the `.gb` file,
+    /// fetching only the clusters of blocks that `dest` doesn't already hold.
     ///
-    /// `cluster_stream` must deliver the byte range
-    /// `[cluster_data_start_offset .. digest_table_offset)` from the source
-    /// `.gb` file in order. Clusters in this range are encoded as
-    /// `Cluster { size: u32 BE, data: [u8; size] }` back-to-back, in the
-    /// same order they appear in the file (which matches the first-seen
-    /// order of unique `cluster_offset`s in the digest table — clusters are
-    /// always appended monotonically by `from_qcow`).
+    /// Every block of `dest` is hashed first. Then `fetch` is called with the
+    /// byte ranges of the `.gb` file that are needed, in increasing order and
+    /// all within `cluster_region`, and returns a stream of their contents
+    /// back-to-back. It isn't called when `dest` is already up to date.
     ///
-    /// The function tolerates duplicate digest entries pointing at the same
-    /// `cluster_offset`: each cluster is consumed from the stream exactly
-    /// once, decoded, then placed at every `block_offset` that references
-    /// it. Per-block hashing avoids unnecessary writes.
+    /// Several blocks can share a cluster, which is fetched and decoded once.
+    /// See [`Self::write`] for what `progress` receives.
     pub fn stream_write<R: Read, F: Fn(usize, Option<bool>)>(
         primary_header: &PrimaryHeader,
         protected_header: &ProtectedHeader,
         digest_table: &DigestTable,
-        cluster_stream: R,
-        cluster_data_start_offset: u64,
+        cluster_region: (u64, u64),
+        fetch: impl FnOnce(Vec<Range<u64>>) -> Result<R>,
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
+        let mut dest_file = open_dest(dest.as_ref(), primary_header.size)?;
+        Self::write_changed(
+            primary_header,
+            protected_header,
+            digest_table,
+            cluster_region,
+            fetch,
+            &mut dest_file,
+            progress,
+        )
+    }
 
-        // Index the digest entries by the cluster they place, so each cluster
-        // is decoded once and written to every block that references it.
-        let nonce_idx_by_offset = build_cluster_ordinal_map(&digest_table.digest_table);
-        let mut entries_by_offset: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, entry) in digest_table.digest_table.iter().enumerate() {
-            entries_by_offset
-                .entry(entry.cluster_offset)
-                .or_default()
-                .push(i);
+    /// The part of [`Self::stream_write`] that follows once `dest` is open and
+    /// large enough.
+    fn write_changed<R: Read, F: Fn(usize, Option<bool>)>(
+        primary_header: &PrimaryHeader,
+        protected_header: &ProtectedHeader,
+        digest_table: &DigestTable,
+        cluster_region: (u64, u64),
+        fetch: impl FnOnce(Vec<Range<u64>>) -> Result<R>,
+        dest: &mut File,
+        progress: F,
+    ) -> Result<()> {
+        let entries = &digest_table.digest_table;
+
+        // A cluster ends where the next one starts
+        let mut offsets: Vec<u64> = entries.iter().map(|e| e.cluster_offset).collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        let (region_start, region_end) = cluster_region;
+        if offsets.first().is_some_and(|&o| o < region_start)
+            || offsets.last().is_some_and(|&o| o >= region_end)
+        {
+            bail!("malformed image: the digest table points outside of the cluster region");
         }
-        let mut unique_offsets: Vec<u64> = entries_by_offset.keys().copied().collect();
+        offsets.push(region_end);
 
-        // The stream delivers clusters in file order.
-        unique_offsets.sort_unstable();
+        // Find the blocks that have to be written, by the cluster they need
+        let mut dirty: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut block = vec![0u8; protected_header.block_size as usize];
+        for (i, entry) in entries.iter().enumerate() {
+            // The digest of a trailing partial block only covers the bytes up
+            // to the end of the image's disk
+            let remaining = primary_header.size.saturating_sub(entry.block_offset);
+            let len = remaining.min(block.len() as u64) as usize;
+            let block = &mut block[..len];
 
-        let dest = dest.as_ref();
-        info!(dest = ?dest, "Preparing to stream-write image");
-
-        let mut dest_file = std::fs::OpenOptions::new()
-            .create(true)
-            // Truncation only makes sense for regular files; they are emptied
-            // with set_len below instead.
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(dest)?;
-
-        if dest_file.metadata()?.is_file() {
-            // Blocks of zeros have no cluster and are never written, so empty
-            // the file first: whatever it held before must not show through.
-            dest_file.set_len(0)?;
-            dest_file.set_len(primary_header.size)?;
-        } else {
-            // Block devices can't be resized, so verify up front that they're
-            // large enough rather than failing partway through the write.
-            // metadata().len() reports 0 for them, so seek to the end instead.
-            let capacity = dest_file.seek(SeekFrom::End(0))?;
-            if capacity < primary_header.size {
-                bail!(
-                    "destination is too small: {} bytes available but the image requires {} bytes",
-                    capacity,
-                    primary_header.size
-                );
+            dest.seek(SeekFrom::Start(entry.block_offset))?;
+            dest.read_exact(block)?;
+            let hash: [u8; 32] = Sha256::new().chain_update(&block).finalize().into();
+            if hash == entry.digest {
+                progress(i, Some(false));
+            } else {
+                progress(i, None);
+                dirty.entry(entry.cluster_offset).or_default().push(i);
             }
         }
 
-        let mut block = vec![0u8; protected_header.block_size as usize];
-        let mut reader = BufReader::new(cluster_stream);
-        let mut stream_pos = cluster_data_start_offset;
+        let clusters: Vec<Range<u64>> = offsets
+            .windows(2)
+            .map(|pair| pair[0]..pair[1])
+            .filter(|cluster| dirty.contains_key(&cluster.start))
+            .collect();
+        if clusters.is_empty() {
+            info!("The destination is already up to date");
+            return Ok(());
+        }
+        let ranges: Vec<Range<u64>> = clusters
+            .chunk_by(|a, b| a.end == b.start)
+            .map(|run| run[0].start..run[run.len() - 1].end)
+            .collect();
+        info!(
+            blocks = dirty.values().map(Vec::len).sum::<usize>(),
+            total_blocks = entries.len(),
+            bytes = ranges.iter().map(|r| r.end - r.start).sum::<u64>(),
+            total_bytes = region_end - region_start,
+            "Fetching the clusters that changed"
+        );
+        let mut stream = BufReader::new(fetch(ranges)?);
+
+        let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
+        let nonce_idx_by_offset = build_cluster_ordinal_map(entries);
         let max_cluster_bytes = (protected_header.block_size as u64).saturating_mul(4);
 
-        for cluster_offset in unique_offsets {
-            // Advance the stream to the cluster's offset by reading and
-            // discarding any padding bytes. Negative delta = fatal.
-            if cluster_offset < stream_pos {
-                bail!(
-                    "stream delivered clusters out of order: pos={} but next cluster_offset={}",
-                    stream_pos,
-                    cluster_offset
-                );
-            }
-            let skip = cluster_offset - stream_pos;
-            if skip > 0 {
-                std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())?;
-            }
-            stream_pos = cluster_offset;
+        for cluster in clusters {
+            let cluster_offset = cluster.start;
+            let mut record = (&mut stream).take(cluster.end - cluster.start);
 
             // Read the cluster header (u32 BE size)
             let mut size_bytes = [0u8; 4];
-            reader.read_exact(&mut size_bytes)?;
+            record.read_exact(&mut size_bytes)?;
             let cluster_size = u32::from_be_bytes(size_bytes) as u64;
             if cluster_size > max_cluster_bytes {
                 bail!(
@@ -1289,63 +1364,39 @@ impl ImageHandle {
                     max_cluster_bytes
                 );
             }
-            let mut data = Vec::with_capacity(cluster_size as usize);
-            (&mut reader).take(cluster_size).read_to_end(&mut data)?;
-            if data.len() as u64 != cluster_size {
-                bail!(
-                    "short read on cluster at offset {}: expected {}, got {}",
-                    cluster_offset,
-                    cluster_size,
-                    data.len()
-                );
-            }
-            stream_pos += 4 + cluster_size;
+            let mut data = vec![0u8; cluster_size as usize];
+            record
+                .read_exact(&mut data)
+                .with_context(|| format!("read cluster at offset {cluster_offset}"))?;
+            // Discard any padding before the next cluster
+            std::io::copy(&mut record, &mut std::io::sink())?;
 
             // Reverse encryption and compression.
-            let nonce_idx = *nonce_idx_by_offset
-                .get(&cluster_offset)
-                .expect("nonce idx for known cluster_offset");
             let plain = decode_cluster(
                 protected_header,
                 &cluster_cipher,
-                nonce_idx,
+                nonce_idx_by_offset[&cluster_offset],
                 data,
                 cluster_offset,
             )?;
 
+            // The image may have been replaced since its digest table was read
+            let digest: [u8; 32] = Sha256::new().chain_update(&plain).finalize().into();
+
             // Place at every block_offset that references this cluster.
-            let entry_indices = entries_by_offset
-                .get(&cluster_offset)
-                .expect("entries for known cluster_offset");
-            for &i in entry_indices {
-                let entry = &digest_table.digest_table[i];
-
-                dest_file.seek(SeekFrom::Start(entry.block_offset))?;
-                let hash: [u8; 32] = match dest_file.read_exact(&mut block) {
-                    Ok(_) => Sha256::new().chain_update(&block).finalize().into(),
-                    // A trailing partial block has nothing complete to compare
-                    // against, so it is always written. Any other I/O error is
-                    // a real failure rather than a reason to overwrite.
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => [0u8; 32],
-                    Err(e) => return Err(e.into()),
-                };
-                let is_dirty = hash != entry.digest;
-
-                if is_dirty {
-                    progress(i, None);
-                    dest_file.seek(SeekFrom::Start(entry.block_offset))?;
-
-                    // Handle a trailing partial block at end-of-disk
-                    let max_len = primary_header.size.saturating_sub(entry.block_offset) as usize;
-                    let to_write = if plain.len() > max_len {
-                        &plain[..max_len]
-                    } else {
-                        &plain[..]
-                    };
-                    dest_file.write_all(to_write)?;
+            for &i in &dirty[&cluster_offset] {
+                let entry = &entries[i];
+                if digest != entry.digest {
+                    bail!(
+                        "cluster at offset {cluster_offset} doesn't match its digest: the image is corrupt or was replaced during the write"
+                    );
                 }
 
-                progress(i, Some(is_dirty));
+                // Handle a trailing partial block at end-of-disk
+                let max_len = primary_header.size.saturating_sub(entry.block_offset) as usize;
+                dest.seek(SeekFrom::Start(entry.block_offset))?;
+                dest.write_all(&plain[..plain.len().min(max_len)])?;
+                progress(i, Some(true));
             }
         }
 
@@ -1814,111 +1865,114 @@ mod tests {
         Ok(())
     }
 
-    /// stream_write must correctly reconstruct a disk by consuming the
-    /// cluster region as a Read stream. Exercises dedup, encryption, and
-    /// the GBMF manifest round-trip.
+    /// Only the clusters of blocks that differ are fetched: once however many
+    /// blocks need them, and neighbors as one range. The last block is short,
+    /// and what the disk holds past it doesn't matter.
     #[test]
-    fn stream_write_round_trip_encrypted_with_duplicates() -> Result<()> {
+    fn write_fetches_only_changed_clusters() -> Result<()> {
         let dir = tempdir()?;
         let img_path = dir.path().join("image.gb");
         let dest_path = dir.path().join("disk.raw");
+        let mut blocks: Vec<_> = [1u8, 2, 1, 3, 4, 5].map(|byte| vec![byte; 4096]).into();
+        blocks.push(vec![6; 1000]);
+        build_synthetic_image(&img_path, &blocks, 4096, Some("pw"), None)?;
 
-        let block_size: u32 = 4096;
-        let block_a = vec![0x11u8; block_size as usize];
-        let block_b = vec![0x22u8; block_size as usize];
-        let blocks = vec![
-            block_a.clone(),
-            block_b.clone(),
-            block_a.clone(),
-            block_b.clone(),
-            block_a.clone(),
-        ];
-
-        build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
-
-        // Load the image normally so we have the parsed headers
         let mut handle = ImageHandle::open(&img_path)?;
         handle.load(Some("pw".to_string()))?;
-        let primary = handle.primary_header;
-        let protected = handle.protected_header.unwrap();
-        let directory = handle.directory.unwrap();
-        let digest = handle.digest_table.unwrap();
+        let (_, end) = handle.cluster_region_bounds()?;
+        let digest_table = handle.digest_table.as_ref().unwrap();
+        let offset = |block: usize| digest_table.digest_table[block].cluster_offset;
 
-        // Compute cluster region bounds from the parsed headers
-        let mut primary_only = Cursor::new(Vec::new());
-        primary.write(&mut primary_only)?;
-        let primary_len = primary_only.into_inner().len() as u64;
-        let cluster_start = primary_len + directory.protected_size as u64;
-        let cluster_end = directory.digest_table_offset;
+        // Write over a disk whose given blocks differ from the image, and
+        // return the ranges that were fetched and the blocks written
+        let write_over = |changed: &[usize]| -> Result<(Vec<Range<u64>>, Vec<usize>)> {
+            let mut disk = blocks.concat();
+            for block in changed {
+                disk[block * 4096 + 10] ^= 0xFF;
+            }
+            disk.extend([0xCC; 5000]);
+            std::fs::write(&dest_path, &disk)?;
 
-        // Slice out the cluster region as the "network stream"
-        let mut img = File::open(&img_path)?;
-        img.seek(SeekFrom::Start(cluster_start))?;
-        let mut cluster_region = vec![0u8; (cluster_end - cluster_start) as usize];
-        img.read_exact(&mut cluster_region)?;
+            let mut fetched = vec![];
+            let written = std::cell::RefCell::new(vec![]);
+            ImageHandle::write_changed(
+                &handle.primary_header,
+                handle.protected_header.as_ref().unwrap(),
+                digest_table,
+                handle.cluster_region_bounds()?,
+                |ranges| {
+                    fetched = ranges.clone();
+                    RangeReader::open(&img_path, ranges)
+                },
+                &mut File::options().read(true).write(true).open(&dest_path)?,
+                |block, event| {
+                    if event == Some(true) {
+                        written.borrow_mut().push(block);
+                    }
+                },
+            )?;
+            let mut expected = blocks.concat();
+            expected.extend([0xCC; 5000]);
+            assert_eq!(std::fs::read(&dest_path)?, expected);
+            Ok((fetched, written.into_inner()))
+        };
 
-        ImageHandle::stream_write(
-            &primary,
-            &protected,
-            &digest,
-            Cursor::new(cluster_region),
-            cluster_start,
-            &dest_path,
-            |_, _| {},
-        )?;
-
-        let mut actual = Vec::new();
-        File::open(&dest_path)?.read_to_end(&mut actual)?;
-        let mut expected = Vec::new();
-        for b in &blocks {
-            expected.extend_from_slice(b);
-        }
-        assert_eq!(actual, expected, "stream-written disk must match input");
+        assert_eq!(write_over(&[])?, (vec![], vec![]));
+        assert_eq!(write_over(&[2])?, (vec![offset(0)..offset(1)], vec![2]));
+        assert_eq!(
+            write_over(&[0, 2, 4, 5])?,
+            (
+                vec![offset(0)..offset(1), offset(4)..offset(6)],
+                vec![0, 2, 4, 5]
+            )
+        );
+        assert_eq!(write_over(&[6])?, (vec![offset(6)..end], vec![6]));
+        assert_eq!(
+            write_over(&[0, 1, 2, 3, 4, 5, 6])?,
+            (vec![offset(0)..end], vec![0, 2, 1, 3, 4, 5, 6])
+        );
         Ok(())
     }
 
     /// stream_write must fail cleanly on a bogus oversized cluster size
-    /// (cap protects against allocation DoS from a malicious server).
+    /// (cap protects against allocation DoS from a malicious server), and on
+    /// clusters that aren't the ones in the digest table.
     #[test]
-    fn stream_write_rejects_oversized_cluster() -> Result<()> {
+    fn stream_write_rejects_bad_clusters() -> Result<()> {
         let dir = tempdir()?;
         let img_path = dir.path().join("image.gb");
-        let block_size: u32 = 4096;
-        let blocks = vec![vec![0x33u8; block_size as usize]];
-        build_synthetic_image(&img_path, &blocks, block_size, Some("pw"), None)?;
-
+        build_synthetic_image(&img_path, &[vec![0x33u8; 4096]], 4096, None, None)?;
         let mut handle = ImageHandle::open(&img_path)?;
-        handle.load(Some("pw".to_string()))?;
-        let primary = handle.primary_header;
-        let protected = handle.protected_header.unwrap();
-        let directory = handle.directory.unwrap();
-        let digest = handle.digest_table.unwrap();
-
-        let mut primary_only = Cursor::new(Vec::new());
-        primary.write(&mut primary_only)?;
-        let primary_len = primary_only.into_inner().len() as u64;
-        let cluster_start = primary_len + directory.protected_size as u64;
-
-        // Craft a malicious "stream" that announces a 1 GiB cluster — way
-        // above the 4 * block_size cap.
-        let mut evil = Vec::new();
-        evil.extend_from_slice(&(1024u32 * 1024 * 1024).to_be_bytes());
-        evil.extend_from_slice(&[0u8; 8]);
+        handle.load(None)?;
 
         let dest_path = dir.path().join("disk.raw");
-        let result = ImageHandle::stream_write(
-            &primary,
-            &protected,
-            &digest,
-            Cursor::new(evil),
-            cluster_start,
-            &dest_path,
-            |_, _| {},
-        );
-        assert!(
-            result.is_err(),
-            "stream_write must reject oversized cluster size"
-        );
+        let write = |stream: Vec<u8>| {
+            ImageHandle::stream_write(
+                &handle.primary_header,
+                handle.protected_header.as_ref().unwrap(),
+                handle.digest_table.as_ref().unwrap(),
+                handle.cluster_region_bounds().unwrap(),
+                |_| Ok(Cursor::new(stream)),
+                &dest_path,
+                |_, _| {},
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        // A cluster that announces 1 GiB, way above the 4 * block_size cap
+        let mut oversized = (1024u32 * 1024 * 1024).to_be_bytes().to_vec();
+        oversized.extend([0u8; 8]);
+        let error = write(oversized);
+        assert!(error.contains("exceeds"), "{error}");
+
+        // A valid cluster of some other image, which must not be written
+        let data = zstd::encode_all(Cursor::new(vec![0x44u8; 4096]), 0)?;
+        let mut other = (data.len() as u32).to_be_bytes().to_vec();
+        other.extend(data);
+        let error = write(other);
+        assert!(error.contains("doesn't match its digest"), "{error}");
+        assert_eq!(std::fs::read(&dest_path)?, vec![0u8; 4096]);
         Ok(())
     }
 

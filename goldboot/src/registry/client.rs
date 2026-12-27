@@ -14,10 +14,10 @@
 //! disables certificate verification.
 
 use crate::registry::protocol::{
-    BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ContinueRequest,
-    ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest, IsoEntry,
-    IsoListResponse, IsoRef, MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse, OsEntry,
-    OsListResponse, PowerAction, PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER,
+    BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ClustersRequest,
+    ContinueRequest, ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest,
+    IsoEntry, IsoListResponse, IsoRef, MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse,
+    OsEntry, OsListResponse, PowerAction, PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER,
     SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER, SerialResponse, StartTestVmRequest,
     TestVmListResponse, TestVmStatus, TextResponse,
 };
@@ -29,7 +29,7 @@ use reqwest::{
 };
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs::File, io::BufReader, path::PathBuf, time::Duration};
+use std::{fs::File, io::BufReader, ops::Range, path::PathBuf, time::Duration};
 use tracing::warn;
 use url::Url;
 
@@ -238,10 +238,19 @@ impl Client {
         parse_manifest(&blob, None)
     }
 
-    /// Open a streaming response over the cluster region. The returned
-    /// `Response` implements `Read`.
-    pub fn stream_clusters(&self, name: &str, tag: &str) -> Result<Response> {
-        self.get(&format!("images/{name}/tags/{tag}/clusters"))
+    /// Open a streaming response over byte ranges of an image's cluster
+    /// region. The returned `Response` implements `Read`.
+    pub fn stream_clusters(
+        &self,
+        name: &str,
+        tag: &str,
+        ranges: Vec<Range<u64>>,
+    ) -> Result<Response> {
+        self.post(
+            &format!("images/{name}/tags/{tag}/clusters"),
+            &ClustersRequest { ranges },
+            None,
+        )
     }
 
     /// Fetch the PNG of an image's build VM's final screen, or `None` if the
@@ -574,7 +583,9 @@ impl Client {
     }
 
     /// Write an image straight to a device or file as its clusters arrive,
-    /// with no local copy. `manifest` is the image's, from `fetch_manifest`.
+    /// with no local copy. Only the clusters of blocks that `dest` doesn't
+    /// already hold are downloaded. `manifest` is the image's, from
+    /// `fetch_manifest`.
     pub fn stream_write<F: Fn(usize, Option<bool>)>(
         &self,
         name: &str,
@@ -587,8 +598,8 @@ impl Client {
             &manifest.primary_header,
             &manifest.protected_header,
             &manifest.digest_table,
-            self.stream_clusters(name, tag)?,
-            manifest.cluster_start,
+            manifest.cluster_region,
+            |ranges| self.stream_clusters(name, tag, ranges),
             dest,
             progress,
         )
@@ -634,9 +645,7 @@ mod tests {
             }
         })?;
         let mut body = Vec::new();
-        client
-            .stream_clusters("img", "v1")?
-            .read_to_end(&mut body)?;
+        client.get("download")?.read_to_end(&mut body)?;
         assert_eq!(body, b"xxxxxxxxxx");
 
         let client = client_of(move |request| {
@@ -646,7 +655,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(10));
         })?;
         let start = Instant::now();
-        let mut stalled = client.stream_clusters("img", "v1")?;
+        let mut stalled = client.get("download")?;
         assert!(stalled.read_to_end(&mut Vec::new()).is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
         Ok(())

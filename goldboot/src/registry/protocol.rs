@@ -1,5 +1,6 @@
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 pub const API_VERSION: &str = "v1";
 pub const MANIFEST_CONTENT_TYPE: &str = "application/vnd.goldboot.manifest";
@@ -32,6 +33,14 @@ pub struct RegistryImageEntry {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ImageListResponse {
     pub images: Vec<RegistryImageEntry>,
+}
+
+/// Body of `POST /v1/images/{name}/tags/{tag}/clusters`, which answers with
+/// the contents of these byte ranges of the image file back-to-back.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ClustersRequest {
+    /// In increasing order, without overlaps, and within the cluster region
+    pub ranges: Vec<Range<u64>>,
 }
 
 // ── ISO library ─────────────────────────────────────────────────────────────
