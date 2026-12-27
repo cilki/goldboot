@@ -416,6 +416,13 @@ goldboot build -f hosts/web/goldboot.ron
 
 Paths in a config are relative to the config, wherever it is.
 
+While a build runs, its log scrolls above a status line with its progress, time
+and CPU usage. The progress is estimated from the last successful build of the
+same image, so a first build has none. Press Ctrl-C to detach: the build keeps
+running on the registry, and goldboot prints the command that picks it up again
+(`goldboot vm logs --follow`). `goldboot build --detach` doesn't follow the
+build at all, and `goldboot vm abort` stops one.
+
 The registry runs the build and stores the resulting image, which shows up in
 `goldboot image list`. To deploy the image to the local machine, install
 goldboot along with the image to your boot partition:

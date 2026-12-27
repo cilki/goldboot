@@ -53,6 +53,8 @@ pub struct SessionSnapshot {
     pub hold: Option<HoldInfo>,
     pub error: Option<String>,
     pub vm: Option<VmHandle>,
+    /// CPU time used by the VMs the build no longer has, if there were any
+    pub past_cpu_time: Option<Duration>,
     pub phase: BuildPhase,
     pub phase_progress: Option<u8>,
 }
@@ -62,6 +64,7 @@ struct Inner {
     hold: Option<HoldInfo>,
     error: Option<String>,
     vm: Option<VmHandle>,
+    past_cpu_time: Option<Duration>,
     history: Vec<HistoryEntry>,
     /// The last screen seen before the VM went away
     last_screen: Option<Arc<VncScreenshot>>,
@@ -100,6 +103,7 @@ impl BuildSession {
                 hold: None,
                 error: None,
                 vm: None,
+                past_cpu_time: None,
                 history: Vec::new(),
                 last_screen: None,
                 final_screen: None,
@@ -124,6 +128,7 @@ impl BuildSession {
             hold: inner.hold.clone(),
             error: inner.error.clone(),
             vm: inner.vm.clone(),
+            past_cpu_time: inner.past_cpu_time,
             phase: inner.phase,
             phase_progress: match inner.phase {
                 BuildPhase::Converting => self.convert_progress(),
@@ -162,8 +167,13 @@ impl BuildSession {
         inner.phase = BuildPhase::Running;
     }
 
-    pub fn detach_vm(&self) {
-        self.inner.lock().unwrap().vm = None;
+    /// Forget the VM, which used `cpu_time` in all. Does nothing if it has
+    /// been forgotten already.
+    pub fn detach_vm(&self, cpu_time: Duration) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.vm.take().is_some() {
+            *inner.past_cpu_time.get_or_insert_default() += cpu_time;
+        }
     }
 
     pub fn set_phase(&self, phase: BuildPhase) {
@@ -380,6 +390,30 @@ mod tests {
         session.log_line("two".into());
         assert_eq!(session.logs(1), (vec!["two".to_string()], 2));
         assert_eq!(session.logs(usize::MAX), (vec![], 2));
+    }
+
+    #[test]
+    fn cpu_time_adds_up_across_vms() {
+        let session = BuildSession::new(false);
+        let vm = VmHandle {
+            pid: 1,
+            vnc_port: 5900,
+            ssh_port: 2222,
+            ssh_private_key: PathBuf::new(),
+            qmp_socket: PathBuf::new(),
+        };
+        assert_eq!(session.snapshot().past_cpu_time, None);
+
+        session.attach_vm(vm.clone());
+        session.detach_vm(Duration::from_secs(5));
+        // Each VM only counts once
+        session.detach_vm(Duration::from_secs(5));
+        session.attach_vm(vm);
+        session.detach_vm(Duration::from_secs(2));
+        assert_eq!(
+            session.snapshot().past_cpu_time,
+            Some(Duration::from_secs(7))
+        );
     }
 
     #[test]

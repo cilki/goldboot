@@ -103,8 +103,10 @@ pub enum Commands {
         #[clap(long, num_args = 0)]
         clean: bool,
 
-        /// Return as soon as the build has started instead of following it
-        #[clap(long, num_args = 0)]
+        /// Return as soon as the build has started instead of following it.
+        /// `goldboot vm logs --follow` picks it up later, as it does after
+        /// Ctrl-C, which leaves the build running too.
+        #[clap(short, long, num_args = 0)]
         detach: bool,
 
         /// Tag for the resulting image. Defaults to a UTC timestamp like
@@ -262,6 +264,11 @@ pub enum VmCommands {
         /// Skip this many lines
         #[clap(long, default_value_t = 0)]
         offset: usize,
+
+        /// Keep following the build until it finishes or holds. Ctrl-C stops
+        /// following and leaves the build running.
+        #[clap(short, long, num_args = 0)]
+        follow: bool,
     },
 
     /// Save a screenshot of the VM as a PNG

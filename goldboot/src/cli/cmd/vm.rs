@@ -42,7 +42,10 @@ pub fn run(
             let status = client.build_status(&id)?;
             print_status(&status);
         }
-        VmCommands::Logs { offset } => {
+        VmCommands::Logs { offset, follow } => {
+            if follow {
+                return super::build::follow(client, id, offset, registry);
+            }
             for line in client.build_logs(&id, offset)?.lines {
                 println!("{line}");
             }
@@ -131,7 +134,7 @@ pub fn run(
             let offset = client.build_logs(&id, usize::MAX)?.next;
             client.continue_build(&id, retry)?;
             if !detach {
-                return super::build::follow(&client, &id, offset);
+                return super::build::follow(client, id, offset, registry);
             }
         }
         VmCommands::Abort => {

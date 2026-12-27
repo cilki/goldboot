@@ -92,7 +92,9 @@ VM.
 the previous request, in percent of one host CPU (a VM keeping two vCPUs busy
 reads 200). A running build also reports its `progress` in percent, estimated
 from how long the last successful build of the same image took (builds run
-with `--hold` aren't counted); it's absent until there is one.
+with `--hold` aren't counted); it's absent until there is one. That build's
+duration is `expected_duration`, next to the `elapsed` time of this one and the
+`cpu_time` its VMs have used so far, all in seconds.
 
 ### Test VMs
 

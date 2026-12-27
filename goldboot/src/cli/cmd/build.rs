@@ -1,13 +1,19 @@
+use crate::cli::build_view::BuildView;
 use crate::config::{CONFIG_FILE_NAME, ConfigPath};
 use crate::registry::{
     Client,
     protocol::{BuildState, BuildStatus},
 };
 use anyhow::{Context, Result, bail};
+use console::style;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tracing::debug;
@@ -83,7 +89,7 @@ pub fn run(
     // The logs of builds that run side by side are told apart by image name
     let several = builds.len() > 1;
     follow_all(
-        &client,
+        client,
         builds
             .into_iter()
             .map(|build| Followed {
@@ -92,6 +98,7 @@ pub fn run(
                 offset: 0,
             })
             .collect(),
+        registry,
     )
 }
 
@@ -202,18 +209,25 @@ fn append_dir(
 
 /// Print a build's log from `offset` until it finishes or holds, then report
 /// the outcome.
-pub fn follow(client: &Client, id: &str, offset: usize) -> Result<ExitCode> {
+pub fn follow(
+    client: Client,
+    id: String,
+    offset: usize,
+    registry: &super::RegistryArgs,
+) -> Result<ExitCode> {
     follow_all(
         client,
         vec![Followed {
-            id: id.to_string(),
+            id,
             label: None,
             offset,
         }],
+        registry,
     )
 }
 
 /// A build whose log is being printed.
+#[derive(Clone)]
 struct Followed {
     id: String,
     /// Printed ahead of each line of the log
@@ -222,13 +236,95 @@ struct Followed {
     offset: usize,
 }
 
+/// Set once the user has pressed Ctrl-C.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn interrupted(_signal: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
 /// Print the logs of builds until each of them finishes or holds, reporting
-/// the outcome of each as it does. Fails if any of them did.
-fn follow_all(client: &Client, mut builds: Vec<Followed>) -> Result<ExitCode> {
+/// the outcome of each as it does. Fails if any of them did. Ctrl-C ends it
+/// early and leaves the builds running.
+fn follow_all(
+    client: Client,
+    builds: Vec<Followed>,
+    registry: &super::RegistryArgs,
+) -> Result<ExitCode> {
+    // SAFETY: the handler only stores to an atomic
+    unsafe {
+        let handler = interrupted as extern "C" fn(libc::c_int);
+        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+    }
+
     let mut code = ExitCode::SUCCESS;
+    let mut view = BuildView::new(builds.len());
+    let mut active: Vec<bool> = vec![true; builds.len()];
+
+    // Requests are made on a thread of their own, so that a slow registry
+    // holds up neither the status nor Ctrl-C
+    let (updates_tx, updates) = mpsc::channel();
+    let polled = builds.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = poll(&client, polled, &updates_tx) {
+            let _ = updates_tx.send(Err(e));
+        }
+    });
+
+    loop {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            view.close();
+            let running = builds.iter().zip(&active).filter(|(_, active)| **active);
+            print!("{}", detached(running.map(|(build, _)| build), registry));
+            // What a shell gives a process ended by SIGINT, so that a script
+            // doesn't take the build for finished
+            return Ok(ExitCode::from(128 + libc::SIGINT as u8));
+        }
+
+        match updates.recv_timeout(Duration::from_millis(100)) {
+            Ok(update) => {
+                let Update {
+                    index,
+                    status,
+                    lines,
+                } = update?;
+                view.log(builds[index].label.as_deref(), &lines);
+                if status.state != BuildState::Running {
+                    active[index] = false;
+                    view.remove(index);
+                    view.print(&outcome(&status));
+                    if status.state == BuildState::Failed {
+                        code = ExitCode::FAILURE;
+                    }
+                } else {
+                    view.update(index, status);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => view.draw(),
+            // Every build has been reported
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(code),
+        }
+    }
+}
+
+/// News of the build at `index` of those being followed.
+struct Update {
+    index: usize,
+    status: BuildStatus,
+    /// What its log has gained since the last update
+    lines: Vec<String>,
+}
+
+/// Send updates of builds until none of them is running.
+fn poll(
+    client: &Client,
+    builds: Vec<Followed>,
+    updates: &mpsc::Sender<Result<Update>>,
+) -> Result<()> {
+    let mut builds: Vec<(usize, Followed)> = builds.into_iter().enumerate().collect();
     loop {
         let mut running = Vec::new();
-        for mut build in builds {
+        for (index, mut build) in builds {
             // Check the state before draining the log so no trailing lines
             // are missed when the build stops between the two requests.
             let status = client
@@ -238,70 +334,84 @@ fn follow_all(client: &Client, mut builds: Vec<Followed>) -> Result<ExitCode> {
             let logs = client
                 .build_logs(&build.id, build.offset)
                 .with_context(|| format!("Failed to read the log of build {}", build.id))?;
-            for line in &logs.lines {
-                match &build.label {
-                    Some(label) => println!("[{label}] {line}"),
-                    None => println!("{line}"),
-                }
-            }
             build.offset = logs.next;
 
             if status.state == BuildState::Running {
-                running.push(build);
-            } else {
-                report(&status);
-                if status.state == BuildState::Failed {
-                    code = ExitCode::FAILURE;
-                }
+                running.push((index, build));
+            }
+            let update = Update {
+                index,
+                status,
+                lines: logs.lines,
+            };
+            if updates.send(Ok(update)).is_err() {
+                return Ok(());
             }
         }
 
         if running.is_empty() {
-            return Ok(code);
+            return Ok(());
         }
         builds = running;
         std::thread::sleep(Duration::from_secs(1));
     }
 }
 
+/// What to tell someone who stops following builds that are still running.
+fn detached<'a>(
+    builds: impl Iterator<Item = &'a Followed>,
+    registry: &super::RegistryArgs,
+) -> String {
+    let option = registry.option();
+    builds
+        .map(|Followed { id, label, .. }| {
+            let image = match label {
+                Some(label) => format!(" ({label})"),
+                None => String::new(),
+            };
+            format!(
+                "Detached from build {id}{image}, which is still running\n  \
+                 Resume: goldboot vm logs --follow --build {id}{option}\n  \
+                 Abort:  goldboot vm abort --build {id}{option}\n"
+            )
+        })
+        .collect()
+}
+
 /// Summarize a build that is no longer running.
-pub fn report(status: &BuildStatus) -> ExitCode {
+fn outcome(status: &BuildStatus) -> String {
     match status.state {
-        BuildState::Running => {
-            println!(
-                "Build {} is running (command {})",
-                status.id, status.command
-            );
-            ExitCode::SUCCESS
-        }
-        BuildState::Succeeded => {
-            println!("Built {}:{}", status.name, status.tag);
-            ExitCode::SUCCESS
-        }
-        BuildState::Failed => {
-            println!(
-                "Build {} failed: {}",
-                status.id,
-                status.error.as_deref().unwrap_or("unknown error")
-            );
-            ExitCode::FAILURE
-        }
+        BuildState::Running => format!(
+            "Build {} is running (command {})",
+            status.id, status.command
+        ),
+        BuildState::Succeeded => style(format!("Built {}:{}", status.name, status.tag))
+            .green()
+            .to_string(),
+        BuildState::Failed => style(format!(
+            "Build {} failed: {}",
+            status.id,
+            status.error.as_deref().unwrap_or("unknown error")
+        ))
+        .red()
+        .to_string(),
         BuildState::Held => {
             let reason = status
                 .hold
                 .as_ref()
                 .map(|h| h.reason.as_str())
                 .unwrap_or("unknown reason");
-            println!(
+            let held = style(format!(
                 "Build {} is held at command {}: {}",
                 status.id, status.command, reason
-            );
-            println!(
-                "Inspect it with `goldboot vm screenshot|text|serial`, drive it with \
+            ))
+            .yellow();
+            format!(
+                "{held}\n\
+                 Inspect it with `goldboot vm screenshot|text|serial`, drive it with \
                  `goldboot vm enter|input|key|wait-ocr`, then `goldboot vm continue` or \
                  `goldboot vm abort`."
-            );
-            ExitCode::SUCCESS
+            )
         }
     }
 }
@@ -309,6 +419,28 @@ pub fn report(status: &BuildStatus) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detaching_tells_how_to_resume() {
+        let build = Followed {
+            id: "abc".into(),
+            label: Some("alpine".into()),
+            offset: 3,
+        };
+        let registry = super::super::RegistryArgs {
+            registry: "https://lan.example".into(),
+            username: Some("me".into()),
+            password: Some("hunter2".into()),
+        };
+        let message = detached([&build].into_iter(), &registry);
+        assert!(message.contains("build abc (alpine)"), "{message}");
+        assert!(
+            message
+                .contains("goldboot vm logs --follow --build abc --registry https://lan.example\n"),
+            "{message}"
+        );
+        assert!(!message.contains("hunter2"), "{message}");
+    }
 
     #[test]
     fn archive_context_skips_git_and_keeps_nested_files() -> Result<()> {

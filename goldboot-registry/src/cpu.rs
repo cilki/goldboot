@@ -56,6 +56,39 @@ fn uptime() -> Result<f64> {
         .context("parse /proc/uptime")
 }
 
+/// CPU time the given process has used so far. Still known once the process
+/// has exited, until it's reaped.
+pub fn cpu_time(pid: u32) -> Result<Duration> {
+    let ticks = read_stat(pid)?.cpu_ticks;
+    Ok(Duration::from_secs_f64(
+        ticks as f64 / clock_ticks_per_second(),
+    ))
+}
+
+/// Wait for a child process to exit, but leave it to be reaped, so that
+/// [`cpu_time`] can still tell what it used.
+pub fn wait_without_reaping(pid: u32) -> std::io::Result<()> {
+    loop {
+        // SAFETY: `info` is a valid place for waitid to write to
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Tracks the CPU usage of one process across calls to [`CpuSampler::sample`].
 #[derive(Default)]
 pub struct CpuSampler {
@@ -124,6 +157,19 @@ mod tests {
 
         assert!(parse_stat("4242 qemu S 1").is_err());
         assert!(parse_stat("4242 (qemu) S 1 2").is_err());
+    }
+
+    #[test]
+    fn cpu_time_outlives_the_process_until_it_is_reaped() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done"])
+            .spawn()
+            .unwrap();
+        wait_without_reaping(child.id()).unwrap();
+        assert!(cpu_time(child.id()).unwrap() > Duration::ZERO);
+
+        assert!(child.wait().unwrap().success());
+        assert!(cpu_time(child.id()).is_err());
     }
 
     #[test]

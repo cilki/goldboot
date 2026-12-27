@@ -1,6 +1,6 @@
 //! How things are worded in the UI.
 
-use crate::registry::protocol::{BuildPhase, BuildState, BuildStatus, TestVmState, TestVmStatus};
+use crate::registry::protocol::{BuildState, BuildStatus, TestVmState, TestVmStatus};
 use goldboot_image::ImageArch;
 
 /// Bytes in binary units, e.g. `1.5 GiB`.
@@ -94,18 +94,7 @@ pub fn build_detail(build: &BuildStatus) -> String {
     let detail = match (&build.error, &build.hold) {
         (Some(error), _) => format!("Error: {error}"),
         (None, Some(hold)) => format!("Held: {}", hold.reason),
-        (None, None) if build.state.is_active() => match (build.phase, build.phase_progress) {
-            (BuildPhase::Converting, Some(progress)) => {
-                format!("Converting the image: {progress}%")
-            }
-            (BuildPhase::Converting, None) => "Converting the image".into(),
-            (BuildPhase::Merging, _) => "Merging the elements".into(),
-            (BuildPhase::Reorganizing, _) => "Laying it out like the previous image".into(),
-            (BuildPhase::Storing, _) => "Storing the image".into(),
-            _ if build.vm.is_none() => "Preparing".into(),
-            _ if build.command > 0 => format!("Running command {}", build.command),
-            _ => "Starting".into(),
-        },
+        (None, None) if build.state.is_active() => build.activity(),
         _ => String::new(),
     };
     [Some(detail), cpu(build.cpu_usage)]
@@ -157,7 +146,7 @@ pub fn vm_detail(vm: &TestVmStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::protocol::{BuildListResponse, TestVmListResponse};
+    use crate::registry::protocol::{BuildListResponse, BuildPhase, TestVmListResponse};
 
     #[test]
     fn sizes_use_binary_units() {

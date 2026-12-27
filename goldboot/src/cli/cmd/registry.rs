@@ -46,6 +46,17 @@ impl RegistryArgs {
         .filter_map(|(name, value)| Some((name, value?)))
     }
 
+    /// The `--registry` option that a command needs to reach this registry, or
+    /// nothing if it would by default. Credentials are left out.
+    pub fn option(&self) -> String {
+        let default = std::env::var("GOLDBOOT_REGISTRY");
+        if self.registry == default.as_deref().unwrap_or(DEFAULT_REGISTRY) {
+            String::new()
+        } else {
+            format!(" --registry {}", self.registry)
+        }
+    }
+
     /// A client for the configured registry.
     pub fn client(&self) -> Result<Client> {
         Client::new(&self.registry, self.auth()?)

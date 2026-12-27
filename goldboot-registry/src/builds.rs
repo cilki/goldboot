@@ -12,7 +12,7 @@ use crate::{
         session::BuildSession,
         vnc::{self, VncScreenshot},
     },
-    cpu::CpuSampler,
+    cpu::{self, CpuSampler},
     isos::IsoLibrary,
     storage::Storage,
 };
@@ -27,7 +27,7 @@ use std::{
     cell::RefCell,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::{Event, Level, Subscriber, error, field::Visit, info, warn};
 use tracing_subscriber::{Layer, layer::Context as LayerContext};
@@ -133,6 +133,18 @@ impl Build {
             // The VM may exit between the snapshot and the sample
             self.cpu.lock().unwrap().sample(vm.pid).ok()
         });
+        let vm_cpu_time = snapshot
+            .vm
+            .as_ref()
+            .and_then(|vm| cpu::cpu_time(vm.pid).ok());
+        let cpu_time = match (snapshot.past_cpu_time, vm_cpu_time) {
+            (None, None) => None,
+            (past, vm) => Some(past.unwrap_or(Duration::ZERO) + vm.unwrap_or(Duration::ZERO)),
+        };
+        let finished = *self.finished.lock().unwrap();
+        let elapsed = finished
+            .unwrap_or_else(unix_now)
+            .saturating_sub(self.created);
         BuildStatus {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -147,17 +159,17 @@ impl Build {
                 ssh_private_key: vm.ssh_private_key.display().to_string(),
             }),
             cpu_usage,
+            cpu_time: cpu_time.map(|time| time.as_secs()),
+            elapsed: Some(elapsed),
+            expected_duration: self.expected_duration,
             progress: match (snapshot.state, self.expected_duration) {
-                (BuildState::Running, Some(expected)) => Some(estimate_progress(
-                    unix_now().saturating_sub(self.created),
-                    expected,
-                )),
+                (BuildState::Running, Some(expected)) => Some(estimate_progress(elapsed, expected)),
                 _ => None,
             },
             phase: snapshot.phase,
             phase_progress: snapshot.phase_progress,
             created: self.created,
-            finished: *self.finished.lock().unwrap(),
+            finished,
         }
     }
 
@@ -580,7 +592,7 @@ impl<S: Subscriber> Layer<S> for BuildLogLayer {
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use tracing_subscriber::layer::SubscriberExt;
 
     fn manager(data_dir: &Path) -> Arc<BuildManager> {
@@ -745,6 +757,8 @@ mod tests {
         assert_eq!(status.state, BuildState::Failed);
         assert!(status.error.is_some());
         assert!(status.finished.is_some());
+        assert!(status.elapsed.is_some());
+        assert!(status.cpu_time.is_none());
         assert!(!manager.context_dir("a").exists());
         assert_eq!(manager.get("a").unwrap().id, "a");
 

@@ -331,6 +331,17 @@ pub struct BuildStatus {
     /// Absent while the build has no VM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_usage: Option<f32>,
+    /// CPU time the build's VMs have used so far, in seconds. Absent until
+    /// the build has had a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time: Option<u64>,
+    /// How long the build has been going, or took, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<u64>,
+    /// How many seconds the last successful build of the image took, if there
+    /// was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_duration: Option<u64>,
     /// How far along a running build is, in percent, estimated from how long
     /// the last successful build of the image took. Absent when there's no
     /// such build to go by, or the build isn't running.
@@ -345,6 +356,24 @@ pub struct BuildStatus {
     /// Creation time (Unix seconds).
     pub created: u64,
     pub finished: Option<u64>,
+}
+
+impl BuildStatus {
+    /// What an active build is doing, in words.
+    pub fn activity(&self) -> String {
+        match (self.phase, self.phase_progress) {
+            (BuildPhase::Converting, Some(progress)) => {
+                format!("Converting the image: {progress}%")
+            }
+            (BuildPhase::Converting, None) => "Converting the image".into(),
+            (BuildPhase::Merging, _) => "Merging the elements".into(),
+            (BuildPhase::Reorganizing, _) => "Laying it out like the previous image".into(),
+            (BuildPhase::Storing, _) => "Storing the image".into(),
+            _ if self.vm.is_none() => "Preparing".into(),
+            _ if self.command > 0 => format!("Running command {}", self.command),
+            _ => "Starting".into(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

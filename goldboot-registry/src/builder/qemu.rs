@@ -8,7 +8,7 @@ use crate::{
         ssh::SshConnection,
         vnc::VncConnection,
     },
-    cpu::CpuSampler,
+    cpu::{self, CpuSampler},
     enter,
     isos::IsoLibrary,
 };
@@ -398,13 +398,14 @@ pub struct QemuProcess {
 impl Drop for QemuProcess {
     fn drop(&mut self) {
         self.cpu_logger_stop.store(true, Ordering::Relaxed);
+        let cpu_time = cpu::cpu_time(self.process.id()).unwrap_or_default();
 
         // If the VM is still up, the build is ending early. Keep its last
         // screen around because it usually shows why.
         if matches!(self.process.try_wait(), Ok(None)) {
             self.vnc.save_last_screen();
         }
-        self.vnc.session.detach_vm();
+        self.vnc.session.detach_vm(cpu_time);
 
         // The registry outlives its builds, so reap the children as well as
         // killing them.
@@ -610,7 +611,12 @@ impl QemuProcess {
     pub fn shutdown_wait(mut self) -> Result<()> {
         info!("Waiting for shutdown");
 
-        // Wait for QEMU to exit
+        // Wait for QEMU to exit. What it used is only known until it's reaped.
+        let pid = self.process.id();
+        cpu::wait_without_reaping(pid)?;
+        self.vnc
+            .session
+            .detach_vm(cpu::cpu_time(pid).unwrap_or_default());
         self.process.wait()?;
         debug!("Shutdown complete");
         Ok(())
