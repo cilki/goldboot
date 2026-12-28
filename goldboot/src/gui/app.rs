@@ -274,18 +274,6 @@ fn info(label: &str, value: impl Into<SharedString>) -> InfoRow {
     }
 }
 
-/// Names for `Icons.get` in theme.slint, as the UI takes them, leaving out
-/// empty ones.
-fn icons<S: Into<SharedString>>(names: impl IntoIterator<Item = S>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        names
-            .into_iter()
-            .map(Into::into)
-            .filter(|name: &SharedString| !name.is_empty())
-            .collect::<Vec<_>>(),
-    ))
-}
-
 fn item(title: impl Into<SharedString>) -> ListItem {
     ListItem {
         title: title.into(),
@@ -409,9 +397,9 @@ struct Controller {
     vms: Vec<TestVmStatus>,
     build_screens: HashMap<String, Image>,
     vm_screens: HashMap<String, Image>,
-    /// The screens images were built with, by image id: `None` while one is
+    /// The screens images were built with, by image id: empty while one is
     /// loading, and for images without one
-    screenshots: HashMap<String, Option<Image>>,
+    screenshots: HashMap<String, Image>,
     /// Why the last refresh failed
     registry_error: Option<String>,
     /// Rows of test VMs being stopped and images being deleted, hidden until
@@ -420,12 +408,8 @@ struct Controller {
     refreshing: bool,
     last_refresh: Option<Instant>,
 
-    /// The selected row of each list
-    image_row: Option<Row>,
-    action_row: Option<Row>,
-    device_row: Option<Row>,
-    #[cfg(feature = "uki")]
-    target_row: Option<Row>,
+    /// The selected row of each page with a list
+    selections: HashMap<Page, Row>,
     /// When the selected bootloader is booted, unless a key is pressed
     #[cfg(feature = "uki")]
     countdown: Option<Instant>,
@@ -635,11 +619,7 @@ impl Controller {
             hidden: Vec::new(),
             refreshing: false,
             last_refresh: None,
-            image_row: None,
-            action_row: None,
-            device_row: None,
-            #[cfg(feature = "uki")]
-            target_row: None,
+            selections: HashMap::new(),
             #[cfg(feature = "uki")]
             last_addresses: None,
             error: None,
@@ -840,13 +820,14 @@ impl Controller {
             }
             Event::VmStarted(vm) => {
                 info!(vm = %vm.id, image = %vm.name, tag = %vm.tag, "Started a test VM");
-                self.action_row = Some(Row::Vm(vm.id.clone()));
+                self.selections.insert(Page::Image, Row::Vm(vm.id.clone()));
                 self.pending_console = Some(vm.id.clone());
                 self.vms.push(vm);
                 self.refresh();
             }
             Event::Screenshot { id, pixels } => {
-                self.screenshots.insert(id, pixels.map(Image::from_rgba8));
+                let screen = pixels.map(Image::from_rgba8).unwrap_or_default();
+                self.screenshots.insert(id, screen);
             }
             Event::Console { id, update } => {
                 let Some(console) = self.console.as_mut().filter(|c| c.id == id) else {
@@ -1358,29 +1339,11 @@ impl Controller {
 
     // ── Lists ───────────────────────────────────────────────────────────
 
-    fn selection(&mut self) -> Option<&mut Option<Row>> {
-        match self.page {
-            Page::Images => Some(&mut self.image_row),
-            Page::Image => Some(&mut self.action_row),
-            Page::Devices => Some(&mut self.device_row),
-            #[cfg(feature = "uki")]
-            Page::BootTargets => Some(&mut self.target_row),
-            _ => None,
-        }
-    }
-
-    /// The selected row of the list on show, and its index.
+    /// The index of the selected row of the list on show: the first that can
+    /// be selected, unless another one was.
     fn selected(&self, rows: &[(Row, ListItem)]) -> Option<usize> {
-        let selected = match self.page {
-            Page::Images => &self.image_row,
-            Page::Image => &self.action_row,
-            Page::Devices => &self.device_row,
-            #[cfg(feature = "uki")]
-            Page::BootTargets => &self.target_row,
-            _ => return None,
-        };
-        selected
-            .as_ref()
+        self.selections
+            .get(&self.page)
             .and_then(|row| rows.iter().position(|(r, item)| r == row && item.enabled))
             .or_else(|| rows.iter().position(|(_, item)| item.enabled))
     }
@@ -1391,10 +1354,7 @@ impl Controller {
             return;
         };
         if item.enabled {
-            let row = row.clone();
-            if let Some(selection) = self.selection() {
-                *selection = Some(row);
-            }
+            self.selections.insert(self.page, row.clone());
         }
         self.sync();
     }
@@ -1409,9 +1369,7 @@ impl Controller {
         let position = selectable.iter().position(|&i| i == current).unwrap_or(0) as i32;
         let target = (position + by).clamp(0, selectable.len() as i32 - 1) as usize;
         let row = rows[selectable[target]].0.clone();
-        if let Some(selection) = self.selection() {
-            *selection = Some(row);
-        }
+        self.selections.insert(self.page, row);
         self.sync();
         true
     }
@@ -1482,7 +1440,7 @@ impl Controller {
 
     fn show_image(&mut self, image: SelectedImage) {
         self.state.selected_image = Some(image);
-        self.action_row = Some(Row::Deploy);
+        self.selections.insert(Page::Image, Row::Deploy);
         self.page = Page::Image;
         self.refresh();
     }
@@ -1511,8 +1469,8 @@ impl Controller {
             name: name.clone(),
             tag: tag.clone(),
         };
-        if self.image_row == Some(Row::Build(id)) {
-            self.image_row = Some(row);
+        if self.selections.get(&Page::Images) == Some(&Row::Build(id)) {
+            self.selections.insert(Page::Images, row);
         }
         let image = SelectedImage::Registry { name, tag };
         if self.page == Page::Image {
@@ -1558,7 +1516,7 @@ impl Controller {
                     ));
                 }
                 (_, false) => {
-                    self.screenshots.insert(entry.id.clone(), None);
+                    self.screenshots.insert(entry.id.clone(), Image::default());
                 }
                 // Loaded once connected
                 (None, true) => {}
@@ -1570,7 +1528,7 @@ impl Controller {
         }
 
         for (id, _) in &loads {
-            self.screenshots.insert(id.clone(), None);
+            self.screenshots.insert(id.clone(), Image::default());
         }
         std::thread::spawn(move || {
             for (id, load) in loads {
@@ -1586,15 +1544,16 @@ impl Controller {
         });
     }
 
-    /// The screen a library image was built with, once loaded.
-    fn screenshot(&self, id: &str) -> Option<&Image> {
-        self.screenshots.get(id).and_then(Option::as_ref)
+    /// The screen a library image was built with, or an empty one until it's
+    /// loaded.
+    fn screenshot(&self, id: &str) -> Image {
+        self.screenshots.get(id).cloned().unwrap_or_default()
     }
 
     fn show_devices(&mut self) {
         self.state.devices = scan_block_devices();
         self.state.selected_device = None;
-        self.device_row = None;
+        self.selections.remove(&Page::Devices);
         self.page = Page::Devices;
     }
 
@@ -1767,7 +1726,6 @@ impl Controller {
                         ListItem {
                             tag: format::build_state(build).into(),
                             subtitle: format::build_detail(build).into(),
-                            has_thumbnail: screen.is_some(),
                             thumbnail: screen.cloned().unwrap_or_default(),
                             spinner: screen.is_none(),
                             progress: progress.map(|p| p as f32 / 100.0).unwrap_or(-1.0),
@@ -1777,12 +1735,10 @@ impl Controller {
                 }
                 for image in &self.state.images {
                     let header = &image.primary_header;
-                    let screen = self.screenshot(&image.id);
                     rows.push((
                         Row::Local(image.id.clone()),
                         ListItem {
-                            has_thumbnail: screen.is_some(),
-                            thumbnail: screen.cloned().unwrap_or_default(),
+                            thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&header.arch).into(),
                             tag: "local".into(),
                             subtitle: format!(
@@ -1798,7 +1754,6 @@ impl Controller {
                 let mut images: Vec<_> = self.state.registry_images.iter().collect();
                 images.sort_by(|a, b| a.name.cmp(&b.name).then(b.timestamp.cmp(&a.timestamp)));
                 for image in images {
-                    let screen = self.screenshot(&image.id);
                     let conflicts = image
                         .netboot
                         .as_ref()
@@ -1809,8 +1764,7 @@ impl Controller {
                             tag: image.tag.clone(),
                         },
                         ListItem {
-                            has_thumbnail: screen.is_some(),
-                            thumbnail: screen.cloned().unwrap_or_default(),
+                            thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&image.arch).into(),
                             subtitle: format!(
                                 "{} expanded · built {}{}",
@@ -1865,14 +1819,12 @@ impl Controller {
                     for vm in self.vms.iter().rev().filter(|vm| {
                         &vm.name == name && &vm.tag == tag && vm.state != TestVmState::Stopped
                     }) {
-                        let screen = self.vm_screens.get(&vm.id);
                         rows.push((
                             Row::Vm(vm.id.clone()),
                             ListItem {
                                 tag: format::vm_state(vm).into(),
                                 subtitle: format::vm_detail(vm).into(),
-                                has_thumbnail: screen.is_some(),
-                                thumbnail: screen.cloned().unwrap_or_default(),
+                                thumbnail: self.vm_screens.get(&vm.id).cloned().unwrap_or_default(),
                                 progress: match (vm.state, vm.progress) {
                                     (TestVmState::Preparing, Some(p)) => p as f32 / 100.0,
                                     _ => -1.0,
@@ -1895,7 +1847,7 @@ impl Controller {
                     rows.push((
                         Row::Device(device.name.clone()),
                         ListItem {
-                            icons: icons([format::media_icon(&device.media_type)]),
+                            icon: format::media_icon(&device.media_type).into(),
                             subtitle: if too_small {
                                 format!(
                                     "{} · too small for the image",
@@ -2296,14 +2248,13 @@ impl Controller {
             let screenshot = match &self.state.selected_image {
                 // The build's VM screen, as of the last refresh
                 Some(SelectedImage::Build { id, .. }) => self.build_screens.get(id).cloned(),
-                Some(SelectedImage::Local(id)) => self.screenshot(id).cloned(),
+                Some(SelectedImage::Local(id)) => Some(self.screenshot(id)),
                 Some(SelectedImage::Registry { name, tag }) => self
                     .state
                     .registry_image(name, tag)
-                    .and_then(|e| self.screenshot(&e.id).cloned()),
+                    .map(|e| self.screenshot(&e.id)),
                 None => None,
             };
-            app.set_image_has_screenshot(screenshot.is_some());
             app.set_image_screenshot(screenshot.unwrap_or_default());
         }
         if self.page == Page::Confirm {
@@ -2539,6 +2490,38 @@ mod tests {
             assert_eq!(c.state.registry_images.len(), 1);
         });
         assert_eq!(app.get_status(), "Registry: http://127.0.0.1:2");
+    }
+
+    /// Going back to a list finds the row that was chosen there.
+    #[test]
+    fn pages_keep_their_own_selection() {
+        let app = connected_ui();
+        with(|c| {
+            let mut snapshot = snapshot_of("one");
+            snapshot.images.extend(snapshot_of("two").images);
+            c.event(Event::Refreshed {
+                client: c.client().unwrap(),
+                result: Ok(snapshot),
+            });
+        });
+        assert_eq!(app.get_current(), 0);
+        with(|c| {
+            c.key(KEY_DOWN, false);
+            c.action("select");
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(app.get_image_heading(), "two:latest");
+        assert_eq!(app.get_current(), 0);
+        with(|c| {
+            c.key(KEY_DOWN, false);
+        });
+        assert_eq!(app.get_current(), 1);
+
+        with(|c| c.action("back"));
+        assert_eq!(app.get_current(), 1);
+        // What was selected for one image isn't for the next one
+        with(|c| c.action("select"));
+        assert_eq!(app.get_current(), 0);
     }
 
     /// The dialog's text fields have the keyboard while it's open.

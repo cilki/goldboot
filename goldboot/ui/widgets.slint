@@ -3,14 +3,13 @@ import { Theme, Icons } from "theme.slint";
 
 // A row of a SelectList.
 export struct ListItem {
-    // Names for Icons.get, side by side
-    icons: [string],
+    // A name for Icons.get
+    icon: string,
     // A VM's screen, or the one an image was built with, shown instead of
-    // the icons
+    // the icon unless it's empty
     thumbnail: image,
-    has-thumbnail: bool,
     // Something is going on that has nothing to show yet, e.g. a build
-    // before its VM is up. Shown instead of the thumbnail and icons.
+    // before its VM is up. Shown instead of the thumbnail and icon.
     spinner: bool,
     // Small label under the icon, e.g. the architecture
     badge: string,
@@ -192,7 +191,7 @@ component ListRow inherits Rectangle {
         padding-bottom: 4px;
         spacing: 10px;
 
-        if root.item.has-thumbnail || root.item.spinner || root.item.icons.length > 0 || root.item.badge != "" || root.item.busy || root.item.progress >= 0: VerticalLayout {
+        if root.item.thumbnail.width > 0 || root.item.spinner || root.item.icon != "" || root.item.badge != "" || root.item.busy || root.item.progress >= 0: VerticalLayout {
             width: 64px;
             alignment: center;
             spacing: 2px;
@@ -202,23 +201,19 @@ component ListRow inherits Rectangle {
 
                 Spinner { }
             }
-            if !root.item.spinner && root.item.has-thumbnail: Image {
+            if !root.item.spinner && root.item.thumbnail.width > 0: Image {
                 source: root.item.thumbnail;
                 width: 64px;
                 height: 40px;
                 image-fit: contain;
             }
-            if !root.item.spinner && !root.item.has-thumbnail && root.item.icons.length > 0: HorizontalLayout {
+            if !root.item.spinner && root.item.thumbnail.width == 0 && root.item.icon != "": HorizontalLayout {
                 alignment: center;
-                spacing: 2px;
 
-                for icon in root.item.icons: Image {
-                    source: Icons.get(icon);
-                    // Several icons share the column. Names without an
-                    // icon take no room.
-                    property <length> size: min(32px, (64px - (root.item.icons.length - 1) * 2px) / root.item.icons.length);
-                    width: self.source.width > 0 ? self.size : 0;
-                    height: self.size;
+                Image {
+                    source: Icons.get(root.item.icon);
+                    width: 32px;
+                    height: 32px;
                     opacity: root.item.enabled ? 1 : 0.3;
                 }
             }
@@ -367,13 +362,13 @@ export component HotkeyBar inherits HorizontalLayout {
 // A box of labelled values, like the details of an image or a device.
 export component InfoPanel inherits Rectangle {
     in property <string> title;
-    // Names for Icons.get, shown before the heading
-    in property <[string]> icons;
+    // A name for Icons.get, shown before the heading
+    in property <string> icon;
     in property <string> heading;
     in property <[InfoRow]> rows;
-    // A picture under the rows, e.g. the screen an image was built with
+    // A picture under the rows, e.g. the screen an image was built with,
+    // unless it's empty
     in property <image> screenshot;
-    in property <bool> has-screenshot;
 
     background: Theme.panel;
     border-width: 3px;
@@ -394,9 +389,9 @@ export component InfoPanel inherits Rectangle {
             spacing: 6px;
             alignment: start;
 
-            for icon in root.icons: Image {
-                source: Icons.get(icon);
-                width: self.source.width > 0 ? 24px : 0;
+            if root.icon != "": Image {
+                source: Icons.get(root.icon);
+                width: 24px;
                 height: 24px;
             }
             Text {
@@ -425,7 +420,7 @@ export component InfoPanel inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        if root.has-screenshot: Image {
+        if root.screenshot.width > 0: Image {
             source: root.screenshot;
             height: min(270px, self.width * self.source.height / max(1, self.source.width));
             image-fit: contain;

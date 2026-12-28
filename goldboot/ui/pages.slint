@@ -60,7 +60,6 @@ export component ImagePage inherits VerticalLayout {
     in property <string> heading;
     in property <[InfoRow]> info;
     in property <image> screenshot;
-    in property <bool> has-screenshot;
     in property <[ListItem]> items;
     in property <int> current;
     callback select(int);
@@ -88,7 +87,6 @@ export component ImagePage inherits VerticalLayout {
             heading: root.heading;
             rows: root.info;
             screenshot: root.screenshot;
-            has-screenshot: root.has-screenshot;
         }
         SelectList {
             max-width: 620px;
@@ -145,7 +143,7 @@ export component ConfirmPage inherits VerticalLayout {
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Target Device";
-            icons: [root.device-icon];
+            icon: root.device-icon;
             heading: root.device-heading;
             rows: root.device-info;
         }
@@ -371,10 +369,6 @@ export component ConsolePage inherits VerticalLayout {
     callback scroll(float, float, float, float, float);
     // The screen lost the keyboard focus
     callback blur();
-
-    public function focus-screen() {
-        keys.focus();
-    }
 
     HorizontalLayout {
         padding: 8px;

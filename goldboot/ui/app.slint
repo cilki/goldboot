@@ -8,6 +8,7 @@ import "fonts/DejaVuSansMono.ttf";
 
 export { Hotkey, InfoRow, ListItem }
 
+@rust-attr(derive(Eq, Hash))
 export enum Page {
     // Bootloaders found on this machine's disks (UKI mode)
     boot-targets,
@@ -201,9 +202,8 @@ export component App inherits Window {
     // The selected image, and the device it's going to
     in property <string> image-heading;
     in property <[InfoRow]> image-info;
-    // The screen the selected image was built with
+    // The screen the selected image was built with, or an empty image
     in property <image> image-screenshot;
-    in property <bool> image-has-screenshot;
     in property <string> device-heading;
     in property <string> device-icon;
     in property <[InfoRow]> device-info;
@@ -330,7 +330,6 @@ export component App inherits Window {
                 heading: root.image-heading;
                 info: root.image-info;
                 screenshot: root.image-screenshot;
-                has-screenshot: root.image-has-screenshot;
                 items: root.items;
                 current: root.current;
                 select(i) => {
