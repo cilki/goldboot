@@ -93,6 +93,25 @@ impl UnixUsers {
     }
 }
 
+/// Why an account can't have a name, if it can't. A name that the OS' useradd or
+/// adduser refuses would otherwise only fail once the system is installed, and
+/// some builds put it in a shell command as it is.
+fn username_error(name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with(['-', '.'])
+        && !name.chars().all(|c| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+    (!valid).then(|| {
+        format!(
+            "{name:?} isn't a user name: it's up to 32 letters, digits, '_', '-' and '.', doesn't \
+             start with '-' or '.', and isn't a number"
+        )
+    })
+}
+
 impl Validate for UnixUsers {
     fn validate(&self) -> std::result::Result<(), ValidationErrors> {
         let mut errors = ValidationErrors::new();
@@ -104,19 +123,18 @@ impl Validate for UnixUsers {
                 ),
             );
         }
-        // Accounts are given to the installed system as lines of fields
-        // separated by colons (see `script_lines`, and chpasswd's input)
-        for user in &self.0 {
-            if user.username.contains([':', '\n']) {
+        for (i, user) in self.0.iter().enumerate() {
+            if let Some(message) = username_error(&user.username) {
                 errors.add(
                     "users",
-                    ValidationError::new("username").with_message(
-                        format!(
-                            "User name {:?} can't contain a colon or a line break",
-                            user.username
-                        )
-                        .into(),
-                    ),
+                    ValidationError::new("username").with_message(message.into()),
+                );
+            }
+            if self.0[..i].iter().any(|u| u.username == user.username) {
+                errors.add(
+                    "users",
+                    ValidationError::new("username")
+                        .with_message(format!("User {:?} is listed twice", user.username).into()),
                 );
             }
             if user.password.expose().contains('\n') {
@@ -159,15 +177,24 @@ impl Prompt for UnixUsers {
                 break;
             }
 
-            let username = prompter.input("Username", None, false)?;
-            let password = prompter.password(&format!("Password for {username}"), true)?;
-            let sudo = prompter.confirm(&format!("Grant sudo to {username}?"), false)?;
-
-            self.0.push(UnixUser {
-                username,
-                password: Secret::new(password),
-                sudo,
-            });
+            // Checked before the next question, because only the last answer
+            // can be given again
+            loop {
+                self.0.push(UnixUser {
+                    username: prompter.input("Username", None, false)?,
+                    ..Default::default()
+                });
+                match self.validate() {
+                    Ok(()) => break,
+                    Err(e) => prompter.notify(&e.to_string()),
+                }
+                self.0.pop();
+            }
+            let user = self.0.last_mut().expect("a user was just added");
+            let username = &user.username;
+            user.password =
+                Secret::new(prompter.password(&format!("Password for {username}"), true)?);
+            user.sudo = prompter.confirm(&format!("Grant sudo to {username}?"), false)?;
         }
 
         Ok(())
@@ -222,10 +249,25 @@ mod tests {
     }
 
     #[test]
-    fn users_have_to_fit_on_a_line() {
+    fn users_are_validated() {
         assert!(alice("alice", ":pa:ss:").validate().is_ok());
         assert!(alice("al:ice", "pw").validate().is_err());
         assert!(alice("al\nice", "pw").validate().is_err());
+        for good in ["bob-smith", "j.doe", "_svc", "Alice", "3com"] {
+            assert!(alice(good, "pw").validate().is_ok(), "{good} rejected");
+        }
+        for bad in [
+            "",
+            "bob smith",
+            "-r",
+            ".",
+            "1000",
+            "a;reboot",
+            "zoë",
+            "root",
+        ] {
+            assert!(alice(bad, "pw").validate().is_err(), "{bad} accepted");
+        }
         let e = alice("alice", "pa\nss").validate().unwrap_err();
         assert!(e.to_string().contains("\"alice\""), "{e}");
         assert!(UnixUsers::with_root("to\nor").validate().is_err());

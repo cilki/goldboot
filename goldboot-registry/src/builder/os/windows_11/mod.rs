@@ -105,7 +105,7 @@ pub struct Windows11 {
     /// is usually an ISO uploaded to the registry with `goldboot iso push`
     /// (e.g. "registry:windows-11:24h2-amd64").
     #[default(Iso {
-        url: "http://example.com".parse().unwrap(),
+        url: "registry:windows-11:24h2-amd64".parse().unwrap(),
         checksum: None,
     })]
     pub iso: Iso,

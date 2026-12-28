@@ -1,6 +1,6 @@
 use crate::builder::{
     prompt::{Prompt, Prompter},
-    sources::http_get,
+    sources::{Checksum, http_get},
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -95,32 +95,39 @@ fn find_newest<'a>(sums: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str
 
 impl Prompt for Iso {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
-        self.url = loop {
+        let url = loop {
             match prompter
                 .input(
-                    "Enter the ISO URL (or registry:<name>:<tag> for an ISO in the registry)",
-                    None,
+                    "ISO URL (or registry:<name>:<tag> for an ISO in the registry)",
+                    Some(self.url.as_str()),
                     false,
                 )?
-                .parse()
+                .parse::<Url>()
             {
                 Ok(url) => break url,
                 Err(e) => prompter.notify(&format!("Invalid URL: {e}")),
             }
         };
+        // The default comes with its checksum
+        if url == self.url && self.checksum.is_some() {
+            return Ok(());
+        }
+        self.url = url;
 
-        let checksum = prompter.input(
-            "Enter the ISO checksum (e.g. sha256:..., leave blank to skip)",
-            None,
-            true,
-        )?;
-        self.checksum = if checksum.is_empty() {
-            None
-        } else {
-            Some(checksum)
+        self.checksum = loop {
+            let checksum = prompter.input(
+                "ISO checksum (e.g. sha256:..., leave blank to skip)",
+                None,
+                true,
+            )?;
+            if checksum.is_empty() {
+                break None;
+            }
+            match Checksum::parse(&checksum) {
+                Ok(_) => break Some(checksum),
+                Err(e) => prompter.notify(&e.to_string()),
+            }
         };
-
-        self.validate()?;
         Ok(())
     }
 }
@@ -128,6 +135,39 @@ impl Prompt for Iso {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::prompt::ReplayPrompter;
+    use goldboot::registry::protocol::PromptAnswer;
+
+    #[test]
+    fn the_default_iso_keeps_its_checksum() -> Result<()> {
+        let default = Iso::with_sha256("https://example.com/default.iso", "abc")?;
+        let prompt = |answers: &[&str]| {
+            let mut iso = default.clone();
+            let answers = answers.iter().map(|a| PromptAnswer::Text(a.to_string()));
+            let mut prompter = ReplayPrompter::new(answers.collect());
+            let result = iso.prompt(&mut prompter);
+            (iso.url.to_string(), iso.checksum, result.is_ok())
+        };
+
+        let (url, checksum, done) = prompt(&["https://example.com/default.iso"]);
+        assert!(done);
+        assert_eq!(url, "https://example.com/default.iso");
+        assert_eq!(checksum.as_deref(), Some("sha256:abc"));
+
+        // It says nothing about another ISO
+        let (url, checksum, done) = prompt(&["https://example.com/other.iso", ""]);
+        assert!(done);
+        assert_eq!(url, "https://example.com/other.iso");
+        assert_eq!(checksum, None);
+
+        // A checksum that no build would take is asked for again
+        let other = "https://example.com/other.iso";
+        assert!(!prompt(&[other, "abc"]).2);
+        let (_, checksum, done) = prompt(&[other, "abc", "sha256:def"]);
+        assert!(done);
+        assert_eq!(checksum.as_deref(), Some("sha256:def"));
+        Ok(())
+    }
 
     #[test]
     fn newest_version_is_found_among_variants() {

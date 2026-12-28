@@ -118,25 +118,41 @@ impl Validate for WindowsUsers {
 
 impl Prompt for WindowsUsers {
     fn prompt(&mut self, prompter: &mut dyn Prompter) -> Result<()> {
+        let mut added = WindowsUsers::default();
         loop {
             if !prompter.confirm("Add a user account?", false)? {
-                break;
+                if added.0.is_empty() {
+                    return Ok(());
+                }
+                if added.administrators().next().is_some() {
+                    break;
+                }
+                prompter.notify("At least one user must be an administrator");
+                continue;
             }
 
-            let username = prompter.input("Username", None, false)?;
-            let password = prompter.password(&format!("Password for {username}"), true)?;
-            let administrator =
+            // Checked before the next question, because only the last answer
+            // can be given again
+            loop {
+                added.0.push(WindowsUser {
+                    username: prompter.input("Username", None, false)?,
+                    ..Default::default()
+                });
+                match added.validate() {
+                    Ok(()) => break,
+                    Err(e) => prompter.notify(&e.to_string()),
+                }
+                added.0.pop();
+            }
+            let user = added.0.last_mut().expect("a user was just added");
+            let username = &user.username;
+            user.password = prompter.password(&format!("Password for {username}"), true)?;
+            user.administrator =
                 prompter.confirm(&format!("Make {username} an administrator?"), false)?;
-
-            self.0.push(WindowsUser {
-                username,
-                password,
-                administrator,
-                ..Default::default()
-            });
-            self.validate()?;
         }
 
+        // In place of the default accounts, whose passwords everyone knows
+        *self = added;
         Ok(())
     }
 }

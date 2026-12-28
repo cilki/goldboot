@@ -209,12 +209,13 @@ mod tests {
         }
     }
 
-    /// Answer every question: the passwords in turn, one extra user, and the
-    /// default for everything else.
-    fn prompted_config(name: &str, passwords: &[&str]) -> String {
+    /// Answer every question: the passwords in turn, one extra user for each
+    /// name that's given, and the default for everything else. Like the
+    /// client, this only gives the last answer again when it's rejected.
+    fn prompted_config(name: &str, usernames: &[&str], passwords: &[&str]) -> String {
         let mut answers = Vec::new();
         let mut passwords = passwords.iter();
-        let mut users_added = 0;
+        let mut usernames = usernames.iter().peekable();
         loop {
             let question = match configure(descriptor(name), request(true, answers.clone()))
                 .map_err(|e| e.1)
@@ -228,12 +229,17 @@ mod tests {
                     PromptAnswer::Text(passwords.next().expect("too few passwords").to_string())
                 }
                 PromptQuestion::Confirm { prompt, .. } if prompt == "Add a user account?" => {
-                    users_added += 1;
-                    PromptAnswer::Bool(users_added == 1)
+                    PromptAnswer::Bool(usernames.peek().is_some())
+                }
+                PromptQuestion::Confirm { prompt, .. } if prompt.ends_with("an administrator?") => {
+                    PromptAnswer::Bool(true)
                 }
                 PromptQuestion::Confirm { default, .. } => PromptAnswer::Bool(default),
+                PromptQuestion::Input { prompt, .. } if prompt == "Username" => {
+                    PromptAnswer::Text(usernames.next().expect("too few usernames").to_string())
+                }
                 PromptQuestion::Input { default, .. } => {
-                    PromptAnswer::Text(default.unwrap_or_else(|| "alice".into()))
+                    PromptAnswer::Text(default.unwrap_or_default())
                 }
                 PromptQuestion::Select { default, .. } => PromptAnswer::Index(default),
             });
@@ -241,8 +247,43 @@ mod tests {
     }
 
     #[test]
+    fn accepting_every_default_gives_the_default_config() {
+        for os in os_iter() {
+            let ron = prompted_config(os.name, &[], &["root"]);
+            let Ok(OsConfigResponse::Config { ron: default }) =
+                configure(os, request(false, vec![]))
+            else {
+                panic!("expected a config");
+            };
+            assert_eq!(ron, default, "{}", os.name);
+            let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
+            config.0.os_validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn unusable_usernames_are_asked_for_again() {
+        // The last of these is the only one that can be used
+        let ron = prompted_config("Debian", &["bob smith", "root", "bob"], &["toor", "pw"]);
+        assert!(ron.contains(r#"username: "bob""#), "{ron}");
+        assert!(!ron.contains("bob smith"), "{ron}");
+
+        let ron = prompted_config("Windows11", &["Guest", "bob smith"], &["pw"]);
+        assert!(ron.contains(r#"username: "bob smith""#), "{ron}");
+        assert!(!ron.contains("Guest"), "{ron}");
+    }
+
+    #[test]
+    fn added_windows_users_replace_the_default_one() {
+        // Which has the same name
+        let ron = prompted_config("Windows11", &["admin"], &["hunter2"]);
+        assert_eq!(ron.matches("username:").count(), 1, "{ron}");
+        assert!(ron.contains(r#"password: "hunter2""#), "{ron}");
+    }
+
+    #[test]
     fn prompted_passwords_are_written_in_plaintext() {
-        let ron = prompted_config("AlpineLinux", &[r#"r"o)o]t"#, "it's"]);
+        let ron = prompted_config("AlpineLinux", &["alice"], &[r#"r"o)o]t"#, "it's"]);
         assert!(!ron.contains("<redacted>"), "{ron}");
         let config = crate::builder::os::os_config_from_ron(&ron).unwrap();
         config.0.os_validate().unwrap();
@@ -265,10 +306,8 @@ mod tests {
 
     #[test]
     fn prompting_asks_until_answers_suffice() {
-        // The first question for Alpine is the architecture, then the minimum
-        // disk size
-        let arch = PromptAnswer::Index(0);
-        let response = configure(descriptor("AlpineLinux"), request(true, vec![arch.clone()]))
+        // The first question for Alpine is the minimum disk size
+        let response = configure(descriptor("AlpineLinux"), request(true, vec![]))
             .map_err(|e| e.1)
             .unwrap();
         let OsConfigResponse::Question { question, notice } = response else {
@@ -280,7 +319,7 @@ mod tests {
         // An invalid answer comes back as the same question with a notice
         let response = configure(
             descriptor("AlpineLinux"),
-            request(true, vec![arch, PromptAnswer::Text("bogus".into())]),
+            request(true, vec![PromptAnswer::Text("bogus".into())]),
         )
         .map_err(|e| e.1)
         .unwrap();

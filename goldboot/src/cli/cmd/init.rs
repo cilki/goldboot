@@ -4,7 +4,6 @@ use dialoguer::{Confirm, Input, Password, Select, theme::ColorfulTheme};
 use goldboot_image::{ImageArch, validate_ref_segment};
 use std::process::ExitCode;
 use strum::IntoEnumIterator;
-use tracing::info;
 
 use crate::{
     config::ConfigPath,
@@ -191,7 +190,9 @@ pub fn run(
         };
 
         let arch = {
-            let architectures: Vec<ImageArch> = ImageArch::iter().collect();
+            let architectures: Vec<ImageArch> = ImageArch::iter()
+                .filter(|arch| os_list.iter().any(|os| os.architectures.contains(arch)))
+                .collect();
             let choice_index = Select::with_theme(&theme)
                 .with_prompt("Image architecture?")
                 .default(0)
@@ -246,6 +247,6 @@ pub fn run(
     config_path
         .write(&elements)
         .context("Failed to write config file")?;
-    info!(path = %config_path, "Wrote goldboot config successfully");
+    println!("Wrote {config_path}");
     Ok(ExitCode::SUCCESS)
 }

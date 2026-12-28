@@ -126,10 +126,10 @@ fn os_types_configure_over_http() -> Result<()> {
     else {
         panic!("expected a question");
     };
-    assert!(matches!(question, PromptQuestion::Select { .. }));
+    assert!(matches!(question, PromptQuestion::Input { .. }));
 
     // ... and the next request, carrying the answer, moves on to another
-    answers.push(PromptAnswer::Index(0));
+    answers.push(PromptAnswer::Text("16G".into()));
     let OsConfigResponse::Question { question: next, .. } =
         client.os_config("AlpineLinux", &named(true, answers))?
     else {
