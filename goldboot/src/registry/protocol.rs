@@ -1,3 +1,4 @@
+use binrw::{BinRead, BinResult, BinWrite, binrw, io::Cursor};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -588,14 +589,46 @@ pub struct PowerRequest {
     pub action: PowerAction,
 }
 
-/// Binary message on `/v1/vms/{id}/display`: the screen is now
-/// `u16 width, u16 height` (big-endian) and its contents are unknown until
-/// the updates that follow.
-pub const DISPLAY_RESIZE: u8 = 0;
+/// Binary message the registry sends on `/v1/vms/{id}/display`.
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayMessage {
+    /// The screen now has this size, and its contents are unknown until the
+    /// updates that follow.
+    #[brw(magic = 0u8)]
+    Resize { width: u16, height: u16 },
+    /// What a part of the screen shows now.
+    #[brw(magic = 1u8)]
+    Update {
+        left: u16,
+        top: u16,
+        width: u16,
+        height: u16,
+        #[br(parse_with = rest)]
+        png: Vec<u8>,
+    },
+}
 
-/// Binary message on `/v1/vms/{id}/display`: `u16 x, u16 y, u16 width,
-/// u16 height` (big-endian), then a PNG of that part of the screen.
-pub const DISPLAY_UPDATE: u8 = 1;
+/// Read what's left at once, which `until_eof` does byte by byte.
+#[binrw::parser(reader)]
+fn rest() -> BinResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl DisplayMessage {
+    pub fn to_bytes(&self) -> BinResult<Vec<u8>> {
+        let mut bytes = Cursor::new(Vec::new());
+        self.write(&mut bytes)?;
+        Ok(bytes.into_inner())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> BinResult<Self> {
+        Self::read(&mut Cursor::new(bytes))
+    }
+}
 
 /// Text (JSON) message a client sends on `/v1/vms/{id}/display`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -614,6 +647,31 @@ pub enum DisplayInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_messages_have_a_fixed_layout() {
+        let resize = DisplayMessage::Resize {
+            width: 1024,
+            height: 768,
+        };
+        let update = DisplayMessage::Update {
+            left: 1,
+            top: 2,
+            width: 3,
+            height: 4,
+            png: b"png".to_vec(),
+        };
+        for (message, bytes) in [
+            (resize, b"\x00\x04\x00\x03\x00".as_slice()),
+            (update, b"\x01\x00\x01\x00\x02\x00\x03\x00\x04png"),
+        ] {
+            assert_eq!(message.to_bytes().unwrap(), bytes);
+            assert_eq!(DisplayMessage::from_bytes(bytes).unwrap(), message);
+        }
+
+        assert!(DisplayMessage::from_bytes(&[1, 0]).is_err());
+        assert!(DisplayMessage::from_bytes(&[9]).is_err());
+    }
 
     #[test]
     fn display_input_is_tagged_json() {

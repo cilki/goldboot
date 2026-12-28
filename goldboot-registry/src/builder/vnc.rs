@@ -219,6 +219,17 @@ pub fn parse_chord(chord: &str) -> Result<Vec<u32>> {
     Ok(keys)
 }
 
+/// Press the given keys in order, and release them in the reverse order.
+pub fn press_keys(client: &mut vnc::Client, keys: &[u32]) -> Result<()> {
+    for key in keys {
+        client.send_key_event(true, *key)?;
+    }
+    for key in keys.iter().rev() {
+        client.send_key_event(false, *key)?;
+    }
+    Ok(())
+}
+
 /// One command of a build script, as written with the macros below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VncCmd {
@@ -351,39 +362,22 @@ impl VncConnection {
         }
     }
 
-    /// Press and release a single key.
-    fn press(&mut self, keysym: u32) -> Result<()> {
-        self.vnc.send_key_event(true, keysym)?;
-        self.vnc.send_key_event(false, keysym)?;
-        Ok(())
-    }
-
     /// Press and release a named key or a chord of keys joined by `+`.
     fn press_chord(&mut self, chord: &str) -> Result<()> {
-        let keys = parse_chord(chord)?;
-        for key in &keys {
-            self.vnc.send_key_event(true, *key)?;
-        }
-        for key in keys.iter().rev() {
-            self.vnc.send_key_event(false, *key)?;
-        }
-        Ok(())
+        press_keys(&mut self.vnc, &parse_chord(chord)?)
     }
 
     /// Input the given text characters with a short delay between each.
     fn type_text(&mut self, text: &str) -> Result<()> {
         for ch in text.chars() {
-            let shifted = ch.is_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
-            if shifted {
-                self.vnc.send_key_event(true, 0xffe1)?;
-            }
-            if ch == '\n' {
-                self.press(0xff0d)?;
+            let key = match ch {
+                '\n' => 0xff0d,
+                _ => 0x01000000 + ch as u32,
+            };
+            if ch.is_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch) {
+                press_keys(&mut self.vnc, &[0xffe1, key])?;
             } else {
-                self.press(0x01000000 + ch as u32)?;
-            }
-            if shifted {
-                self.vnc.send_key_event(false, 0xffe1)?;
+                press_keys(&mut self.vnc, &[key])?;
             }
             std::thread::sleep(Duration::from_millis(50));
         }

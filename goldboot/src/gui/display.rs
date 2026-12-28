@@ -1,7 +1,10 @@
 //! A test VM's screen as streamed over its display WebSocket
 //! (`/v1/vms/{id}/display`), and the keyboard input sent back.
 
-use crate::registry::protocol::{DISPLAY_RESIZE, DISPLAY_UPDATE};
+use crate::registry::protocol::DisplayMessage;
+use anyhow::{Context, Result, bail};
+use png::Transformations;
+use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 /// Pointer button bits of `DisplayInput::Pointer`.
 pub const BUTTON_LEFT: u8 = 1;
@@ -10,63 +13,41 @@ pub const BUTTON_RIGHT: u8 = 4;
 pub const WHEEL_UP: u8 = 8;
 pub const WHEEL_DOWN: u8 = 16;
 
-/// A copy of a VM's screen as RGBA, kept up to date from the messages of
-/// its display.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Framebuffer {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-impl Framebuffer {
-    /// Apply a message of the display.
-    pub fn apply(&mut self, message: &[u8]) -> Result<(), String> {
-        let field = |n: usize| -> Result<u32, String> {
-            message
-                .get(1 + n * 2..3 + n * 2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]) as u32)
-                .ok_or_else(|| "truncated display message".to_string())
-        };
-        match message.first() {
-            Some(&DISPLAY_RESIZE) => {
-                self.width = field(0)?;
-                self.height = field(1)?;
-                self.rgba = vec![0; (self.width * self.height * 4) as usize];
-                // Opaque black until the first update
-                for pixel in self.rgba.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
-                }
-                Ok(())
+/// Apply a message of a VM's display to a copy of its screen.
+pub fn apply(screen: &mut SharedPixelBuffer<Rgba8Pixel>, message: &[u8]) -> Result<()> {
+    match DisplayMessage::from_bytes(message).context("invalid display message")? {
+        DisplayMessage::Resize { width, height } => {
+            *screen = SharedPixelBuffer::new(width.into(), height.into());
+            // Black until the first update
+            screen.make_mut_slice().fill(Rgba8Pixel::new(0, 0, 0, 255));
+        }
+        DisplayMessage::Update {
+            left,
+            top,
+            width,
+            height,
+            png,
+        } => {
+            let (left, top) = (left as usize, top as usize);
+            let (width, height) = (width as usize, height as usize);
+            let part = decode_screenshot(&png)
+                .filter(|part| (part.width() as usize, part.height() as usize) == (width, height))
+                .context("display update without a picture of its size")?;
+            let stride = screen.width() as usize;
+            if left + width > stride || top + height > screen.height() as usize {
+                bail!("display update outside the screen");
             }
-            Some(&DISPLAY_UPDATE) => {
-                let (left, top, width, height) = (field(0)?, field(1)?, field(2)?, field(3)?);
-                let rgb = decode_png(&message[9..], width, height)?;
-                if left + width > self.width || top + height > self.height {
-                    return Err("display update outside the screen".into());
-                }
-                for y in 0..height {
-                    let src = &rgb[(y * width * 3) as usize..((y + 1) * width * 3) as usize];
-                    let start = (((top + y) * self.width + left) * 4) as usize;
-                    let dst = &mut self.rgba[start..start + (width * 4) as usize];
-                    for (to, from) in dst
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<3>().0)
-                    {
-                        *to = [from[0], from[1], from[2], 255];
-                    }
-                }
-                Ok(())
+            for (to, from) in screen
+                .make_mut_slice()
+                .chunks_exact_mut(stride)
+                .skip(top)
+                .zip(part.as_slice().chunks_exact(width))
+            {
+                to[left..left + width].copy_from_slice(from);
             }
-            _ => Err("unknown display message".into()),
         }
     }
-
-    pub fn to_pixels(&self) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
-        slint::SharedPixelBuffer::clone_from_slice(&self.rgba, self.width, self.height)
-    }
+    Ok(())
 }
 
 /// The point of a screen under a point of an area the screen is shown in,
@@ -91,59 +72,19 @@ pub fn point(
     Some((x as u16, y as u16))
 }
 
-/// Decode a PNG of the given size into packed RGB.
-fn decode_png(png: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
-        .read_info()
-        .map_err(|e| format!("invalid display update: {e}"))?;
-    let mut buffer = vec![0; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|e| format!("invalid display update: {e}"))?;
-    if info.width != width
-        || info.height != height
-        || info.color_type != png::ColorType::Rgb
-        || info.bit_depth != png::BitDepth::Eight
-    {
-        return Err("display update doesn't match its geometry".into());
-    }
-    buffer.truncate(info.buffer_size());
-    Ok(buffer)
-}
-
-/// Decode a screenshot into pixels Slint can show.
-pub fn decode_screenshot(png: &[u8]) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+/// Decode a PNG from the registry, which only makes RGB ones, into pixels
+/// Slint can show.
+pub fn decode_screenshot(png: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let pixels = info.width as usize * info.height as usize;
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => buffer[..pixels * 4].to_vec(),
-        png::ColorType::Rgb => buffer[..pixels * 3]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => buffer[..pixels * 2]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
-            .collect(),
-        png::ColorType::Grayscale => buffer[..pixels]
-            .iter()
-            .flat_map(|&p| [p, p, p, 255])
-            .collect(),
-        png::ColorType::Indexed => return None,
-    };
-    Some(slint::SharedPixelBuffer::clone_from_slice(
-        &rgba,
-        info.width,
-        info.height,
-    ))
+    if reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight) {
+        return None;
+    }
+    let (width, height) = reader.info().size();
+    let mut pixels = SharedPixelBuffer::new(width, height);
+    reader.next_frame(pixels.make_mut_bytes()).ok()?;
+    Some(pixels)
 }
 
 /// The X11 keysym of a key, given the text Slint reports for it.
@@ -237,13 +178,9 @@ impl Keyboard {
 mod tests {
     use super::*;
 
-    /// A display update message carrying the given RGB pixels.
-    fn update(left: u16, top: u16, width: u16, height: u16, rgb: &[u8]) -> Vec<u8> {
-        let mut message = vec![DISPLAY_UPDATE];
-        for value in [left, top, width, height] {
-            message.extend_from_slice(&value.to_be_bytes());
-        }
-        let mut encoder = png::Encoder::new(&mut message, width as u32, height as u32);
+    fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder
@@ -251,34 +188,38 @@ mod tests {
             .unwrap()
             .write_image_data(rgb)
             .unwrap();
-        message
+        png
     }
 
     #[test]
-    fn framebuffers_follow_display_messages() {
-        let mut screen = Framebuffer::default();
-        screen.apply(&[DISPLAY_RESIZE, 0, 3, 0, 2]).unwrap();
-        assert_eq!((screen.width, screen.height), (3, 2));
-        assert_eq!(&screen.rgba[..4], [0, 0, 0, 255]);
+    fn screens_follow_display_messages() {
+        let mut screen = SharedPixelBuffer::new(0, 0);
+        let resize = DisplayMessage::Resize {
+            width: 3,
+            height: 2,
+        };
+        apply(&mut screen, &resize.to_bytes().unwrap()).unwrap();
+        assert_eq!((screen.width(), screen.height()), (3, 2));
+        assert_eq!(screen.as_bytes(), [0, 0, 0, 255].repeat(6));
 
-        screen
-            .apply(&update(1, 1, 2, 1, &[1, 2, 3, 4, 5, 6]))
-            .unwrap();
-        assert_eq!(&screen.rgba[12..16], [0, 0, 0, 255]);
-        assert_eq!(&screen.rgba[16..], [1, 2, 3, 255, 4, 5, 6, 255]);
+        let mut update = |left, width, png| {
+            let update = DisplayMessage::Update {
+                left,
+                top: 1,
+                width,
+                height: 1,
+                png,
+            };
+            apply(&mut screen, &update.to_bytes().unwrap())
+        };
+        update(1, 2, png(2, 1, &[1, 2, 3, 4, 5, 6])).unwrap();
+        // Outside the screen, of another size, and not a picture at all
+        assert!(update(2, 2, png(2, 1, &[0; 6])).is_err());
+        assert!(update(0, 2, png(1, 1, &[0; 3])).is_err());
+        assert!(update(0, 2, b"not a png".to_vec()).is_err());
 
-        assert!(screen.apply(&update(2, 1, 2, 1, &[0; 6])).is_err());
-        assert!(screen.apply(&[DISPLAY_UPDATE, 0]).is_err());
-        assert!(screen.apply(&[9]).is_err());
-    }
-
-    #[test]
-    fn screenshots_decode_to_rgba() {
-        let png = &update(0, 0, 2, 1, &[1, 2, 3, 4, 5, 6])[9..];
-        let pixels = decode_screenshot(png).unwrap();
-        assert_eq!((pixels.width(), pixels.height()), (2, 1));
-        assert_eq!(pixels.as_bytes(), [1, 2, 3, 255, 4, 5, 6, 255].as_slice());
-        assert!(decode_screenshot(b"not a png").is_none());
+        assert_eq!(screen.as_bytes()[..16], [0, 0, 0, 255].repeat(4));
+        assert_eq!(screen.as_bytes()[16..], [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[test]

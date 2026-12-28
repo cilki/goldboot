@@ -1,7 +1,7 @@
 //! The console of a test VM: its screen, streamed over the display
 //! WebSocket, and the keyboard and pointer input sent back.
 
-use super::display::{self, Framebuffer, Keyboard};
+use super::display::{self, Keyboard};
 use crate::registry::{Client, protocol::DisplayInput};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
@@ -169,13 +169,13 @@ fn run(
     let mut socket = client.open_display(id, POLL)?;
     update(Update::Status("Connected".into()));
 
-    let mut screen = Framebuffer::default();
+    let mut screen = SharedPixelBuffer::new(0, 0);
     let mut dirty = false;
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
     loop {
         match socket.read() {
             Ok(Message::Binary(bytes)) => {
-                screen.apply(&bytes).map_err(anyhow::Error::msg)?;
+                display::apply(&mut screen, &bytes)?;
                 dirty = true;
             }
             Ok(Message::Close(_)) => anyhow::bail!("the VM isn't running"),
@@ -191,8 +191,8 @@ fn run(
             Err(e) => return Err(e.into()),
         }
 
-        if dirty && last_frame.elapsed() >= FRAME_INTERVAL && screen.width > 0 {
-            update(Update::Frame(screen.to_pixels()));
+        if dirty && last_frame.elapsed() >= FRAME_INTERVAL && screen.width() > 0 {
+            update(Update::Frame(screen.clone()));
             dirty = false;
             last_frame = Instant::now();
         }

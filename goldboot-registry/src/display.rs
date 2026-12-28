@@ -1,16 +1,15 @@
-//! Bridges a VM's VNC display to a client of `/v1/vms/{id}/display`, which
-//! can't speak VNC itself (the web UI runs in a browser).
+//! Bridges a VM's VNC display to a client of `/v1/vms/{id}/display`.
 //!
 //! The bridge keeps a copy of the screen, and after each VNC frame sends the
-//! part that changed as a PNG ([`DISPLAY_UPDATE`]). Input from the client is
-//! passed on as VNC key and pointer events.
+//! part that changed as a PNG ([`DisplayMessage::Update`]). Input from the
+//! client is passed on as VNC key and pointer events.
 
 use crate::builder::{
     session::BuildSession,
     vnc::{self, VncConnection, VncScreenshot},
 };
 use anyhow::Result;
-use goldboot::registry::protocol::{DISPLAY_RESIZE, DISPLAY_UPDATE, DisplayInput};
+use goldboot::registry::protocol::{DisplayInput, DisplayMessage};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -19,24 +18,6 @@ use tracing::{debug, warn};
 
 /// The shortest time between frames, which caps them at 20 per second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(50);
-
-/// The message announcing a new screen size.
-pub fn resize_message(width: u16, height: u16) -> Vec<u8> {
-    let mut message = vec![DISPLAY_RESIZE];
-    message.extend_from_slice(&width.to_be_bytes());
-    message.extend_from_slice(&height.to_be_bytes());
-    message
-}
-
-/// The message carrying the given part of the screen.
-pub fn update_message(screen: &VncScreenshot, rect: ::vnc::Rect) -> Result<Vec<u8>> {
-    let mut message = vec![DISPLAY_UPDATE];
-    for value in [rect.left, rect.top, rect.width, rect.height] {
-        message.extend_from_slice(&value.to_be_bytes());
-    }
-    message.extend_from_slice(&screen.trim(rect)?.to_png()?);
-    Ok(message)
-}
 
 /// Copy pixels the VNC server sent into the screen. Parts that fall outside
 /// it are dropped.
@@ -105,14 +86,7 @@ fn apply(client: &mut ::vnc::Client, input: DisplayInput) -> Result<()> {
         DisplayInput::Key { keysym, down } => client.send_key_event(down, keysym)?,
         DisplayInput::Pointer { x, y, buttons } => client.send_pointer_event(buttons, x, y)?,
         DisplayInput::Chord { keys } => match vnc::parse_chord(&keys) {
-            Ok(keys) => {
-                for key in &keys {
-                    client.send_key_event(true, *key)?;
-                }
-                for key in keys.iter().rev() {
-                    client.send_key_event(false, *key)?;
-                }
-            }
+            Ok(keys) => vnc::press_keys(client, &keys)?,
             Err(e) => warn!("Ignoring display input: {e:#}"),
         },
     }
@@ -136,10 +110,12 @@ pub fn bridge(
     } = VncConnection::new("127.0.0.1", port, BuildSession::new(false))?;
     debug!(port, width, height, "Display client connected");
 
-    let send = |message: Vec<u8>| output.blocking_send(message).is_ok();
+    let send = |message: DisplayMessage| -> Result<bool> {
+        Ok(output.blocking_send(message.to_bytes()?).is_ok())
+    };
 
     let mut screen = blank(width, height);
-    if !send(resize_message(width, height)) {
+    if !send(DisplayMessage::Resize { width, height })? {
         return Ok(());
     }
     client.request_update(full(&screen), false)?;
@@ -167,7 +143,7 @@ pub fn bridge(
                 ::vnc::client::Event::Resize(width, height) => {
                     screen = blank(width, height);
                     dirty = None;
-                    if !send(resize_message(width, height)) {
+                    if !send(DisplayMessage::Resize { width, height })? {
                         return Ok(());
                     }
                     client.request_update(full(&screen), false)?;
@@ -180,7 +156,13 @@ pub fn bridge(
                 }
                 ::vnc::client::Event::EndOfFrame => {
                     if let Some(rect) = dirty.take() {
-                        if !send(update_message(&screen, rect)?) {
+                        if !send(DisplayMessage::Update {
+                            left: rect.left,
+                            top: rect.top,
+                            width: rect.width,
+                            height: rect.height,
+                            png: screen.trim(rect)?.to_png()?,
+                        })? {
                             return Ok(());
                         }
                     }
@@ -243,15 +225,5 @@ mod tests {
         assert_eq!(dirty, Some(rect(0, 10, 15, 40)));
         // Entirely off screen changes nothing
         assert_eq!(union(dirty, rect(200, 0, 5, 5), &screen), dirty);
-    }
-
-    #[test]
-    fn messages_carry_their_geometry() {
-        assert_eq!(resize_message(1024, 768), [DISPLAY_RESIZE, 4, 0, 3, 0]);
-
-        let screen = blank(8, 8);
-        let message = update_message(&screen, rect(1, 2, 3, 4)).unwrap();
-        assert_eq!(&message[..9], [DISPLAY_UPDATE, 0, 1, 0, 2, 0, 3, 0, 4]);
-        assert_eq!(&message[9..13], b"\x89PNG");
     }
 }
