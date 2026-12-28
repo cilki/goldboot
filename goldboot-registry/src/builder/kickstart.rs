@@ -127,6 +127,13 @@ mkdir /tmp/goldboot
 mount -o ro /dev/disk/by-label/OEMDRV /tmp/goldboot
 chroot /mnt/sysimage chpasswd </tmp/goldboot/passwd
 umount /tmp/goldboot
+# The installer of CentOS Stream 10 leaves home directories with the SELinux
+# type of /home, and what users create in them would get the wrong one too
+chroot /mnt/sysimage restorecon -R /home
+# The picture of the image: the installed system's login banner, on a free
+# terminal because the installer may only be on the serial console (it is on
+# arm64). agetty reads the terminal's settings from its input.
+chvt 8 && chroot /mnt/sysimage agetty --show-issue </dev/tty8 >/dev/tty8 || true
 # Leaves the downloaded packages out of the image
 fstrim -v /mnt/sysimage
 echo '{install_done}' >{tty}
