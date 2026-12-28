@@ -290,7 +290,8 @@ opens a terminal through the Deskbar's menu and runs `install.sh`, fetched
 from the build's HTTP server (`builder/http.rs`). Haiku doesn't find a virtio
 disk, so its disk is on NVMe, and it has no command to partition one or to
 have the kernel read a partition table again: the script writes a GPT with
-Python, restarts the live system, and installs on its second run.
+Python, restarts the live system, and installs on its second run. QEMU can't
+snapshot a VM with an NVMe disk, so `goldboot vm checkpoint` fails there.
 
 ## Block layout
 
@@ -372,12 +373,6 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
 
 ## Open investigations
 
-- `haiku` hasn't been through a whole build yet. Its first run was tried in a
-  VM (the partition table is valid, and Haiku finds both partitions after the
-  restart), and so were the steps that open a terminal. Nothing after that
-  was: check that `install.sh` gets through its second run, that a deployed
-  image boots with empty NVRAM, and that the system comes up with its
-  packages set up and the hostname of the config.
 - `plan9` pins the checksum of an ISO downloaded over HTTP, because 9front
   publishes none to compare it with. Compare it with another mirror's.
 - `windows_11`: resuming from the `install` checkpoint fails. The VM is

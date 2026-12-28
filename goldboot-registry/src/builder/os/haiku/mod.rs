@@ -92,16 +92,18 @@ fn open_terminal() -> Vec<VncCmd> {
         wait_text_ocr!("Try Haiku"),
         wait!(5),
         enter!(),
-        wait_text_ocr!("Trash"),
+        // The Deskbar lists the Tracker once both are up, some time after the
+        // first icons are on the desktop. Until then, keys go to the icons
+        wait_text_ocr!("Tracker"),
         // The desktop has no shortcut for a terminal. It's in the Deskbar's
         // menu: the tenth entry is the applications, and the terminal is
         // the fourth from the end of those
         key!("menu"),
-        wait!(1),
+        wait_text_ocr!("Applications"),
         key!("down"), key!("down"), key!("down"), key!("down"), key!("down"),
         key!("down"), key!("down"), key!("down"), key!("down"), key!("down"),
         key!("right"),
-        wait!(1),
+        wait_text_ocr!("WebPositive|WonderBrush"),
         key!("up"), key!("up"), key!("up"), key!("up"),
         enter!(),
         wait_text_ocr!("Welcome to the Haiku shell"),

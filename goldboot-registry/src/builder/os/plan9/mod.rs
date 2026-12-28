@@ -315,6 +315,10 @@ impl BuildImage for Plan9 {
             wait_text_serial!("term% "),
             enter!("inst/start"),
         ])?;
+
+        // Copying the distribution prints nothing until it's done, which can
+        // take well over the default idle limit when the CPU is emulated
+        qemu.vnc.serial_idle_timeout = None;
         qemu.vnc.run(self.install())?;
 
         #[rustfmt::skip]

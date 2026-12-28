@@ -7,8 +7,9 @@
 set -eu
 
 disk=/dev/disk/nvme/0
-target=/tmp/goldboot-target
-esp=/tmp/goldboot-esp
+# Not in /tmp, which is part of what gets copied (/boot/system/cache/tmp)
+target=/goldboot-target
+esp=/goldboot-esp
 
 if [ ! -e "$disk/1" ]; then
     # Haiku has no command that partitions a disk, so write the partition
