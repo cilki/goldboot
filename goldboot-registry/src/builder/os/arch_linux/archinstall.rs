@@ -2,7 +2,7 @@
 //! archinstall reads, so a user's own archinstall config merges into ours
 //! key by key, whatever it holds.
 
-use super::{ArchLinux, ArchLinuxAudio, ArchLinuxBootloaderKind};
+use super::{ArchLinux, ArchLinuxAudio, ArchLinuxBootloaderKind, ArchLinuxProfile};
 use crate::builder::options::partition_layout::PartitionLayout;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -101,6 +101,36 @@ fn disk_config(layout: &PartitionLayout, disk_bytes: u64) -> (Value, Option<Valu
     )
 }
 
+/// archinstall's `profile`. It has a few top-level profiles, and the desktops
+/// are details of the one named "Desktop". It looks all of them up by their
+/// exact name, and installs nothing for a name it doesn't know.
+fn profile(profile: &ArchLinuxProfile) -> Value {
+    let details = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .map(|name| match name.to_lowercase().as_str() {
+                "gnome" => "GNOME",
+                "i3" => "i3-wm",
+                "kde" | "plasma" => "KDE Plasma",
+                "sway" => "Sway",
+                "xfce" => "Xfce4",
+                _ => name,
+            })
+            .map(String::from)
+            .collect()
+    };
+    let top_level = ["Desktop", "Minimal", "Server", "Xorg"]
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(&profile.name));
+    match top_level {
+        Some(name) => json!({ "main": name, "details": details(&profile.details) }),
+        None => json!({
+            "main": "Desktop",
+            "details": details(&[&[profile.name.clone()], &profile.details[..]].concat()),
+        }),
+    }
+}
+
 /// archinstall's config (`--config`) for the given options.
 pub fn config(os: &ArchLinux) -> Value {
     let (disk_config, disk_encryption) =
@@ -137,11 +167,10 @@ pub fn config(os: &ArchLinux) -> Value {
         "ntp": os.ntp.0,
         "offline": false,
         "packages": os.packages.as_ref().map_or(&[][..], |packages| &packages.0),
-        "parallel downloads": os.parallel_downloads.0,
-        "profile_config": os.profile.as_ref().map(|profile| json!({
-            "gfx_driver": profile.gfx_driver.as_deref().unwrap_or_default(),
-            "greeter": profile.greeter.as_deref().unwrap_or_default(),
-            "profile": { "details": profile.details, "main": profile.name },
+        "profile_config": os.profile.as_ref().map(|options| json!({
+            "gfx_driver": options.gfx_driver.as_deref().unwrap_or_default(),
+            "greeter": options.greeter.as_deref().unwrap_or_default(),
+            "profile": profile(options),
         })),
         "silent": true,
         "swap": { "enabled": os.swap.enabled, "algorithm": os.swap.algorithm },
@@ -150,16 +179,21 @@ pub fn config(os: &ArchLinux) -> Value {
     if let Some(disk_encryption) = disk_encryption {
         config["disk_encryption"] = disk_encryption;
     }
-    if let Some(mirrors) = os.mirrorlist.as_ref().map(|list| &list.mirrors)
-        && !mirrors.is_empty()
-    {
-        config["mirror_config"]["custom_servers"] = json!(mirrors);
+    if os.parallel_downloads.0 > 0 {
+        config["pacman_config"] = json!({ "parallel_downloads": os.parallel_downloads.0 });
+    }
+    if let Some(mirrorlist) = &os.mirrorlist {
+        config["mirror_config"]["custom_servers"] = mirrorlist
+            .servers()
+            .map(|url| json!({ "url": url }))
+            .collect();
     }
     config
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ArchLinuxMirrorlist, ArchLinuxParallelDownloads};
     use super::*;
     use crate::builder::options::unix_users::{UnixUser, UnixUsers};
     use roniker::Secret;
@@ -206,6 +240,66 @@ mod tests {
         assert_eq!(config["mirror_config"], json!({ "mirror_regions": {} }));
         assert_eq!(config["audio_config"], Value::Null);
         assert_eq!(config["profile_config"], Value::Null);
+        assert!(config.get("pacman_config").is_none());
+    }
+
+    /// In the form archinstall parses, as in its examples/config-sample.json
+    #[test]
+    fn mirrors_and_downloads_reach_pacman() {
+        let config = config(&ArchLinux {
+            mirrorlist: Some(ArchLinuxMirrorlist {
+                mirrors: vec![
+                    "https://mirror.rackspace.com/archlinux/".to_string(),
+                    "https://example.com/archlinux".to_string(),
+                    "https://example.com/$arch/$repo".to_string(),
+                ],
+            }),
+            parallel_downloads: ArchLinuxParallelDownloads(9),
+            ..Default::default()
+        });
+        assert_eq!(
+            config["mirror_config"]["custom_servers"],
+            json!([
+                { "url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch" },
+                { "url": "https://example.com/archlinux/$repo/os/$arch" },
+                { "url": "https://example.com/$arch/$repo" },
+            ])
+        );
+        assert_eq!(config["pacman_config"], json!({ "parallel_downloads": 9 }));
+    }
+
+    #[test]
+    fn profiles_have_archinstalls_names() {
+        for (name, details, expected) in [
+            (
+                "kde",
+                &[][..],
+                json!({ "main": "Desktop", "details": ["KDE Plasma"] }),
+            ),
+            (
+                "Hyprland",
+                &["i3"],
+                json!({ "main": "Desktop", "details": ["Hyprland", "i3-wm"] }),
+            ),
+            (
+                "Desktop",
+                &["GNOME"],
+                json!({ "main": "Desktop", "details": ["GNOME"] }),
+            ),
+            (
+                "server",
+                &["sshd"],
+                json!({ "main": "Server", "details": ["sshd"] }),
+            ),
+            ("minimal", &[], json!({ "main": "Minimal", "details": [] })),
+        ] {
+            let options = ArchLinuxProfile {
+                name: name.to_string(),
+                details: details.iter().map(|d| d.to_string()).collect(),
+                ..Default::default()
+            };
+            assert_eq!(profile(&options), expected, "{name}");
+        }
     }
 
     #[test]

@@ -220,13 +220,14 @@ impl BuildImage for ArchLinux {
 // Supporting types
 // ---------------------------------------------------------------------------
 
-/// This provisioner configures the Archlinux mirror list.
+/// The mirrors pacman downloads from, during the install and in the image, ahead
+/// of those it would use anyway.
 #[derive(Clone, Serialize, Deserialize, Validate, Debug)]
 pub struct ArchLinuxMirrorlist {
+    /// URLs of mirrors (e.g. "https://mirror.rackspace.com/archlinux/"). One
+    /// that contains `$repo` is used as it is, for other directory layouts.
     pub mirrors: Vec<String>,
 }
-
-//https://archlinux.org/mirrorlist/?country=US&protocol=http&protocol=https&ip_version=4
 
 impl Default for ArchLinuxMirrorlist {
     fn default() -> Self {
@@ -243,12 +244,12 @@ impl Default for ArchLinuxMirrorlist {
 impl Prompt for ArchLinuxMirrorlist {}
 
 impl ArchLinuxMirrorlist {
-    pub fn format_mirrorlist(&self) -> String {
-        self.mirrors
-            .iter()
-            .map(|s| format!("Server = {}", s))
-            .collect::<Vec<String>>()
-            .join("\n")
+    /// The mirrors as pacman's `Server` setting has them.
+    fn servers(&self) -> impl Iterator<Item = String> {
+        self.mirrors.iter().map(|url| match url.contains("$repo") {
+            true => url.clone(),
+            false => format!("{}/$repo/os/$arch", url.trim_end_matches('/')),
+        })
     }
 }
 
@@ -304,14 +305,17 @@ impl Prompt for ArchLinuxAudio {}
 /// Desktop environment / window manager profile.
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault)]
 pub struct ArchLinuxProfile {
-    /// Profile name (e.g. "gnome", "kde", "sway", "i3", "xfce", "minimal", "server")
+    /// Profile name: "minimal", "server", "xorg", or a desktop (e.g. "gnome",
+    /// "kde", "sway", "i3", "xfce", or any other by archinstall's name for it)
     pub name: String,
-    /// Additional sub-profiles or variant details
+    /// What to install of the "server" profile (e.g. "sshd", "Docker"), or more
+    /// desktops
     #[serde(default)]
     pub details: Vec<String>,
-    /// Graphics driver to install (e.g. "All open-source", "Nvidia", "AMD / ATI")
+    /// Graphics driver to install (e.g. "All open-source",
+    /// "Intel (open-source)", "AMD / ATI (open-source)")
     pub gfx_driver: Option<String>,
-    /// Display manager / greeter (e.g. "sddm", "gdm", "lightdm")
+    /// Display manager / greeter (e.g. "sddm", "gdm", "lightdm-gtk-greeter")
     pub greeter: Option<String>,
 }
 
