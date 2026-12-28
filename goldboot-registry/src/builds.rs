@@ -750,6 +750,22 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_nixos_configuration_is_noticed_before_the_iso() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let manager = manager(data_dir.path());
+        write_context(
+            &manager,
+            "a",
+            "goldboot.ron",
+            r#"NixOs(name: "nixos", iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
+        );
+        let builds = manager.start("a".into(), BuildRequest::default()).unwrap();
+        wait_until_finished(&builds[0]);
+        let error = builds[0].status().error.unwrap();
+        assert!(error.contains("'configuration.nix'"), "{error}");
+    }
+
+    #[test]
     fn every_image_of_a_config_gets_a_build() {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());

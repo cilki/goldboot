@@ -177,23 +177,12 @@ fn validate_nixos(os: &NixOs) -> std::result::Result<(), ValidationError> {
 impl BuildImage for NixOs {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let has_post_steps = !self.post_steps.is_empty();
-        let iso = match &self.iso {
-            Some(iso) => iso.clone(),
-            None => latest_iso(self.arch.0)?,
-        };
-
-        // TODO enable serial instead of VNC
-        let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&iso)?
-            // Forward the host SSH port to the installed system's sshd so
-            // post-steps can connect after the VM reboots.
-            .forward_ssh(22);
-        let public_key = qemu_builder.ssh_public_key()?;
 
         // The config drive (/dev/vda) carries the configuration, the secrets,
         // and the goldboot public key used to reach the installed system over
-        // SSH.
-        let mut files = HashMap::from([("public_key".to_string(), public_key)]);
+        // SSH. What comes from the build context is read first, so that a
+        // missing file is noticed before the install media is downloaded.
+        let mut files = HashMap::new();
 
         // What puts the configuration in place, and what installs it
         let (configure, nixos_install) = match &self.flake {
@@ -253,6 +242,19 @@ impl BuildImage for NixOs {
                 shell_quote(&format!("/mnt{}", nix_secret.path.display()))
             ));
         }
+
+        let iso = match &self.iso {
+            Some(iso) => iso.clone(),
+            None => latest_iso(self.arch.0)?,
+        };
+
+        // TODO enable serial instead of VNC
+        let qemu_builder = QemuBuilder::new(worker, OsCategory::Linux)
+            .with_iso(&iso)?
+            // Forward the host SSH port to the installed system's sshd so
+            // post-steps can connect after the VM reboots.
+            .forward_ssh(22);
+        files.insert("public_key".to_string(), qemu_builder.ssh_public_key()?);
         let mut qemu = qemu_builder.drive_files(files)?.start()?;
 
         let mut install = vec![
@@ -336,19 +338,17 @@ impl ConfigurationPath {
     /// Read the configuration file from the context directory (pre-steps may
     /// have rendered or modified it there).
     fn load(&self, context_dir: &Path) -> Result<Vec<u8>> {
-        if self.0.starts_with("http") {
-            todo!()
-        }
-
-        Ok(std::fs::read(context_dir.join(&self.0))?)
+        std::fs::read(context_dir.join(&self.0)).with_context(|| {
+            format!(
+                "Failed to read the NixOS configuration '{}', which has to be in the build \
+                 context (its path is relative to the config)",
+                self.0.display()
+            )
+        })
     }
 }
 
-impl Prompt for ConfigurationPath {
-    fn prompt(&mut self, _: &mut dyn Prompter) -> Result<()> {
-        todo!()
-    }
-}
+impl Prompt for ConfigurationPath {}
 
 /// A flake in the build context and one of its NixOS configurations, as
 /// `<path>#<name>`.
