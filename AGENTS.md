@@ -264,6 +264,11 @@ in, so `react_os` writes a random hash to the account's `NTPwd` value in the
 SAM hive. When adding a release, deploy an image built with `users` and check
 that Administrator can't log on with a wrong password or none.
 
+ReactOS sometimes loses a write to the FAT while its setup copies files, and a
+file without its clusters keeps the installed system from starting (a blue
+screen in `ftfd.dll` when it's a font). `react_os` therefore runs `chkdsk`
+before the first restart and copies what it names again from the install media.
+
 ### Plan 9 and Haiku guests
 
 Neither has a goldboot-agent, so their builds type everything and wait for

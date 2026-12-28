@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::time::Duration;
 use strum::Display;
+use tracing::warn;
 use validator::{Validate, ValidationError};
 
 use crate::{
@@ -360,6 +361,72 @@ fn run_with(agent: &mut AgentConnection, command: &str, env: &[(&str, &str)]) ->
     }
 }
 
+/// Copy the files again that ReactOS damaged while the first stage of setup
+/// copied them. It sometimes loses what it writes to the FAT, which leaves a
+/// file without the start of its cluster chain: reading it fails from then on,
+/// and the installed system doesn't start when it's a file it needs.
+fn repair_files(agent: &mut AgentConnection) -> Result<()> {
+    for _ in 0..3 {
+        // Exits with 0 for some damage too
+        let (_, report) = agent.exec_direct("chkdsk C:", &[], true)?;
+        let report = String::from_utf8_lossy(&report);
+        let damaged = damaged_files(&report)?;
+        if damaged.is_empty() {
+            return Ok(());
+        }
+        warn!(
+            ?damaged,
+            "ReactOS damaged files as it installed them; copying them again"
+        );
+        let files = damaged
+            .iter()
+            .map(|path| {
+                media_file(path).with_context(|| {
+                    format!("ReactOS damaged {path} as it installed it, which can't be repaired; build again")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Empties the files, and saves the clusters they lost as new ones
+        agent.exec("chkdsk C: /F")?;
+        agent.exec(r"del C:\FSCK*.REC")?;
+        for file in files {
+            let (from, to) = (format!(r"X:\reactos\{file}"), format!(r"C:\ReactOS\{file}"));
+            agent.exec(&format!(r#"copy /y "{from}" "{to}""#))?;
+            // `copy` exits with 0 even when it fails
+            agent.run(&format!(r#"fc /b "{from}" "{to}""#))?;
+        }
+    }
+    bail!("ReactOS keeps damaging the files it installs; build again")
+}
+
+/// The files that `chkdsk` found something wrong with, as it names them (e.g.
+/// `/ReactOS/Fonts/ARIALI.TTF`), from what it printed.
+fn damaged_files(report: &str) -> Result<Vec<&str>> {
+    if !report.contains("Chkdsk complete") {
+        bail!("chkdsk didn't check the disk ReactOS was installed on: {report}");
+    }
+    let mut files: Vec<&str> = report
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.starts_with('/'))
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
+}
+
+/// The path of an installed file under the ReactOS directory, which is the
+/// same on the install media, unless setup made or chose the file itself.
+fn media_file(path: &str) -> Option<String> {
+    let path = path.to_lowercase();
+    let file = path.strip_prefix("/reactos/")?;
+    if file == "system32/hal.dll" || file.starts_with("system32/config/") {
+        return None;
+    }
+    Some(file.replace('/', r"\"))
+}
+
 /// Open the Run dialog of the desktop on the screen. The desktop takes keys
 /// some time after it shows up, and drops the ones before, so try until the
 /// dialog is there.
@@ -434,6 +501,7 @@ impl BuildImage for ReactOs {
             wait_text_ocr!("(?i)restarting your computer"),
         ])?;
 
+        repair_files(&mut agent)?;
         let existing = agent.download(SETUP_ANSWERS)?;
         let answers = self.setup_answers(&String::from_utf8_lossy(&existing))?;
         agent.upload(answers.as_bytes(), SETUP_ANSWERS)?;
@@ -504,6 +572,42 @@ mod tests {
         assert!(!answers.contains("MYCOMPUTERNAME"));
         assert!(!answers.replace("\r\n", "").contains('\n'));
         Ok(())
+    }
+
+    #[test]
+    fn finds_damaged_files_in_the_report_of_chkdsk() -> Result<()> {
+        let report = "\r\nThe type of file system is FAT32 for volume C:\\.\r\n\
+            Starting check/repair pass.\r\n\
+            /ReactOS/SYSTEM32/DRIVERS/KMIXER.SYS\r\n  Contains a free cluster (59246).\r\n\
+            Free cluster summary wrong (899156 vs. really 899174)\r\n\
+            Starting verification pass.\r\n\
+            /ReactOS/SYSTEM32/DRIVERS/KMIXER.SYS\r\n  Contains a free cluster (59246).\r\n\
+            Leaving filesystem unchanged.\r\nChkdsk complete for Volume C.\r\n";
+        assert_eq!(
+            damaged_files(report)?,
+            ["/ReactOS/SYSTEM32/DRIVERS/KMIXER.SYS"]
+        );
+        assert!(
+            damaged_files("0x41: Dirty bit is set.\r\nChkdsk complete for Volume C.\r\n")?
+                .is_empty()
+        );
+        assert!(damaged_files("The volume is in use.\r\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_files_copied_as_they_are_come_from_the_media() {
+        assert_eq!(
+            media_file("/ReactOS/SYSTEM32/DRIVERS/KMIXER.SYS").as_deref(),
+            Some(r"system32\drivers\kmixer.sys")
+        );
+        for path in [
+            "/ReactOS/SYSTEM32/HAL.DLL",
+            "/ReactOS/SYSTEM32/CONFIG/SYSTEM",
+            "/FREELDR.SYS",
+        ] {
+            assert_eq!(media_file(path), None, "{path}");
+        }
     }
 
     #[test]
