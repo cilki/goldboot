@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use console::style;
 use std::{
     collections::HashSet,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
@@ -151,7 +152,8 @@ fn git_ignored(dir: &Path) -> HashSet<PathBuf> {
 /// Pack a context directory into an uncompressed tar archive, skipping `.git`
 /// and what git ignores (build results, files kept out of the repository
 /// because they're secret). Symlinks are followed so the registry receives
-/// real files. `config` is the config file's path in the directory, and
+/// real files. What can't be sent as one (sockets, links to nothing) or has no
+/// end (links to a directory they're in) is left out. `config` is the config file's path in the directory, and
 /// `decrypted` the content archived in place of its own.
 fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut ignored = git_ignored(dir);
@@ -167,17 +169,32 @@ fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Resul
         Path::new(""),
         &ignored,
         decrypted.map(|content| (config, content)),
+        &mut Vec::new(),
     )?;
     Ok(archive.into_inner()?)
 }
 
+/// `parents` are the real paths of the directories `dir` was reached through.
 fn append_dir(
     archive: &mut tar::Builder<Vec<u8>>,
     dir: &Path,
     prefix: &Path,
     ignored: &HashSet<PathBuf>,
     replacement: Option<(&Path, &[u8])>,
+    parents: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let real = dir
+        .canonicalize()
+        .with_context(|| format!("resolve {}", dir.display()))?;
+    if parents.contains(&real) {
+        eprintln!(
+            "Leaving {} out of the build context: it's a link to a directory it's in",
+            dir.display()
+        );
+        return Ok(());
+    }
+    parents.push(real);
+
     for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         if entry.file_name() == ".git" {
@@ -187,9 +204,22 @@ fn append_dir(
         if ignored.contains(&name) {
             continue;
         }
-        // `is_dir` follows symlinks, so a symlinked directory is included
-        if entry.path().is_dir() {
-            append_dir(archive, &entry.path(), &name, ignored, replacement)?;
+        let path = entry.path();
+        // Follows symlinks, so what they lead to is included
+        let file_type = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.file_type(),
+            // Emacs keeps a link to nothing next to a file with unsaved changes
+            Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
+                eprintln!(
+                    "Leaving {} out of the build context: it's a link to nothing",
+                    path.display()
+                );
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("archive {}", path.display())),
+        };
+        if file_type.is_dir() {
+            append_dir(archive, &path, &name, ignored, replacement, parents)?;
         } else if let Some((_, content)) = replacement.filter(|(path, _)| *path == name) {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
@@ -197,13 +227,19 @@ fn append_dir(
             header.set_cksum();
             archive
                 .append_data(&mut header, &name, content)
-                .with_context(|| format!("archive {}", entry.path().display()))?;
-        } else {
+                .with_context(|| format!("archive {}", path.display()))?;
+        } else if file_type.is_file() {
             archive
-                .append_path_with_name(entry.path(), &name)
-                .with_context(|| format!("archive {}", entry.path().display()))?;
+                .append_path_with_name(&path, &name)
+                .with_context(|| format!("archive {}", path.display()))?;
+        } else {
+            eprintln!(
+                "Leaving {} out of the build context: it's not a regular file",
+                path.display()
+            );
         }
     }
+    parents.pop();
     Ok(())
 }
 
@@ -531,6 +567,31 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("outside the context directory"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_context_leaves_out_what_is_no_file() -> Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let src = tempfile::tempdir()?;
+        std::fs::write(src.path().join("goldboot.ron"), "config")?;
+        std::fs::create_dir_all(src.path().join("nested"))?;
+        std::fs::write(src.path().join("nested/file"), "kept")?;
+        let _listener = UnixListener::bind(src.path().join("agent.sock"))?;
+        symlink("me@host.1234:5678", src.path().join(".#goldboot.ron"))?;
+        symlink("..", src.path().join("nested/parent"))?;
+        // Not in itself, so it's sent twice
+        symlink("nested", src.path().join("again"))?;
+
+        let bytes = archive_context(src.path(), Path::new("goldboot.ron"), None)?;
+
+        let mut files = tar::Archive::new(bytes.as_slice())
+            .entries()?
+            .map(|entry| Ok(entry?.path()?.display().to_string()))
+            .collect::<Result<Vec<_>>>()?;
+        files.sort();
+        assert_eq!(files, ["again/file", "goldboot.ron", "nested/file"]);
         Ok(())
     }
 

@@ -416,6 +416,10 @@ The config is the `goldboot.ron` at the top of it, or any other file in it that
 goldboot build -f hosts/web/goldboot.ron
 ```
 
+Links are followed, so the registry gets the files they lead to. Links to
+nothing, links to a directory they're in, and sockets are left out, with a
+message that says so.
+
 Paths in a config are relative to the config, wherever it is.
 
 While a build runs, its log scrolls above a status line with its progress, time
