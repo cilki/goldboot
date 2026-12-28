@@ -2,7 +2,7 @@
 //! that builds reference as `registry:<name>:<tag>`.
 
 use super::{ApiError, blocking};
-use crate::isos::{IsoLibrary, PutError};
+use crate::isos::IsoLibrary;
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, Request},
@@ -73,14 +73,14 @@ pub async fn push(
     let library = library.0.clone();
     let entry = blocking(move || {
         let body = tokio_util::io::SyncIoBridge::new(body);
-        library.put(&r, body, params.replace).map_err(|e| match e {
-            PutError::Exists => ApiError::conflict(format!(
+        let stored = library.put(&r, body, params.replace).map_err(|e| {
+            warn!(error = ?e, iso = %r, "ISO upload failed");
+            ApiError::bad_request(format!("upload failed: {e:#}"))
+        })?;
+        stored.ok_or_else(|| {
+            ApiError::conflict(format!(
                 "the registry already has an ISO {r}; replace it explicitly or choose another tag"
-            )),
-            PutError::Failed(e) => {
-                warn!(error = ?e, iso = %r, "ISO upload failed");
-                ApiError::bad_request(format!("upload failed: {e:#}"))
-            }
+            ))
         })
     })
     .await?;

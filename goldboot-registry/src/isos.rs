@@ -9,13 +9,13 @@
 //! match the ones it was made for, so replacing an ISO by hand can't leave a
 //! stale hash behind.
 
-use crate::builder::sources::Checksum;
+use crate::builder::sources::{Checksum, copy_digest, digest};
 use crate::builds::unix_now;
 use crate::storage::{UPLOAD_PREFIX, list_tagged, remove_interrupted_uploads, remove_tagged};
 use anyhow::{Context, Result, bail};
 use goldboot::registry::protocol::{IsoEntry, IsoRef, validate_iso_segment};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::{
     fs,
     io::{Read, Write},
@@ -35,26 +35,6 @@ struct IsoRecord {
     /// Modification time of the ISO the hash was computed for (Unix
     /// nanoseconds)
     modified: u128,
-}
-
-/// Why an ISO couldn't be stored.
-#[derive(Debug)]
-pub enum PutError {
-    /// The library already has an ISO with that name and tag.
-    Exists,
-    Failed(anyhow::Error),
-}
-
-impl From<anyhow::Error> for PutError {
-    fn from(e: anyhow::Error) -> Self {
-        PutError::Failed(e)
-    }
-}
-
-impl From<std::io::Error> for PutError {
-    fn from(e: std::io::Error) -> Self {
-        PutError::Failed(e.into())
-    }
 }
 
 pub struct IsoLibrary {
@@ -117,40 +97,19 @@ impl IsoLibrary {
 
         if record.is_none() && hash {
             info!(iso = %r, "Computing SHA256 of ISO");
-            let sha256 = sha256_of(fs::File::open(&path)?)?;
-            let new = IsoRecord {
-                sha256,
-                timestamp: (modified / 1_000_000_000) as u64,
-                size: metadata.len(),
-                modified,
-            };
-            write_record(&path, &new)?;
-            record = Some(new);
+            let sha256 = digest::<Sha256>(&mut fs::File::open(&path)?)?;
+            record = Some(save_record(&path, &metadata, sha256, seconds(modified))?);
         }
-
-        Ok(Some(IsoEntry {
-            name: r.name.clone(),
-            tag: r.tag.clone(),
-            size: metadata.len(),
-            sha256: record.as_ref().map(|r| r.sha256.clone()),
-            timestamp: record
-                .map(|r| r.timestamp)
-                .unwrap_or((modified / 1_000_000_000) as u64),
-        }))
+        Ok(Some(iso_entry(r, &metadata, record)))
     }
 
     /// Store an ISO by streaming `body` to disk, hashing it on the way.
     /// Unless `replace` is set, an existing ISO with the same name and tag
-    /// is left alone and [`PutError::Exists`] returned.
-    pub fn put(
-        &self,
-        r: &IsoRef,
-        mut body: impl Read,
-        replace: bool,
-    ) -> Result<IsoEntry, PutError> {
+    /// is left alone and nothing returned.
+    pub fn put(&self, r: &IsoRef, mut body: impl Read, replace: bool) -> Result<Option<IsoEntry>> {
         let path = self.path(r)?;
         if !replace && path.exists() {
-            return Err(PutError::Exists);
+            return Ok(None);
         }
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent)?;
@@ -159,47 +118,24 @@ impl IsoLibrary {
             .prefix(UPLOAD_PREFIX)
             .suffix(".partial")
             .tempfile_in(parent)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            let n = body.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            tmp.write_all(&buf[..n])?;
-        }
+        let sha256 = copy_digest::<Sha256>(&mut body, &mut tmp)?;
         tmp.as_file().sync_all()?;
 
-        let file = if replace {
+        let persisted = if replace {
             tmp.persist(&path)
-                .map_err(|e| PutError::Failed(e.error.into()))?
         } else {
-            // Another upload of the same ISO may have finished first
-            tmp.persist_noclobber(&path).map_err(|e| {
-                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                    PutError::Exists
-                } else {
-                    PutError::Failed(e.error.into())
-                }
-            })?
+            tmp.persist_noclobber(&path)
         };
-        let metadata = file.metadata()?;
-        let record = IsoRecord {
-            sha256: hex::encode(hasher.finalize()),
-            timestamp: unix_now(),
-            size: metadata.len(),
-            modified: modified_nanos(&metadata),
+        let metadata = match persisted {
+            Ok(file) => file.metadata()?,
+            // Another upload of the same ISO finished first
+            Err(e) if !replace && e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.error.into()),
         };
-        write_record(&path, &record)?;
-
-        Ok(IsoEntry {
-            name: r.name.clone(),
-            tag: r.tag.clone(),
-            size: record.size,
-            sha256: Some(record.sha256),
-            timestamp: record.timestamp,
-        })
+        let record = save_record(&path, &metadata, sha256, unix_now())?;
+        Ok(Some(iso_entry(r, &metadata, Some(record))))
     }
 
     /// Delete an ISO. Returns false if there was no such ISO.
@@ -255,35 +191,52 @@ fn modified_nanos(metadata: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn sha256_of(mut reader: impl Read) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+fn seconds(nanos: u128) -> u64 {
+    (nanos / 1_000_000_000) as u64
+}
+
+/// Describe an ISO. One without a record is as old as its file.
+fn iso_entry(r: &IsoRef, metadata: &fs::Metadata, record: Option<IsoRecord>) -> IsoEntry {
+    let (sha256, timestamp) = match record {
+        Some(record) => (Some(record.sha256), record.timestamp),
+        None => (None, seconds(modified_nanos(metadata))),
+    };
+    IsoEntry {
+        name: r.name.clone(),
+        tag: r.tag.clone(),
+        size: metadata.len(),
+        sha256,
+        timestamp,
     }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Atomically write the record of the ISO at `iso_path`.
-fn write_record(iso_path: &Path, record: &IsoRecord) -> Result<()> {
-    let parent = iso_path.parent().unwrap();
+fn save_record(
+    iso_path: &Path,
+    metadata: &fs::Metadata,
+    sha256: String,
+    timestamp: u64,
+) -> Result<IsoRecord> {
+    let record = IsoRecord {
+        sha256,
+        timestamp,
+        size: metadata.len(),
+        modified: modified_nanos(metadata),
+    };
     let mut tmp = tempfile::Builder::new()
         .prefix(UPLOAD_PREFIX)
         .suffix(".json")
-        .tempfile_in(parent)?;
-    tmp.write_all(&serde_json::to_vec(record)?)?;
+        .tempfile_in(iso_path.parent().unwrap())?;
+    tmp.write_all(&serde_json::to_vec(&record)?)?;
     tmp.persist(IsoLibrary::record_path(iso_path))
         .map_err(|e| e.error)?;
-    Ok(())
+    Ok(record)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
     use tempfile::tempdir;
 
     fn iso(name: &str, tag: &str) -> IsoRef {
@@ -323,7 +276,8 @@ mod tests {
         let library = IsoLibrary::new(dir.path()).unwrap();
         let r = iso("win", "11");
 
-        let entry = library.put(&r, b"install media".as_slice(), false).unwrap();
+        let put = |media: &[u8], replace| library.put(&r, media, replace).unwrap();
+        let entry = put(b"install media", false).unwrap();
         assert_eq!(entry.size, 13);
         assert_eq!(entry.sha256, Some(sha256_hex(b"install media")));
         assert_eq!(
@@ -335,11 +289,8 @@ mod tests {
         assert_eq!(library.entry(&r, false).unwrap(), Some(entry));
 
         // Tags aren't replaced unless asked
-        assert!(matches!(
-            library.put(&r, b"other".as_slice(), false),
-            Err(PutError::Exists)
-        ));
-        let replaced = library.put(&r, b"other".as_slice(), true).unwrap();
+        assert_eq!(put(b"other", false), None);
+        let replaced = put(b"other", true).unwrap();
         assert_eq!(replaced.sha256, Some(sha256_hex(b"other")));
         assert_eq!(library.list().unwrap(), vec![replaced]);
 

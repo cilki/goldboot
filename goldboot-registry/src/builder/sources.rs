@@ -29,25 +29,39 @@ pub fn http_get(url: &str) -> Result<reqwest::blocking::Response> {
     Ok(response)
 }
 
-/// Adapts any [`sha2::Digest`] implementor to [`std::io::Write`] so a file
-/// can be hashed with [`std::io::copy`]. sha2 0.11 dropped the `Write` impl.
-struct DigestWriter<D: sha2::Digest>(D);
+/// Hashes what is written through it to `writer`.
+struct DigestWriter<D, W> {
+    hasher: D,
+    writer: W,
+}
 
-impl<D: sha2::Digest> Write for DigestWriter<D> {
+impl<D: sha2::Digest, W: Write> Write for DigestWriter<D, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
+        let n = self.writer.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.writer.flush()
     }
 }
 
+/// Copy everything `reader` returns to `writer`, and return its hex digest.
+pub(crate) fn copy_digest<D: sha2::Digest>(
+    reader: &mut dyn Read,
+    writer: impl Write,
+) -> std::io::Result<String> {
+    let mut writer = DigestWriter {
+        hasher: D::new(),
+        writer,
+    };
+    std::io::copy(reader, &mut writer)?;
+    Ok(hex::encode(writer.hasher.finalize()))
+}
+
 /// The hex digest of everything `reader` returns.
-fn digest<D: sha2::Digest>(reader: &mut dyn Read) -> std::io::Result<String> {
-    let mut hasher = DigestWriter(D::new());
-    std::io::copy(reader, &mut hasher)?;
-    Ok(hex::encode(hasher.0.finalize()))
+pub(crate) fn digest<D: sha2::Digest>(reader: &mut dyn Read) -> std::io::Result<String> {
+    copy_digest::<D>(reader, std::io::sink())
 }
 
 /// The checksum of install media as configs have it: `<algorithm>:<hex digest>`.
