@@ -35,7 +35,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the progress of a write is redrawn
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
-/// How long the bootloader menu waits before booting the selection
+/// How long the bootloader menu waits before booting an OS that's on a disk
 #[cfg(feature = "uki")]
 const BOOT_COUNTDOWN: Duration = Duration::from_secs(10);
 
@@ -598,11 +598,21 @@ impl Controller {
         #[cfg(not(feature = "uki"))]
         let page = Page::Images;
 
+        #[cfg(feature = "uki")]
+        let default_target = crate::boot_scan::default_target(&state.boot_targets);
+        #[cfg(feature = "uki")]
+        let selections = default_target
+            .map(|i| (Page::BootTargets, Row::Target(i)))
+            .into_iter()
+            .collect();
+        #[cfg(not(feature = "uki"))]
+        let selections = HashMap::new();
+
         Self {
             app: app.as_weak(),
             models,
             #[cfg(feature = "uki")]
-            countdown: (page == Page::BootTargets).then(|| Instant::now() + BOOT_COUNTDOWN),
+            countdown: default_target.map(|_| Instant::now() + BOOT_COUNTDOWN),
             page,
             state,
             is_root: crate::sudo::is_root(),
@@ -619,7 +629,7 @@ impl Controller {
             hidden: Vec::new(),
             refreshing: false,
             last_refresh: None,
-            selections: HashMap::new(),
+            selections,
             #[cfg(feature = "uki")]
             last_addresses: None,
             error: None,

@@ -11,6 +11,11 @@
 //! [`chain_load`]). Either way the machine reboots into it once without the
 //! permanent boot order changing.
 //!
+//! Left alone, the menu boots the first target that's on an attached disk
+//! ([`default_target`]). Firmware often lists the network or its own shell
+//! before that, and neither gets an unattended machine anywhere: goldboot
+//! would be back as soon as they gave up.
+//!
 //! goldboot itself is left out: the entry this boot came from
 //! (`BootCurrent`), any entry pointing at the image systemd-stub says it
 //! loaded, and goldboot's own ESP in the scan. That ESP is identified by the
@@ -108,6 +113,22 @@ impl BootTarget {
             }
         )
     }
+
+    /// Whether it boots from a partition of an attached disk.
+    fn on_disk(&self) -> bool {
+        match self {
+            BootTarget::Entry {
+                option, available, ..
+            } => *available && option.partition.is_some(),
+            BootTarget::Loader(_) => true,
+        }
+    }
+}
+
+/// The index of the target to boot when nobody chooses one. There's none if
+/// nothing in the menu is known to be on a disk.
+pub fn default_target(targets: &[BootTarget]) -> Option<usize> {
+    targets.iter().position(BootTarget::on_disk)
 }
 
 /// A bootloader found on some ESP that goldboot can chain-load.
@@ -944,6 +965,38 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A freshly deployed multiboot disk: the firmware only knows the disk
+    /// itself, which goldboot was booted from, and what isn't on a disk.
+    #[test]
+    fn default_target_is_on_a_disk() {
+        let (own, disk, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let entry = |id, bytes: Vec<u8>| (id, LoadOption::parse(&bytes).unwrap());
+        let default = |extra: Vec<(u16, LoadOption)>, loaders| {
+            let mut entries = vec![
+                entry(1, network_option(ACTIVE, "UEFI Misc Device")),
+                entry(2, network_option(ACTIVE, "UEFI PXEv4")),
+                entry(
+                    3,
+                    disk_option(ACTIVE, "old", gone, "\\EFI\\old\\grubx64.efi"),
+                ),
+            ];
+            entries.extend(extra);
+            let partitions = HashSet::from([own, disk]);
+            let menu = build_menu(entries, Some(1), &OwnImage::default(), &partitions, loaders);
+            default_target(&menu).map(|i| menu[i].label())
+        };
+        let loaders = || vec![loader(disk, "alpine", "grubx64.efi")];
+
+        assert_eq!(default(vec![], loaders()).as_deref(), Some("alpine (vda2)"));
+        // The firmware's own entry for an OS comes before what the scan found
+        let debian = disk_option(ACTIVE, "debian", disk, "\\EFI\\debian\\shimx64.efi");
+        assert_eq!(
+            default(vec![entry(4, debian)], loaders()).as_deref(),
+            Some("debian")
+        );
+        assert_eq!(default(vec![], vec![]), None);
     }
 
     #[test]
