@@ -108,7 +108,8 @@ a secret alone doesn't discard checkpoints.
    (`prepare_agent()` attaches its drive, `qemu.start_agent()` starts it from a
    root shell, `qemu.agent()` connects) or, once an installed system runs its
    own SSH server, over SSH (`forward_ssh(22)`, `qemu.ssh(user)`). The agent's
-   drive goes on virtio for Linux and FreeBSD, and USB 3 for Windows; for a guest without
+   drive goes on virtio for Linux and FreeBSD, USB 3 for Windows, and a
+   floppy disk for ReactOS; for a guest without
    drivers for those, pick another `DriveBus` with `prepare_agent_on(bus)`
    (`UsbEhci` for USB 2, or `Ide` on x86, which keeps the drive with the
    element's build state because QEMU can't make IDE disks read-only). To wait for
@@ -136,7 +137,8 @@ a secret alone doesn't discard checkpoints.
 The disk is on virtio, or on NVMe for an OS without virtio drivers
 (`DiskBus::for_os` in `builder/qemu.rs`, which test VMs go by too). NixOS is one
 of those: its initrd only has the drivers of its configuration and a default
-set, which includes NVMe but not virtio.
+set, which includes NVMe but not virtio. ReactOS has drivers for neither, so
+its disk is on IDE.
 
 Build VMs boot UEFI firmware from the host (see "Firmware" below) and keep
 their EFI variables between reboots, but a deployed image starts out on
@@ -144,6 +146,11 @@ hardware with empty NVRAM. Install the bootloader to the removable-media path
 (`EFI/BOOT/BOOTX64.EFI`), and never hardcode boot entry numbers: when the VM
 must boot something specific next, create the entry and set `BootNext` to it
 (see `alpine_linux`).
+
+An OS that only boots from a BIOS (ReactOS) is named in `ovmf::needs_bios`.
+Its build VMs and test VMs get QEMU's BIOS in place of UEFI firmware, its
+images only boot on machines with a BIOS or a CSM, and it can't be an element
+of a multiboot image.
 
 ### Developing `build()` against a live VM
 
@@ -242,6 +249,44 @@ installed.
 `HKCU` values go to the default user's hive (`C:\Users\Default\NTUSER.DAT`),
 because no user has a profile at build time.
 
+### ReactOS guests
+
+`OsCategory::ReactOs` VMs have the hardware of the Windows XP era: a BIOS, an
+IDE disk, and an e1000 NIC. ReactOS only gives a hard disk a drive letter when
+it has a partition table, so the agent's drive is a floppy disk (`A:`) with
+only the agent for the VM's platform and `goldboot-agent.cmd`. Commands sent
+through the agent run directly rather than from a batch file.
+
+`net user` only sets a password when it creates an account: for one that
+exists, it says the command succeeded and changes nothing. The built-in
+Administrator starts out with the hash of no password, which lets any password
+in, so `react_os` writes a random hash to the account's `NTPwd` value in the
+SAM hive. When adding a release, deploy an image built with `users` and check
+that Administrator can't log on with a wrong password or none.
+
+### Plan 9 and Haiku guests
+
+Neither has a goldboot-agent, so their builds type everything and wait for
+what the guest writes to the serial port.
+
+`plan9` (9front) gets the kernel's console on the serial port by pressing a
+key while the boot loader starts, which makes it ask for settings, and giving
+it `console=0`. The installer's questions and a shell are then on the serial
+port, as long as the install media starts without a window system
+(`vgasize=text`). The installer writes the settings it was started with to the
+image's `plan9.ini`, which the build replaces. An image must start on a disk
+whose name the build can't know (`sdF0` on virtio, `sdE0` on AHCI, `sdN0` on
+NVMe): hjfs is the one file system that does, with a `plan9.ini` that has no
+`bootargs`. cwfs records the names of its disks, and gefs only mounts with
+boot arguments, which name the disk.
+
+`haiku` installs from the live system of the install media, where the build
+opens a terminal through the Deskbar's menu and runs `install.sh`, fetched
+from the build's HTTP server (`builder/http.rs`). Haiku doesn't find a virtio
+disk, so its disk is on NVMe, and it has no command to partition one or to
+have the kernel read a partition table again: the script writes a GPT with
+Python, restarts the live system, and installs on its second run.
+
 ## Block layout
 
 When the library already has an image of the same name, a build lays out the new
@@ -285,11 +330,14 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   (`goldboot-registry/src/isos.rs`), next to a `<tag>.iso.json` with the
   SHA256. ISOs copied there by hand are hashed the first time it's needed.
 - `QemuBuilder::with_iso` resolves `registry:` URLs through the library; other
-  URLs go through the download cache (`builder/sources.rs`).
+  URLs go through the download cache (`builder/sources.rs`). Media compressed
+  with gzip or bzip2, or in a zip archive by itself, is decompressed into the
+  download cache.
 - `QemuBuilder::with_disk_image` does the same for install media that's a raw
-  disk image (e.g. `steam_os`), which it attaches as a USB drive. Media
-  compressed with bzip2 is decompressed into the download cache. What the VM
+  disk image (e.g. `steam_os`), which it attaches as a USB drive. What the VM
   writes to the drive isn't kept, so these builds can't use checkpoints.
+- Ask mirrors for anything (checksum lists included) with `sources::http_get`,
+  which says who's asking: some refuse requests without a `User-Agent`.
 
 ## Updating for a new upstream OS release
 
@@ -316,6 +364,14 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
 
 ## Open investigations
 
+- `haiku` hasn't been through a whole build yet. Its first run was tried in a
+  VM (the partition table is valid, and Haiku finds both partitions after the
+  restart), and so were the steps that open a terminal. Nothing after that
+  was: check that `install.sh` gets through its second run, that a deployed
+  image boots with empty NVRAM, and that the system comes up with its
+  packages set up and the hostname of the config.
+- `plan9` pins the checksum of an ISO downloaded over HTTP, because 9front
+  publishes none to compare it with. Compare it with another mirror's.
 - `windows_11`: resuming from the `install` checkpoint fails. The VM is
   restored, but SSH never answers ("No SSH connection to
   Administrator@localhost:<port> after 600s ... Session(-9)"), so builds need

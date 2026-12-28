@@ -12,15 +12,19 @@ use validator::Validate;
 pub mod alma_linux;
 pub mod alpine_linux;
 pub mod arch_linux;
+pub mod centos_stream;
 pub mod debian;
 pub mod fedora;
 pub mod free_bsd;
+pub mod haiku;
 pub mod kali;
 pub mod rocky_linux;
 pub mod tiny_core;
 // pub mod goldboot;
 pub mod nix;
+pub mod plan9;
 pub mod pop_os;
+pub mod react_os;
 pub mod steam_os;
 pub mod ubuntu;
 pub mod void_linux;
@@ -223,12 +227,16 @@ mod tests {
             "AlmaLinux",
             "AlpineLinux",
             "ArchLinux",
+            "CentosStream",
             "Debian",
             "Fedora",
             "FreeBsd",
+            "Haiku",
             "Kali",
             "NixOs",
+            "Plan9",
             "PopOs",
+            "ReactOs",
             "RockyLinux",
             "SteamOs",
             "TinyCore",

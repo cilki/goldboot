@@ -1,4 +1,7 @@
-use crate::builder::prompt::{Prompt, Prompter};
+use crate::builder::{
+    prompt::{Prompt, Prompter},
+    sources::http_get,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -26,9 +29,7 @@ impl Iso {
     /// Like [`Self::newest`], for a directory whose checksums are in a file of
     /// another name.
     pub fn newest_in(directory: &str, sums_file: &str, prefix: &str, suffix: &str) -> Result<Self> {
-        let sums = reqwest::blocking::get(format!("{directory}/{sums_file}"))?
-            .error_for_status()?
-            .text()?;
+        let sums = http_get(&format!("{directory}/{sums_file}"))?.text()?;
         let (hash, filename) = find_newest(&sums, prefix, suffix)
             .with_context(|| format!("No {prefix}*{suffix} listed in {directory}/{sums_file}"))?;
         info!(filename, "Using the latest point release");

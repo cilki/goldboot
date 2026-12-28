@@ -192,8 +192,17 @@ impl Builder {
 
         self.accel = qemu::select_accel(arch, options.config.no_accel)?;
 
-        let firmware = ovmf::resolve(arch, &options.config.firmware)?;
-        info!(code = %firmware.code.display(), "Using UEFI firmware");
+        // An OS that boots from the BIOS can't be part of a multiboot image,
+        // so the first element's firmware is that of all of them
+        let firmware =
+            ovmf::resolve_for(self.elements[0].0.os_name(), arch, &options.config.firmware)?;
+        match &firmware {
+            Some(firmware) => info!(code = %firmware.code.display(), "Using UEFI firmware"),
+            None => info!("Using the BIOS"),
+        }
+        let vars_template = firmware
+            .as_ref()
+            .and_then(|firmware| firmware.vars_template.as_ref());
 
         // Each element builds into its own working qcow2, which its VM
         // attaches as the primary drive.
@@ -278,7 +287,7 @@ impl Builder {
 
             // Split firmware keeps the element's EFI variables in a store of
             // its own, checkpointed along with its disk
-            if let Some(template) = &firmware.vars_template
+            if let Some(template) = vars_template
                 && !state.vars.exists()
             {
                 qemu::create_qcow2(template, &state.vars)?;
@@ -288,7 +297,7 @@ impl Builder {
             // must have the snapshot for QEMU to load it.
             let mut checkpoints: Vec<String> = qcow.snapshots.into_iter().map(|s| s.name).collect();
             if let Some(last) = checkpoints.last()
-                && firmware.vars_template.is_some()
+                && vars_template.is_some()
                 && !Qcow3::open(&state.vars).is_ok_and(|vars| vars.snapshot_by_name(last).is_some())
             {
                 checkpoints.clear();
@@ -418,7 +427,8 @@ impl Builder {
 struct ElementVm {
     state: ElementState,
 
-    firmware: Firmware,
+    /// UEFI firmware, or none for an OS that boots from the BIOS
+    firmware: Option<Firmware>,
 
     /// How the working qcow2 is attached
     disk_bus: DiskBus,

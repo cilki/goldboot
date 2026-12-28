@@ -402,7 +402,13 @@ impl VmManager {
                 "encrypted images are not yet supported by the registry",
             ));
         }
-        let firmware = ovmf::resolve(image.primary_header.arch, &self.config.firmware)?;
+        let os = image
+            .primary_header
+            .elements
+            .first()
+            .map(|element| element.os())
+            .unwrap_or_default();
+        let firmware = ovmf::resolve_for(&os, image.primary_header.arch, &self.config.firmware)?;
 
         let vm = Arc::new(TestVm::new(
             BuildManager::new_id(),
@@ -425,12 +431,14 @@ impl VmManager {
     }
 
     /// The body of a VM's thread.
-    fn run(&self, vm: Arc<TestVm>, image_path: PathBuf, firmware: Firmware) {
+    fn run(&self, vm: Arc<TestVm>, image_path: PathBuf, firmware: Option<Firmware>) {
         let image = format!("{}:{}", vm.name, vm.tag);
         info!(vm = %vm.id, image = %image, "Starting test VM");
 
         let dir = self.run_dir.join(&vm.id);
-        let result = catch_panic("the VM", || self.boot(&vm, &image_path, &firmware, &dir));
+        let result = catch_panic("the VM", || {
+            self.boot(&vm, &image_path, firmware.as_ref(), &dir)
+        });
 
         // Everything the guest wrote goes with the overlay
         if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -448,7 +456,13 @@ impl VmManager {
         self.prune_disks();
     }
 
-    fn boot(&self, vm: &TestVm, image_path: &Path, firmware: &Firmware, dir: &Path) -> Result<()> {
+    fn boot(
+        &self,
+        vm: &TestVm,
+        image_path: &Path,
+        firmware: Option<&Firmware>,
+        dir: &Path,
+    ) -> Result<()> {
         let image = ImageHandle::open(image_path)?;
         let arch = image.primary_header.arch;
 
@@ -473,7 +487,7 @@ impl VmManager {
         create_overlay(&base.path, &overlay)?;
 
         // A fresh variable store, like the empty NVRAM of new hardware
-        let vars_path = match &firmware.vars_template {
+        let vars_path = match firmware.and_then(|firmware| firmware.vars_template.as_ref()) {
             Some(template) => {
                 let path = dir.join("vars.qcow2");
                 qemu::create_qcow2(template, &path)?;

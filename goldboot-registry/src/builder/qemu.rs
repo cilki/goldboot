@@ -41,6 +41,9 @@ pub enum OsCategory {
     Darwin,
     FreeBsd,
     Linux,
+    /// Runs Windows programs (goldboot-agent's included) on the hardware of
+    /// the Windows XP era
+    ReactOs,
     Windows,
 }
 
@@ -51,6 +54,7 @@ impl OsCategory {
             OsCategory::Darwin => "apple",
             OsCategory::FreeBsd => "freebsd",
             OsCategory::Linux => "linux",
+            OsCategory::ReactOs => "reactos",
             OsCategory::Windows => "windows",
         }
         .to_string()
@@ -63,6 +67,8 @@ impl OsCategory {
     pub fn from_os_name(os: &str) -> Self {
         if os.starts_with("Windows") {
             OsCategory::Windows
+        } else if os.starts_with("ReactOs") {
+            OsCategory::ReactOs
         } else if os.starts_with("FreeBsd") {
             OsCategory::FreeBsd
         } else {
@@ -110,6 +116,10 @@ pub enum DriveBus {
     /// Only x86 VMs have an IDE controller, and QEMU can't make an IDE hard
     /// disk read-only.
     Ide,
+    /// A floppy disk, for x86 guests that only give a hard disk a drive
+    /// letter when it has a partition table, which the agent's drive doesn't
+    /// (e.g. ReactOS). It only has room for the agent of the VM's platform.
+    Floppy,
 }
 
 impl DriveBus {
@@ -118,6 +128,7 @@ impl DriveBus {
         match os {
             // Windows has no virtio drivers out of the box
             OsCategory::Windows => DriveBus::UsbXhci,
+            OsCategory::ReactOs => DriveBus::Floppy,
             OsCategory::Darwin | OsCategory::FreeBsd | OsCategory::Linux => DriveBus::Virtio,
         }
     }
@@ -128,6 +139,8 @@ impl DriveBus {
 pub enum DiskBus {
     Virtio,
     Nvme,
+    /// For an OS with drivers for neither. Only x86 VMs have the controller.
+    Ide,
 }
 
 impl DiskBus {
@@ -137,10 +150,13 @@ impl DiskBus {
         match OsCategory::from_os_name(os) {
             // No virtio drivers out of the box, but NVMe ones
             OsCategory::Windows => DiskBus::Nvme,
+            OsCategory::ReactOs => DiskBus::Ide,
             // The initrd only has the drivers its configuration asks for and
             // a default set, which has NVMe but not virtio. A configuration
             // written for real hardware would never find a virtio disk.
             _ if os == "NixOs" => DiskBus::Nvme,
+            // Doesn't find a virtio disk
+            _ if os == "Haiku" => DiskBus::Nvme,
             _ => DiskBus::Virtio,
         }
     }
@@ -307,7 +323,7 @@ pub trait GuestConnection {
             }
             // Windows has no quick way to zero free space (cipher /w makes
             // three passes), so leave it be
-            OsCategory::Windows => {}
+            OsCategory::ReactOs | OsCategory::Windows => {}
         };
         Ok(())
     }
@@ -647,7 +663,8 @@ pub struct Hardware<'a> {
     pub arch: ImageArch,
     pub accel: Accel,
     pub os_category: OsCategory,
-    pub firmware: &'a Firmware,
+    /// UEFI firmware, or none for the BIOS of the machine
+    pub firmware: Option<&'a Firmware>,
     /// The VM's own UEFI variable store, for split firmware
     pub vars_path: Option<&'a Path>,
     /// The qcow2 the VM boots from and writes to
@@ -675,6 +692,7 @@ impl QemuArgs {
                 "none,id=disk0",
                 Some(String::from("nvme,drive=disk0,serial=goldboot")),
             ),
+            DiskBus::Ide => ("ide", None),
         };
         // The zeros that wipe free space (and the guest's discards) leave
         // clusters unallocated or marked as zeros rather than writing them, so
@@ -687,11 +705,11 @@ impl QemuArgs {
         // Split firmware goes in flash next to the VM's own variable store;
         // a combined image is loaded with -bios, which keeps variables in
         // memory only.
-        let bios = match hardware.vars_path {
-            Some(vars_path) => {
+        let bios = match (hardware.firmware, hardware.vars_path) {
+            (Some(firmware), Some(vars_path)) => {
                 drive.push(format!(
                     "if=pflash,unit=0,format=raw,readonly=on,file={}",
-                    hardware.firmware.code.display()
+                    firmware.code.display()
                 ));
                 drive.push(format!(
                     "if=pflash,unit=1,format=qcow2,file={}",
@@ -699,7 +717,8 @@ impl QemuArgs {
                 ));
                 None
             }
-            None => Some(hardware.firmware.code.display().to_string()),
+            (Some(firmware), None) => Some(firmware.code.display().to_string()),
+            (None, _) => None,
         };
 
         let (machine, cpu, vga, device) = match hardware.arch {
@@ -735,6 +754,8 @@ impl QemuArgs {
         // Windows has no virtio drivers out of the box
         let nic = match hardware.os_category {
             OsCategory::Windows => "e1000e,netdev=user.0",
+            // Nor for the newer of Intel's cards
+            OsCategory::ReactOs => "e1000,netdev=user.0",
             _ => "virtio-net,netdev=user.0",
         };
 
@@ -827,8 +848,20 @@ impl QemuArgs {
                     .push(format!("usb-storage,bus={usb},drive={id},removable=on"));
             }
             DriveBus::Ide => bail!("QEMU can't attach an IDE hard disk read-only"),
+            DriveBus::Floppy => self.attach_floppy(path, true),
         }
         Ok(())
+    }
+
+    /// Put a raw image in the floppy drive.
+    pub fn attach_floppy(&mut self, path: &Path, read_only: bool) {
+        // TODO dynamic f0
+        self.device.push("floppy,drive=f0".to_string());
+        self.blockdev.push(format!(
+            "driver=file,node-name=f0,filename={},read-only={}",
+            path.display(),
+            if read_only { "on" } else { "off" }
+        ));
     }
 
     /// Attach a raw disk image as a USB drive the VM can write to, without
@@ -946,11 +979,11 @@ impl QemuBuilder {
             arch,
             accel: worker.accel,
             os_category,
-            firmware: &vm.firmware,
+            firmware: vm.firmware.as_ref(),
             vars_path: vm
                 .firmware
-                .vars_template
-                .is_some()
+                .as_ref()
+                .is_some_and(|firmware| firmware.vars_template.is_some())
                 .then_some(vm.state.vars.as_path()),
             disk: &vm.state.qcow,
             disk_bus: vm.disk_bus,
@@ -1000,16 +1033,19 @@ impl QemuBuilder {
         }
     }
 
-    /// Attach an ISO from the registry's library or the download cache.
+    /// Attach an ISO from the registry's library or the download cache. One
+    /// that's compressed (e.g. 9front's) or in a zip archive (e.g. ReactOS')
+    /// is decompressed first.
     pub fn with_iso(mut self, iso: &Iso) -> Result<Self> {
         let path = self.resolve_media(iso)?;
-        self.args.attach_cdrom(self.arch, &path);
+        let path = self.source_cache()?.decompress(Path::new(&path))?;
+        self.args.attach_cdrom(self.arch, &path.to_string_lossy());
 
         Ok(self)
     }
 
     /// Attach install media that's a raw disk image, possibly compressed with
-    /// bzip2, as a USB drive. The VM can write to it, but what it writes is
+    /// bzip2 or gzip, as a USB drive. The VM can write to it, but what it writes is
     /// lost when it stops, so builds that use it can't have checkpoints.
     pub fn with_disk_image(mut self, media: &Iso) -> Result<Self> {
         if let Some(checkpoint) = &self.args.loadvm {
@@ -1122,28 +1158,27 @@ impl QemuBuilder {
         self.fat_image(files, size + size / 8 + 1024 * 1024, options)
     }
 
-    /// Create a temporary FAT filesystem with the given contents and append it
-    /// to the invocation.
-    pub fn floppy_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+    /// Format a floppy disk holding the given files.
+    fn floppy_image(&self, files: HashMap<String, Vec<u8>>) -> Result<PathBuf> {
         const FLOPPY_SIZE: u64 = 1474560;
 
         if files.values().map(|c| c.len() as u64).sum::<u64>() > FLOPPY_SIZE {
             bail!("Too large for floppy drive");
         }
-        let fs_path = self.fat_image(
+        self.fat_image(
             files,
             FLOPPY_SIZE,
             fatfs::FormatVolumeOptions::new()
                 .fat_type(fatfs::FatType::Fat12)
                 .sectors_per_track(18),
-        )?;
+        )
+    }
 
-        // TODO dynamic f0
-        self.args.device.push("floppy,drive=f0".to_string());
-        self.args.blockdev.push(format!(
-            "driver=file,node-name=f0,filename={}",
-            fs_path.display()
-        ));
+    /// Create a temporary FAT filesystem with the given contents and append it
+    /// to the invocation.
+    pub fn floppy_files(mut self, files: HashMap<String, Vec<u8>>) -> Result<Self> {
+        let fs_path = self.floppy_image(files)?;
+        self.args.attach_floppy(&fs_path, false);
         Ok(self)
     }
 
@@ -1178,7 +1213,7 @@ impl QemuBuilder {
     /// the registry was built without the agent for this VM.
     ///
     /// On Linux, [`QemuProcess::start_agent`] starts the agent from a shell.
-    /// On Windows, the drive's `goldboot-agent.cmd` opens the firewall,
+    /// On Windows and ReactOS, the drive's `goldboot-agent.cmd` opens the firewall,
     /// starts the agent, and writes [`WINDOWS_AGENT_READY`] to the serial
     /// console; run it with [`WINDOWS_START_AGENT`] (e.g. as a
     /// `FirstLogonCommands` entry).
@@ -1207,6 +1242,11 @@ impl QemuBuilder {
                     }
                 }
                 self.args.attach_ide(self.arch, &self.agent_drive)?;
+            }
+            DriveBus::Floppy => {
+                let files = crate::builder::agent::files(self.os_category, self.arch)?;
+                let path = self.floppy_image(files)?;
+                self.args.attach_read_only(&path, bus)?;
             }
             _ => {
                 let path = self.temp.join("agent.img");
@@ -1392,7 +1432,7 @@ mod tests {
             arch: ImageArch::Amd64,
             accel: Accel::Tcg,
             os_category: OsCategory::from_os_name(os),
-            firmware: &firmware,
+            firmware: (!crate::builder::ovmf::needs_bios(os)).then_some(&firmware),
             vars_path: None,
             disk: Path::new("/disk.qcow2"),
             disk_bus: DiskBus::for_os(os),
@@ -1429,10 +1469,10 @@ mod tests {
             arch,
             accel: Accel::Tcg,
             os_category: OsCategory::Linux,
-            firmware: &Firmware {
+            firmware: Some(&Firmware {
                 code: PathBuf::from("/fw/OVMF.fd"),
                 vars_template: None,
-            },
+            }),
             vars_path: None,
             disk: Path::new("/disk.qcow2"),
             disk_bus: DiskBus::Virtio,
@@ -1539,6 +1579,38 @@ mod tests {
             DriveBus::default_for(OsCategory::Windows),
             DriveBus::UsbXhci
         );
+        assert_eq!(DriveBus::default_for(OsCategory::ReactOs), DriveBus::Floppy);
+    }
+
+    #[test]
+    fn floppy_is_read_only() -> Result<()> {
+        let mut args = qemu_args(ImageArch::I386);
+        args.attach_read_only(Path::new("/a.img"), DriveBus::Floppy)?;
+        let args: Vec<String> = args.into();
+        assert_eq!(flag(&args, "-device")[1..], ["floppy,drive=f0"]);
+        assert_eq!(
+            flag(&args, "-blockdev"),
+            ["driver=file,node-name=f0,filename=/a.img,read-only=on"]
+        );
+        Ok(())
+    }
+
+    /// Hardware of its time, and the BIOS of the machine in place of UEFI
+    /// firmware.
+    #[test]
+    fn reactos_gets_a_bios_an_ide_disk_and_an_older_nic() {
+        let reactos = args("ReactOs", VmResources::default_for(OsCategory::ReactOs));
+        assert!(flag(&reactos, "-bios").is_empty());
+        assert!(flag(&reactos, "-drive")[0].contains("/disk.qcow2,if=ide,"));
+        assert!(
+            !flag(&reactos, "-drive")
+                .iter()
+                .any(|d| d.contains("pflash"))
+        );
+        assert_eq!(flag(&reactos, "-device"), ["e1000,netdev=user.0"]);
+
+        let linux = args("AlpineLinux", VmResources::default_for(OsCategory::Linux));
+        assert_eq!(flag(&linux, "-bios"), ["/fw/OVMF.fd"]);
     }
 
     #[test]

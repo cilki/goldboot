@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use std::{
+    collections::HashMap,
     io::{BufReader, BufWriter, Read, Write},
     net::TcpStream,
     time::Duration,
@@ -32,7 +33,7 @@ pub fn binary_name(os: OsCategory, arch: ImageArch) -> String {
         OsCategory::Darwin => format!("agent-darwin-{arch}"),
         OsCategory::FreeBsd => format!("agent-freebsd-{arch}"),
         OsCategory::Linux => format!("agent-linux-{arch}"),
-        OsCategory::Windows => format!("agent-windows-{arch}.exe"),
+        OsCategory::ReactOs | OsCategory::Windows => format!("agent-windows-{arch}.exe"),
     }
 }
 
@@ -50,6 +51,28 @@ pub fn image(os: OsCategory, arch: ImageArch) -> Result<Vec<u8>> {
     let mut image = Vec::new();
     flate2::read::GzDecoder::new(AGENT_IMAGE_GZ).read_to_end(&mut image)?;
     Ok(image)
+}
+
+/// What starts the agent on Windows, on the agent's drive.
+const WINDOWS_LAUNCHER: &str = "goldboot-agent.cmd";
+
+/// The agent for the given platform alone, with what starts it, by file name:
+/// for a drive without room for every platform's.
+pub fn files(os: OsCategory, arch: ImageArch) -> Result<HashMap<String, Vec<u8>>> {
+    let image = image(os, arch)?;
+    let fs = fatfs::FileSystem::new(std::io::Cursor::new(image), fatfs::FsOptions::new())?;
+    let read = |name: &str| -> Result<Vec<u8>> {
+        let mut content = Vec::new();
+        fs.root_dir().open_file(name)?.read_to_end(&mut content)?;
+        Ok(content)
+    };
+
+    let binary = binary_name(os, arch);
+    let mut files = HashMap::from([(binary.clone(), read(&binary)?)]);
+    if matches!(os, OsCategory::ReactOs | OsCategory::Windows) {
+        files.insert(WINDOWS_LAUNCHER.to_string(), read(WINDOWS_LAUNCHER)?);
+    }
+    Ok(files)
 }
 
 /// Writes one request.
@@ -287,6 +310,28 @@ mod tests {
             binary_name(OsCategory::Windows, ImageArch::Arm64),
             "agent-windows-arm64.exe"
         );
+        assert_eq!(
+            binary_name(OsCategory::ReactOs, ImageArch::I386),
+            "agent-windows-i386.exe"
+        );
+    }
+
+    #[test]
+    fn one_platform_fits_on_a_floppy() -> Result<()> {
+        let files = files(OsCategory::ReactOs, ImageArch::I386)?;
+        let mut names: Vec<&str> = files.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["agent-windows-i386.exe", WINDOWS_LAUNCHER]);
+        assert!(files["agent-windows-i386.exe"].starts_with(b"MZ"));
+        assert!(files.values().map(Vec::len).sum::<usize>() < 1_000_000);
+
+        let files = files_of(OsCategory::Linux, ImageArch::Amd64)?;
+        assert_eq!(files, ["agent-linux-amd64"]);
+        Ok(())
+    }
+
+    fn files_of(os: OsCategory, arch: ImageArch) -> Result<Vec<String>> {
+        Ok(files(os, arch)?.into_keys().collect())
     }
 
     #[test]
@@ -298,7 +343,7 @@ mod tests {
 
         let mut start = String::new();
         fs.root_dir()
-            .open_file("goldboot-agent.cmd")?
+            .open_file(WINDOWS_LAUNCHER)?
             .read_to_string(&mut start)?;
         assert!(start.contains("\r\n"));
         assert!(start.contains(&format!("localport={}", super::super::qemu::AGENT_PORT)));

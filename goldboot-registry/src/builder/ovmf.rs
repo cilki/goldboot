@@ -77,6 +77,27 @@ pub fn resolve(arch: ImageArch, overrides: &[(ImageArch, Firmware)]) -> Result<F
     Ok(firmware)
 }
 
+/// Whether an OS, by its name as recorded in an image's element headers
+/// (e.g. `ReactOs`), only boots from a BIOS. Its VMs get QEMU's own (SeaBIOS)
+/// in place of UEFI firmware, and its images only boot on machines that have
+/// one or emulate one (a "CSM").
+pub fn needs_bios(os: &str) -> bool {
+    os == "ReactOs"
+}
+
+/// The firmware for VMs of the given OS: none for one that boots from the
+/// BIOS, or else what [`resolve`] finds.
+pub fn resolve_for(
+    os: &str,
+    arch: ImageArch,
+    overrides: &[(ImageArch, Firmware)],
+) -> Result<Option<Firmware>> {
+    if needs_bios(os) {
+        return Ok(None);
+    }
+    resolve(arch, overrides).map(Some)
+}
+
 /// QEMU's name for the architecture (as used in firmware descriptors and
 /// `qemu-system-*` binaries).
 pub fn qemu_arch(arch: ImageArch) -> Result<&'static str> {
@@ -321,6 +342,23 @@ mod tests {
         assert_eq!(find_in(&dirs, ImageArch::Amd64).unwrap().unwrap().code, x86);
         assert_eq!(find_in(&dirs, ImageArch::Arm64).unwrap().unwrap().code, arm);
         assert_eq!(find_in(&dirs, ImageArch::I386).unwrap(), None);
+    }
+
+    #[test]
+    fn an_os_that_boots_from_the_bios_needs_no_firmware() {
+        // There's no UEFI firmware at these paths to find
+        let overrides = [(
+            ImageArch::I386,
+            Firmware {
+                code: "/nonexistent/code.fd".into(),
+                vars_template: None,
+            },
+        )];
+        assert_eq!(
+            resolve_for("ReactOs", ImageArch::I386, &overrides).unwrap(),
+            None
+        );
+        assert!(resolve_for("Windows11", ImageArch::I386, &overrides).is_err());
     }
 
     #[test]

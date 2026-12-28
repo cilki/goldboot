@@ -1,15 +1,32 @@
 use crate::builder::session::BuildSession;
 use anyhow::{Context, Result, bail};
 use bzip2::bufread::MultiBzDecoder;
+use flate2::bufread::{DeflateDecoder, MultiGzDecoder};
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha512};
 use std::{
     fs::File,
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tracing::{debug, info};
+
+/// Some mirrors (e.g. CentOS') refuse requests that don't say what sent them.
+const USER_AGENT: &str = concat!("goldboot-registry/", env!("CARGO_PKG_VERSION"));
+
+/// Request a file from a mirror, failing unless it answers with the file.
+pub fn http_get(url: &str) -> Result<reqwest::blocking::Response> {
+    let response = reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()?
+        .get(url)
+        .send()?;
+    if !response.status().is_success() {
+        bail!("Failed to download {url}: {}", response.status());
+    }
+    Ok(response)
+}
 
 /// Adapts any [`sha2::Digest`] implementor to [`std::io::Write`] so a file
 /// can be hashed with [`std::io::copy`]. sha2 0.11 dropped the `Write` impl.
@@ -78,6 +95,53 @@ impl<R: Read> Read for Abortable<'_, R> {
             .check_aborted()
             .map_err(std::io::Error::other)?;
         self.reader.read(buf)
+    }
+}
+
+/// How install media is compressed.
+enum Compression {
+    Bzip2,
+    Gzip,
+    Zip,
+}
+
+/// The contents of the first file in a zip archive, for install media that's
+/// published as an archive of one file (e.g. ReactOS'). Its checksum, at the
+/// end of the archive, isn't checked: the archive's own was.
+fn first_zip_entry<'a>(archive: &'a mut impl BufRead) -> Result<Box<dyn Read + 'a>> {
+    // The local file header: 30 bytes, then the file's name and extra field
+    let mut header = [0u8; 30];
+    archive.read_exact(&mut header)?;
+    let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+    let size = |at: usize| {
+        u64::from(u32::from_le_bytes([
+            header[at],
+            header[at + 1],
+            header[at + 2],
+            header[at + 3],
+        ]))
+    };
+    if &header[..4] != b"PK\x03\x04" {
+        bail!("Not a zip archive");
+    }
+    if field(6) & 1 != 0 {
+        bail!("The zip archive is encrypted");
+    }
+    std::io::copy(
+        &mut archive
+            .by_ref()
+            .take(u64::from(field(26)) + u64::from(field(28))),
+        &mut std::io::sink(),
+    )?;
+    match field(8) {
+        // The stream says where it ends
+        8 => Ok(Box::new(DeflateDecoder::new(archive))),
+        // Stored: only as long as the header says, which it doesn't for a
+        // file bigger than 4 GiB or one whose size is written after it
+        0 if field(6) & 8 == 0 && size(18) != u64::from(u32::MAX) => {
+            Ok(Box::new(archive.take(size(18))))
+        }
+        method => bail!("Unsupported compression in the zip archive (method {method})"),
     }
 }
 
@@ -151,10 +215,7 @@ impl SourceCache {
             }
 
             // Try to download it
-            let rs = reqwest::blocking::get(&url)?;
-            if !rs.status().is_success() {
-                bail!("Failed to download {url}: {}", rs.status());
-            }
+            let rs = http_get(&url)?;
 
             // Into a file of its own until it's complete and verified, so an
             // interrupted download (or another build downloading the same
@@ -173,14 +234,18 @@ impl SourceCache {
         Ok(path.to_string_lossy().to_string())
     }
 
-    /// The raw contents of a file compressed with bzip2, decompressed into the
-    /// cache the first time. Any other file is returned as it is.
+    /// The raw contents of a file compressed with bzip2 or gzip, or the first
+    /// file of a zip archive, decompressed into the cache the first time. Any
+    /// other file is returned as it is.
     pub fn decompress(&self, path: &Path) -> Result<PathBuf> {
         let mut magic = Vec::new();
-        File::open(path)?.take(3).read_to_end(&mut magic)?;
-        if magic != b"BZh" {
-            return Ok(path.to_path_buf());
-        }
+        File::open(path)?.take(4).read_to_end(&mut magic)?;
+        let compression = match magic.as_slice() {
+            [b'B', b'Z', b'h', _] => Compression::Bzip2,
+            [0x1f, 0x8b, 0x08, _] => Compression::Gzip,
+            b"PK\x03\x04" => Compression::Zip,
+            _ => return Ok(path.to_path_buf()),
+        };
 
         let id = hex::encode(
             Sha1::new()
@@ -200,10 +265,12 @@ impl SourceCache {
 
         info!(path = %path.display(), "Decompressing install media");
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        let bytes = std::io::copy(
-            &mut MultiBzDecoder::new(BufReader::new(self.abortable(File::open(path)?))),
-            &mut file,
-        )?;
+        let mut compressed = BufReader::new(self.abortable(File::open(path)?));
+        let bytes = match compression {
+            Compression::Bzip2 => std::io::copy(&mut MultiBzDecoder::new(compressed), &mut file)?,
+            Compression::Gzip => std::io::copy(&mut MultiGzDecoder::new(compressed), &mut file)?,
+            Compression::Zip => std::io::copy(&mut first_zip_entry(&mut compressed)?, &mut file)?,
+        };
         info!(bytes, "Decompressed install media");
         Self::persist(file, &raw)?;
         Ok(raw)
@@ -228,7 +295,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_bzip2_files_are_decompressed() -> Result<()> {
+    fn only_compressed_files_are_decompressed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = SourceCache::open(dir.path().join("sources"), BuildSession::new(false))?;
 
@@ -249,6 +316,40 @@ mod tests {
         let decompressed = cache.decompress(&compressed)?;
         assert_eq!(std::fs::read(&decompressed)?, b"a disk\0\0");
         assert_eq!(cache.decompress(&compressed)?, decompressed);
+
+        let compressed = dir.path().join("disk.iso.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"an iso")?;
+        std::fs::write(&compressed, encoder.finish()?)?;
+        let decompressed = cache.decompress(&compressed)?;
+        assert_eq!(std::fs::read(&decompressed)?, b"an iso");
+
+        // A zip archive: a local file header, the name, then the file
+        // (deflated or stored), and here a second file that's ignored
+        for (method, data) in [
+            (8u16, {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(b"zipped iso")?;
+                encoder.finish()?
+            }),
+            (0, b"zipped iso".to_vec()),
+        ] {
+            let mut archive = b"PK\x03\x04\x14\0\0\0".to_vec();
+            archive.extend(method.to_le_bytes());
+            archive.extend([0; 8]);
+            archive.extend((data.len() as u32).to_le_bytes());
+            archive.extend(10u32.to_le_bytes());
+            archive.extend(5u16.to_le_bytes());
+            archive.extend(0u16.to_le_bytes());
+            archive.extend(b"a.iso");
+            archive.extend(&data);
+            archive.extend(b"PK\x03\x04 another file");
+            let compressed = dir.path().join(format!("disk-{method}.zip"));
+            std::fs::write(&compressed, archive)?;
+            let decompressed = cache.decompress(&compressed)?;
+            assert_eq!(std::fs::read(&decompressed)?, b"zipped iso");
+        }
         Ok(())
     }
 
