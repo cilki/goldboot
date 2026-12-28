@@ -80,10 +80,11 @@ pub struct Debian {
 
 /// The netinst ISO of the default edition and architecture.
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso".parse().unwrap(),
-        checksum: Some("sha256:3770c7a54890f7574a68a8b402e553806a81d6bccfb379554caad3a9a857931e".to_string()),
-    }
+    Iso::with_sha256(
+        "https://cdimage.debian.org/cdimage/release/current/amd64/iso-cd/debian-13.8.0-amd64-netinst.iso",
+        "3770c7a54890f7574a68a8b402e553806a81d6bccfb379554caad3a9a857931e",
+    )
+    .unwrap()
 }
 
 /// Where the packages come from

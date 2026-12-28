@@ -78,14 +78,11 @@ pub struct Ubuntu {
 
 /// The live server ISO of the default release and architecture.
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://releases.ubuntu.com/resolute/ubuntu-26.04.1-live-server-amd64.iso"
-            .parse()
-            .unwrap(),
-        checksum: Some(
-            "sha256:cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927".to_string(),
-        ),
-    }
+    Iso::with_sha256(
+        "https://releases.ubuntu.com/resolute/ubuntu-26.04.1-live-server-amd64.iso",
+        "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927",
+    )
+    .unwrap()
 }
 
 /// What the installer writes to the serial console once it's done, right

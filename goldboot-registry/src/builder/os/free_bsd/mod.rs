@@ -124,13 +124,12 @@ impl FreeBsd {
                 "a7f360c8dbd4727a8d3213ac85f6eb9b51ee4ed2577a2c31aaebbcae3d921d56",
             ),
         };
-        Ok(Iso {
-            url: format!(
+        Iso::with_sha256(
+            &format!(
                 "https://download.freebsd.org/releases/{directory}/ISO-IMAGES/{version}/FreeBSD-{version}-RELEASE-{arch}-disc1.iso"
-            )
-            .parse()?,
-            checksum: Some(format!("sha256:{sha256}")),
-        })
+            ),
+            sha256,
+        )
     }
 }
 

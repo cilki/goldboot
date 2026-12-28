@@ -15,6 +15,7 @@ use crate::{
             unix_users::UnixUsers,
         },
         qemu::{OsCategory, QemuBuilder},
+        sources::http_get,
     },
     enter, key, wait, wait_text_ocr,
 };
@@ -81,14 +82,11 @@ pub struct PopOs {
 
 /// The latest ISO of the default release and edition.
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://iso.pop-os.org/24.04/amd64/generic/29/pop-os_24.04_amd64_generic_29.iso"
-            .parse()
-            .unwrap(),
-        checksum: Some(
-            "sha256:49567ae95aedbfc0fd238893447df9b2dde3bc6eb7f28653257785a4a067d0b7".to_string(),
-        ),
-    }
+    Iso::with_sha256(
+        "https://iso.pop-os.org/24.04/amd64/generic/29/pop-os_24.04_amd64_generic_29.iso",
+        "49567ae95aedbfc0fd238893447df9b2dde3bc6eb7f28653257785a4a067d0b7",
+    )
+    .unwrap()
 }
 
 impl PopOs {
@@ -122,17 +120,11 @@ fn fetch_pop_os_iso(release: PopOsRelease, edition: PopOsEdition) -> Result<Iso>
         (_, PopOsEdition::Generic) => "generic",
         (_, PopOsEdition::Nvidia) => "nvidia",
     };
-    let build: PopOsBuild = serde_json::from_reader(
-        reqwest::blocking::get(format!(
-            "https://api.pop-os.org/builds/{version}/{channel}?arch=amd64"
-        ))?
-        .error_for_status()?,
-    )?;
+    let build: PopOsBuild = serde_json::from_reader(http_get(&format!(
+        "https://api.pop-os.org/builds/{version}/{channel}?arch=amd64"
+    ))?)?;
     info!(url = build.url, "Using the latest Pop!_OS ISO");
-    Ok(Iso {
-        url: build.url.parse()?,
-        checksum: Some(format!("sha256:{}", build.sha_sum)),
-    })
+    Iso::with_sha256(&build.url, &build.sha_sum)
 }
 
 impl BuildImage for PopOs {

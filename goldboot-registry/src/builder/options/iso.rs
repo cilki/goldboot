@@ -20,6 +20,23 @@ pub struct Iso {
 }
 
 impl Iso {
+    /// The ISO at a URL, with its SHA256 in hex.
+    pub fn with_sha256(url: &str, sha256: &str) -> Result<Self> {
+        Ok(Iso {
+            url: url.parse()?,
+            checksum: Some(format!("sha256:{sha256}")),
+        })
+    }
+
+    /// The ISO at a URL, with the SHA256 that the checksum file at `sums_url`
+    /// has for it.
+    pub fn listed_in(url: &str, sums_url: &str) -> Result<Self> {
+        let sums = http_get(sums_url)?.text()?;
+        let hash = find_hash(&sums, url.rsplit('/').next().unwrap_or(url))
+            .with_context(|| format!("No checksum of {url} in {sums_url}"))?;
+        Self::with_sha256(url, hash)
+    }
+
     /// The ISO of the newest version listed in the `SHA256SUMS` of a directory
     /// on a mirror, out of those named `<prefix><version><suffix>`.
     pub fn newest(directory: &str, prefix: &str, suffix: &str) -> Result<Self> {
@@ -33,30 +50,38 @@ impl Iso {
         let (hash, filename) = find_newest(&sums, prefix, suffix)
             .with_context(|| format!("No {prefix}*{suffix} listed in {directory}/{sums_file}"))?;
         info!(filename, "Using the latest point release");
-        Ok(Iso {
-            url: format!("{directory}/{filename}").parse()?,
-            checksum: Some(format!("sha256:{hash}")),
-        })
+        Self::with_sha256(&format!("{directory}/{filename}"), hash)
     }
 }
 
+/// The hash and name of each file in a `SHA256SUMS`, whose lines are either
+/// `<hash>  <name>` or `SHA256 (<name>) = <hash>`.
+fn parse_sums(sums: &str) -> impl Iterator<Item = (&str, &str)> {
+    sums.lines()
+        .filter_map(|line| match line.strip_prefix("SHA256 (") {
+            Some(line) => {
+                let (filename, hash) = line.split_once(") = ")?;
+                Some((hash.trim(), filename))
+            }
+            None => {
+                let (hash, filename) = line.split_once(char::is_whitespace)?;
+                Some((hash, filename.trim_start_matches([' ', '*'])))
+            }
+        })
+        .filter(|(hash, _)| hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The hash of a file in a `SHA256SUMS`.
+fn find_hash<'a>(sums: &'a str, filename: &str) -> Option<&'a str> {
+    parse_sums(sums).find_map(|(hash, name)| (name == filename).then_some(hash))
+}
+
 /// The hash and name of the newest `<prefix><version><suffix>` in a
-/// `SHA256SUMS`, whose lines are either `<hash>  <name>` or
-/// `SHA256 (<name>) = <hash>`. Files with something other than a version there, like Debian's
+/// `SHA256SUMS`. Files with something other than a version there, like Debian's
 /// variants (`debian-edu-13.8.0-...`), don't count.
 fn find_newest<'a>(sums: &'a str, prefix: &str, suffix: &str) -> Option<(&'a str, &'a str)> {
-    sums.lines()
-        .filter_map(|line| {
-            let (hash, filename) = match line.strip_prefix("SHA256 (") {
-                Some(line) => {
-                    let (filename, hash) = line.split_once(") = ")?;
-                    (hash.trim(), filename)
-                }
-                None => {
-                    let (hash, filename) = line.split_once(char::is_whitespace)?;
-                    (hash, filename.trim_start_matches([' ', '*']))
-                }
-            };
+    parse_sums(sums)
+        .filter_map(|(hash, filename)| {
             let version = filename.strip_prefix(prefix)?.strip_suffix(suffix)?;
             let version: Vec<u32> = version
                 .split('.')
@@ -154,5 +179,10 @@ SHA256 (Rocky-9.9-x86_64-boot.torrent) = 8b5da662e5f5663eef8a277caa5e513546800a2
                 "Rocky-9.9-x86_64-boot.iso"
             ))
         );
+        assert_eq!(
+            find_hash(sums, "Rocky-9.9-20261112.0-x86_64-boot.iso"),
+            Some("ee3bc77985bb695b6701ce5ad7346f6e749f09b81790858bd115636e7b8368ef")
+        );
+        assert_eq!(find_hash(sums, "Rocky-9.9-aarch64-boot.iso"), None);
     }
 }

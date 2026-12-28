@@ -19,6 +19,7 @@ use crate::{
             partition_layout::PartitionLayout,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        sources::http_get,
         steps::{PostStep, PreStep},
     },
     enter, screenshot, wait, wait_text_ocr, wait_text_serial,
@@ -47,8 +48,7 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
 
     // A release's channel exists while it's still in beta, so ask which one
     // is stable rather than taking the newest
-    let status: serde_json::Value =
-        serde_json::from_reader(reqwest::blocking::get(CHANNEL_STATUS_URL)?.error_for_status()?)?;
+    let status: serde_json::Value = serde_json::from_reader(http_get(CHANNEL_STATUS_URL)?)?;
     let channel = status["data"]["result"]
         .as_array()
         .into_iter()
@@ -71,20 +71,8 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
         .url()
         .to_string();
 
-    let sums = reqwest::blocking::get(format!("{url}.sha256"))?
-        .error_for_status()?
-        .text()?;
-    let hash = sums
-        .split_whitespace()
-        .next()
-        .filter(|hash| hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-        .with_context(|| format!("Invalid checksum file for {url}"))?;
-
     info!(channel, url, "Using the latest NixOS release");
-    Ok(Iso {
-        url: url.parse()?,
-        checksum: Some(format!("sha256:{hash}")),
-    })
+    Iso::listed_in(&url, &format!("{url}.sha256"))
 }
 
 /// NixOS is a free and open source Linux distribution based on the Nix package

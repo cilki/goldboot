@@ -17,6 +17,7 @@ use crate::{
         },
         netboot,
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        sources::http_get,
         ssh::SshConnection,
     },
     enter, screenshot, wait_text_ocr, wait_text_serial,
@@ -86,10 +87,11 @@ pub struct AlpineLinux {
 
 /// The ISO of the default edition and release.
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-standard-3.23.3-x86_64.iso".parse().unwrap(),
-        checksum: Some("sha256:966d6bf4d4c79958d43abde84a3e5bbeb4f8c757c164a49d3ec8432be6d36f16".to_string()),
-    }
+    Iso::with_sha256(
+        "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-standard-3.23.3-x86_64.iso",
+        "966d6bf4d4c79958d43abde84a3e5bbeb4f8c757c164a49d3ec8432be6d36f16",
+    )
+    .unwrap()
 }
 
 impl AlpineLinux {
@@ -140,17 +142,12 @@ fn fetch_alpine_iso(
     };
     let directory = format!("https://dl-cdn.alpinelinux.org/alpine/{branch}/releases/{arch}");
 
-    let releases = reqwest::blocking::get(format!("{directory}/latest-releases.yaml"))?
-        .error_for_status()?
-        .text()?;
+    let releases = http_get(&format!("{directory}/latest-releases.yaml"))?.text()?;
     let Some((file, sha256)) = find_release_file(&releases, flavor) else {
         bail!("No {flavor} ISO listed in {directory}/latest-releases.yaml");
     };
     tracing::info!(file, "Using the latest Alpine point release");
-    Ok(Iso {
-        url: format!("{directory}/{file}").parse()?,
-        checksum: Some(format!("sha256:{sha256}")),
-    })
+    Iso::with_sha256(&format!("{directory}/{file}"), sha256)
 }
 
 /// The file name and SHA256 of a flavor's ISO in `latest-releases.yaml`: a

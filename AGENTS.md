@@ -338,6 +338,9 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   writes to the drive isn't kept, so these builds can't use checkpoints.
 - Ask mirrors for anything (checksum lists included) with `sources::http_get`,
   which says who's asking: some refuse requests without a `User-Agent`.
+- `Iso::with_sha256` makes an ISO of a URL and a hash. For one whose hash has to
+  be looked up, `Iso::listed_in` takes a known URL and `Iso::newest` finds the
+  newest version in a directory; both read the mirror's checksum file.
 
 ## Updating for a new upstream OS release
 

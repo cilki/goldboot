@@ -68,14 +68,11 @@ impl Haiku {
                 "bb7743474fd175aea511be1799764ba054465285bbdf54c4722ca61d1fb4f5c9",
             ),
         };
-        Iso {
-            url: format!(
-                "https://mirrors.rit.edu/haiku/{release}/haiku-{release}-x86_64-anyboot.iso"
-            )
-            .parse()
-            .expect("the release's URL is valid"),
-            checksum: Some(format!("sha256:{sha256}")),
-        }
+        Iso::with_sha256(
+            &format!("https://mirrors.rit.edu/haiku/{release}/haiku-{release}-x86_64-anyboot.iso"),
+            sha256,
+        )
+        .expect("the release's URL is valid")
     }
 }
 

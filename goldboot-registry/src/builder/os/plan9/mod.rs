@@ -207,12 +207,11 @@ impl Plan9 {
                 "59ba79f1304f02c1aae573b337fa2569fc78027ce8e4c2056c4117e971025b91",
             ),
         };
-        Iso {
-            url: format!("http://9front.org/iso/9front-{release}.amd64.iso.gz")
-                .parse()
-                .expect("the release's URL is valid"),
-            checksum: Some(format!("sha256:{sha256}")),
-        }
+        Iso::with_sha256(
+            &format!("http://9front.org/iso/9front-{release}.amd64.iso.gz"),
+            sha256,
+        )
+        .expect("the release's URL is valid")
     }
 
     /// The installed system's `plan9.ini`, as a command for the shell of the

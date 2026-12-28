@@ -66,14 +66,11 @@ pub struct TinyCore {
 
 /// The ISO of the default release.
 fn default_iso() -> Iso {
-    Iso {
-        url: "http://www.tinycorelinux.net/17.x/x86_64/release/TinyCorePure64-17.1.iso"
-            .parse()
-            .unwrap(),
-        checksum: Some(
-            "sha256:5efd0a01e7014e4986738ea4e73348e3f5a71848079dbdad1c9b95c1ac3a3114".to_string(),
-        ),
-    }
+    Iso::with_sha256(
+        "http://www.tinycorelinux.net/17.x/x86_64/release/TinyCorePure64-17.1.iso",
+        "5efd0a01e7014e4986738ea4e73348e3f5a71848079dbdad1c9b95c1ac3a3114",
+    )
+    .unwrap()
 }
 
 impl TinyCore {

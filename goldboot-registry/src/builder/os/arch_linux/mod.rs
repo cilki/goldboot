@@ -39,15 +39,12 @@ fn json_merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
 }
 
 fn default_iso() -> Iso {
-    Iso {
+    Iso::with_sha256(
         // The archive keeps every release, unlike the mirrors' rotating latest/
-        url: "https://archive.archlinux.org/iso/2026.12.01/archlinux-2026.12.01-x86_64.iso"
-            .parse()
-            .unwrap(),
-        checksum: Some(
-            "sha256:f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468".to_string(),
-        ),
-    }
+        "https://archive.archlinux.org/iso/2026.12.01/archlinux-2026.12.01-x86_64.iso",
+        "f8afaefe7db7f33017f6b510526f565867b4482977c68e8b2d3b6471f274f468",
+    )
+    .unwrap()
 }
 
 /// Arch Linux is an independently developed x86-64 general-purpose Linux distribution

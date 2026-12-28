@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -21,7 +21,6 @@ use crate::builder::{
         unix_users::UnixUsers,
         vm::{Cpus, Memory},
     },
-    sources::http_get,
 };
 
 use super::{BuildImage, BuildOutput};
@@ -96,15 +95,6 @@ fn validate_kickstart_values(os: &CentosStream) -> std::result::Result<(), Valid
     validate_values(os.packages.as_ref(), &os.timezone, &os.locale)
 }
 
-/// The hash of a file in a `SHA256SUM` with lines like
-/// `SHA256 (<name>) = <hash>`.
-fn sha256_of<'a>(sums: &'a str, filename: &str) -> Option<&'a str> {
-    sums.lines().find_map(|line| {
-        let (name, hash) = line.strip_prefix("SHA256 (")?.split_once(") = ")?;
-        (name == filename).then_some(hash.trim())
-    })
-}
-
 impl CentosStream {
     /// The install media: the configured ISO, or else the release's latest.
     /// The mirror replaces it every few days, so its checksum is looked up.
@@ -118,18 +108,10 @@ impl CentosStream {
             arch => bail!("goldboot can't build CentOS Stream for {arch}"),
         };
         let release = self.release;
-        let filename = format!("CentOS-Stream-{release}-latest-{arch}-boot.iso");
         let url = format!(
-            "https://mirror.stream.centos.org/{release}-stream/BaseOS/{arch}/iso/{filename}"
+            "https://mirror.stream.centos.org/{release}-stream/BaseOS/{arch}/iso/CentOS-Stream-{release}-latest-{arch}-boot.iso"
         );
-        // The mirror refuses requests without a User-Agent
-        let sums = http_get(&format!("{url}.SHA256SUM"))?.text()?;
-        let hash = sha256_of(&sums, &filename)
-            .with_context(|| format!("No {filename} listed in {url}.SHA256SUM"))?;
-        Ok(Iso {
-            url: url.parse()?,
-            checksum: Some(format!("sha256:{hash}")),
-        })
+        Iso::listed_in(&url, &format!("{url}.SHA256SUM"))
     }
 
     /// Where the packages come from. Updates are in the same repositories.
@@ -203,21 +185,5 @@ mod tests {
                 assert!(kickstart.contains(repository), "{kickstart}");
             }
         }
-    }
-
-    #[test]
-    fn checksum_is_read_from_the_mirror() {
-        let sums = "\
-# CentOS-Stream-10-latest-x86_64-boot.iso: 989523968 bytes
-SHA256 (CentOS-Stream-10-latest-x86_64-boot.iso) = 311620accec40721b3e3d57f2feec2d7c782c8581d13091db2f946c6d9438c26
-";
-        assert_eq!(
-            sha256_of(sums, "CentOS-Stream-10-latest-x86_64-boot.iso"),
-            Some("311620accec40721b3e3d57f2feec2d7c782c8581d13091db2f946c6d9438c26")
-        );
-        assert_eq!(
-            sha256_of(sums, "CentOS-Stream-10-latest-aarch64-boot.iso"),
-            None
-        );
     }
 }

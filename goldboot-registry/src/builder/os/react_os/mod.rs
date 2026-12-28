@@ -257,14 +257,13 @@ impl ReactOs {
                 "e5851510cf5b79ef51a76b8155dd5ef7faca1155f44d0a1d41c35b77ece4ce2a",
             ),
         };
-        Iso {
-            url: format!(
+        Iso::with_sha256(
+            &format!(
                 "https://github.com/reactos/reactos/releases/download/{version}-release/ReactOS-{version}-i386.zip"
-            )
-            .parse()
-            .expect("the release's URL is valid"),
-            checksum: Some(format!("sha256:{sha256}")),
-        }
+            ),
+            sha256,
+        )
+        .expect("the release's URL is valid")
     }
 
     /// The answers for the second stage of setup, which then asks nothing,

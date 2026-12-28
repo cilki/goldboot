@@ -84,14 +84,11 @@ pub struct VoidLinux {
 
 /// The latest live ISO. Void rarely makes new ones.
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://repo-default.voidlinux.org/live/20250202/void-live-x86_64-20250202-base.iso"
-            .parse()
-            .unwrap(),
-        checksum: Some(
-            "sha256:0f7439f500740f62dd18972cae448cec7d8a85032c7eb8f1bf946100d9a92161".to_string(),
-        ),
-    }
+    Iso::with_sha256(
+        "https://repo-default.voidlinux.org/live/20250202/void-live-x86_64-20250202-base.iso",
+        "0f7439f500740f62dd18972cae448cec7d8a85032c7eb8f1bf946100d9a92161",
+    )
+    .unwrap()
 }
 
 impl BuildImage for VoidLinux {

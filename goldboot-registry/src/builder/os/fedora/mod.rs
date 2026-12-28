@@ -123,13 +123,12 @@ impl Fedora {
             ImageArch::Arm64 => ("aarch64", arm64),
             arch => bail!("goldboot can't build Fedora for {arch}"),
         };
-        Ok(Iso {
-            url: format!(
+        Iso::with_sha256(
+            &format!(
                 "https://dl.fedoraproject.org/pub/fedora/linux/releases/{version}/Everything/{arch}/iso/Fedora-Everything-netinst-{arch}-{version}-{compose}.iso"
-            )
-            .parse()?,
-            checksum: Some(format!("sha256:{sha256}")),
-        })
+            ),
+            sha256,
+        )
     }
 
     fn install(&self) -> KickstartInstall<'_> {

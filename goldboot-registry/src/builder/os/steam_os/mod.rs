@@ -19,15 +19,12 @@ use crate::{
 use super::{BuildImage, BuildOutput, install_from_live_system};
 
 fn default_iso() -> Iso {
-    Iso {
-        url: "https://steamdeck-images.steamos.cloud/recovery/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2"
-            .parse()
-            .unwrap(),
+    Iso::with_sha256(
+        "https://steamdeck-images.steamos.cloud/recovery/steamdeck-oobe-repair-20260707.10-3.8.14.img.bz2",
         // Valve publishes no checksums, so this is of the file as downloaded
-        checksum: Some(
-            "sha256:4254ee02ec34ae8add9aceef1881a2ce675a9d0176171df92e0eaa1bf014c594".to_string(),
-        ),
-    }
+        "4254ee02ec34ae8add9aceef1881a2ce675a9d0176171df92e0eaa1bf014c594",
+    )
+    .unwrap()
 }
 
 /// SteamOS is Valve's Arch-based Linux distribution for gaming. The same image
