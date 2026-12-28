@@ -2,13 +2,22 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::{fd::AsRawFd, unix::process::CommandExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
-use crate::builder::{qemu::LineLog, ssh::SshConnection};
+use crate::builder::{
+    qemu::{LineLog, die_with_parent},
+    session::BuildSession,
+    ssh::SshConnection,
+};
+
+/// How long a command that's told to stop gets to do so.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// How ansible reaches its target: `Local` runs the playbook on the host
 /// itself; `Ssh` runs it against the VM's forwarded SSH port.
@@ -19,7 +28,7 @@ pub enum Connection<'a> {
 
 /// Run `ansible-playbook` from `cwd` (the context directory), so
 /// playbook and vars-file paths in the config resolve relative to the
-/// context dir.
+/// context dir. The playbook is stopped when `build` is aborted.
 pub fn run_playbook(
     cwd: &Path,
     playbook: &str,
@@ -27,18 +36,24 @@ pub fn run_playbook(
     vars_files: &Option<Vec<String>>,
     extra_vars: &Option<HashMap<String, String>>,
     connection: Connection<'_>,
+    build: &BuildSession,
 ) -> Result<()> {
     info!(%playbook, "Running ansible playbook");
 
-    run_logged(playbook_command(
-        cwd, playbook, inventory, vars_files, extra_vars, connection,
-    )?)
+    run_logged(
+        playbook_command(cwd, playbook, inventory, vars_files, extra_vars, connection)?,
+        build,
+    )
 }
 
 /// Run a command on the registry host with its output in the build's log,
-/// failing if it exits with a nonzero code.
-fn run_logged(mut cmd: Command) -> Result<()> {
+/// failing if it exits with a nonzero code or the build is aborted.
+fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+
+    // In a process group of its own, it isn't told when Ctrl-C ends the
+    // registry
+    die_with_parent(&mut cmd, libc::SIGTERM);
 
     // One pipe for both, so errors stay in order with the rest
     let (mut output, writer) = std::io::pipe()?;
@@ -46,6 +61,8 @@ fn run_logged(mut cmd: Command) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
+        // Of its own, to stop what it runs along with it
+        .process_group(0)
         .spawn()
         .with_context(|| format!("failed to launch {program}"))?;
     // It holds the writing ends, and the output only ends once they're closed
@@ -54,6 +71,14 @@ fn run_logged(mut cmd: Command) -> Result<()> {
     let mut log = LineLog::default();
     let mut buf = [0u8; 4096];
     loop {
+        if let Err(aborted) = build.check_aborted() {
+            log.flush();
+            stop(&mut child)?;
+            return Err(aborted);
+        }
+        if !readable(&output, Duration::from_millis(250))? {
+            continue;
+        }
         match output.read(&mut buf)? {
             0 => break,
             n => log.push(&buf[..n]),
@@ -64,6 +89,44 @@ fn run_logged(mut cmd: Command) -> Result<()> {
     let status = child.wait()?;
     if !status.success() {
         bail!("{program} exited with {status}");
+    }
+    Ok(())
+}
+
+/// Wait up to `timeout` for a pipe to have output, or to end.
+fn readable(pipe: &impl AsRawFd, timeout: Duration) -> Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid pollfd
+    match unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as libc::c_int) } {
+        -1 => match std::io::Error::last_os_error() {
+            e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+            e => Err(e.into()),
+        },
+        ready => Ok(ready > 0),
+    }
+}
+
+/// Stop a command that leads a process group. It's asked to at first, because
+/// Ansible runs its tasks in sessions of their own, which only it can stop.
+fn stop(child: &mut Child) -> Result<()> {
+    let group = child.id() as libc::pid_t;
+    let signal = |signal| {
+        // SAFETY: the child hasn't been reaped, so the group is still its own
+        unsafe { libc::killpg(group, signal) };
+    };
+    signal(libc::SIGTERM);
+    let deadline = Instant::now() + STOP_WAIT;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            signal(libc::SIGKILL);
+            child.wait()?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
@@ -174,6 +237,7 @@ mod tests {
             port: 10022,
             session: ssh2::Session::new()?,
             os: OsCategory::Linux,
+            build: BuildSession::new(false),
         };
         let cmd = playbook_command(
             Path::new("/tmp"),
@@ -209,7 +273,6 @@ mod tests {
     /// playbook failed.
     #[test]
     fn output_is_logged() {
-        use crate::builder::session::BuildSession;
         use crate::builds::{BuildLogLayer, capture_log};
         use tracing_subscriber::layer::SubscriberExt;
 
@@ -219,7 +282,7 @@ mod tests {
             let _capture = capture_log(session.clone());
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg("echo task; echo reason >&2; exit 2");
-            run_logged(cmd).unwrap_err()
+            run_logged(cmd, &session).unwrap_err()
         });
 
         assert_eq!(error.to_string(), "sh exited with exit status: 2");
@@ -227,5 +290,45 @@ mod tests {
             session.logs(0).0,
             ["DEBUG (step) task", "DEBUG (step) reason"]
         );
+    }
+
+    /// Aborting a build ends a command that would run for a minute, along
+    /// with what it started.
+    #[test]
+    fn aborting_stops_a_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let session = BuildSession::new(false);
+
+        let aborter = std::thread::spawn({
+            let (session, pid_file) = (session.clone(), pid_file.clone());
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !pid_file.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                session.abort();
+            }
+        });
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 60 & echo $! > tmp && mv tmp pid; wait")
+            .current_dir(dir.path());
+        let start = Instant::now();
+        let error = run_logged(cmd, &session).unwrap_err();
+        aborter.join().unwrap();
+
+        assert_eq!(error.to_string(), "build aborted");
+        assert!(start.elapsed() < Duration::from_secs(30));
+
+        // What's left of it is reaped by init, if at all
+        let pid = std::fs::read_to_string(&pid_file)?;
+        let stat = Path::new("/proc").join(pid.trim()).join("stat");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "sleep is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 }

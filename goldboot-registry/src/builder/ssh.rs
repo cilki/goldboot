@@ -6,10 +6,14 @@ use std::{
     net::TcpStream,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tracing::{debug, info};
 
-use super::qemu::{GuestConnection, LineLog, OsCategory, wait_until_back, wait_until_up};
+use super::{
+    qemu::{GuestConnection, LineLog, OsCategory, wait_until_back, wait_until_up},
+    session::BuildSession,
+};
 
 /// How long one connection attempt waits for the SSH handshake.
 const HANDSHAKE_TIMEOUT_MS: u32 = 15_000;
@@ -45,6 +49,8 @@ pub struct SshConnection {
     pub port: u16,
     pub session: ssh2::Session,
     pub os: OsCategory,
+    /// The build the VM is for
+    pub build: Arc<BuildSession>,
 }
 
 impl SshConnection {
@@ -53,9 +59,11 @@ impl SshConnection {
         private_key: &Path,
         port: u16,
         os: OsCategory,
+        build: Arc<BuildSession>,
     ) -> Result<SshConnection> {
         info!(username, port, "Waiting for SSH");
         let session = wait_until_up(
+            &build,
             &format!("No SSH connection to {username}@localhost:{port}"),
             || Self::connect(username, private_key, port),
         )?;
@@ -65,6 +73,7 @@ impl SshConnection {
             port,
             os,
             session,
+            build,
         })
     }
 
@@ -163,7 +172,7 @@ impl GuestConnection for SshConnection {
                 Ok(n) => log.push(&buf[..n]),
                 Err(_) => {
                     log.flush();
-                    self.session = wait_until_back("SSH", || {
+                    self.session = wait_until_back(&self.build, "SSH", || {
                         Self::connect(&self.username, &self.private_key, self.port)
                     })?;
                     return Ok((0, Vec::new()));
@@ -254,7 +263,13 @@ mod tests {
                 .spawn()?,
         );
 
-        let mut conn = SshConnection::new(user.trim(), &key, port, OsCategory::Linux)?;
+        let mut conn = SshConnection::new(
+            user.trim(),
+            &key,
+            port,
+            OsCategory::Linux,
+            BuildSession::new(false),
+        )?;
 
         assert_eq!(conn.exec("exit 3")?, 3);
         conn.run("true")?;

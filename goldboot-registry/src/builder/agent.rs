@@ -9,11 +9,15 @@ use std::{
     collections::HashMap,
     io::{BufReader, BufWriter, Read, Write},
     net::TcpStream,
+    sync::Arc,
     time::Duration,
 };
 use tracing::{debug, info};
 
-use super::qemu::{GuestConnection, LineLog, OsCategory, wait_until_back, wait_until_up};
+use super::{
+    qemu::{GuestConnection, LineLog, OsCategory, wait_until_back, wait_until_up},
+    session::BuildSession,
+};
 
 /// What the agent sends first on every connection.
 const GREETING: &[u8; 8] = b"GBAGENT\x01";
@@ -153,18 +157,21 @@ impl Reply {
 pub struct AgentConnection {
     pub port: u16,
     pub os: OsCategory,
+    /// The build the VM is for
+    pub build: Arc<BuildSession>,
 }
 
 impl AgentConnection {
     /// Wait for the agent to answer on the given host port.
-    pub fn new(port: u16, os: OsCategory) -> Result<AgentConnection> {
+    pub fn new(port: u16, os: OsCategory, build: Arc<BuildSession>) -> Result<AgentConnection> {
         info!(port, "Waiting for the agent");
         wait_until_up(
+            &build,
             &format!("No answer from the agent at localhost:{port}"),
             || Self::connect(port),
         )?;
         debug!("Agent is up");
-        Ok(AgentConnection { port, os })
+        Ok(AgentConnection { port, os, build })
     }
 
     /// Open a connection and wait for the agent's greeting.
@@ -266,7 +273,7 @@ impl GuestConnection for AgentConnection {
                 Err(_) => {
                     stdout_log.flush();
                     stderr_log.flush();
-                    wait_until_back("The agent", || Self::connect(self.port))?;
+                    wait_until_back(&self.build, "The agent", || Self::connect(self.port))?;
                     return Ok((0, Vec::new()));
                 }
             }
@@ -382,7 +389,7 @@ mod tests {
             .arg(port.to_string())
             .spawn()?;
         let result = (|| -> Result<()> {
-            let mut conn = AgentConnection::new(port, OsCategory::Linux)?;
+            let mut conn = AgentConnection::new(port, OsCategory::Linux, BuildSession::new(false))?;
 
             assert_eq!(conn.exec("exit 3")?, 3);
             conn.run("true")?;

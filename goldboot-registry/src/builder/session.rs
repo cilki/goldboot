@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How to reach the VM of a build from the registry host.
@@ -226,6 +226,19 @@ impl BuildSession {
             bail!("build aborted");
         }
         Ok(())
+    }
+
+    /// Sleep for the given time, failing as soon as the build is aborted.
+    pub fn sleep(&self, duration: Duration) -> Result<()> {
+        let end = Instant::now() + duration;
+        loop {
+            self.check_aborted()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+        }
     }
 
     pub fn is_aborted(&self) -> bool {

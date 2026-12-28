@@ -1275,7 +1275,10 @@ impl ImageHandle {
     /// therefore in any later whole-file integrity checks, but are
     /// deliberately not part of `content_id` — that is computed over the
     /// cluster region only.
-    pub fn from_qcow<F: Fn(u64, u64)>(
+    ///
+    /// `progress` is called with the bytes of the disk just gone through and
+    /// its size. An error from it ends the conversion.
+    pub fn from_qcow<F: Fn(u64, u64) -> Result<()>>(
         config: ImageConfig,
         source: &Qcow3,
         dest: impl AsRef<Path>,
@@ -1300,7 +1303,7 @@ impl ImageHandle {
             else {
                 let skipped = cluster_size * source.header.l2_entries_per_cluster();
                 block_offset += skipped;
-                progress(skipped, source.header.size);
+                progress(skipped, source.header.size)?;
                 continue;
             };
             for l2_entry in l2_table {
@@ -1312,7 +1315,7 @@ impl ImageHandle {
                     writer.push(block_offset, contents)?;
                 }
                 block_offset += cluster_size;
-                progress(cluster_size, source.header.size);
+                progress(cluster_size, source.header.size)?;
             }
         }
 
@@ -2262,7 +2265,7 @@ mod tests {
             },
             &qcow,
             &img_path,
-            |_, _| {},
+            |_, _| Ok(()),
         )?;
 
         let handle = ImageHandle::open(&img_path)?;
@@ -2271,6 +2274,33 @@ mod tests {
         manifest.write_from(&img_path, &dest_path, |_, _| {})?;
 
         assert_eq!(std::fs::read(&dest_path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn from_qcow_ends_when_progress_fails() -> Result<()> {
+        let dir = tempdir()?;
+        let calls = std::cell::Cell::new(0);
+        let error = ImageHandle::from_qcow(
+            ImageConfig {
+                name: "sparse".to_string(),
+                tag: "test".to_string(),
+                arch: ImageArch::Amd64,
+                metadata: vec![ElementHeader::new("test", "sparse")],
+                password: None,
+                netboot: None,
+                screenshot: None,
+            },
+            &Qcow3::open("test/sparse.qcow2")?,
+            dir.path().join("image.gb"),
+            |_, _| {
+                calls.set(calls.get() + 1);
+                bail!("stop")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "stop");
+        assert_eq!(calls.get(), 1);
         Ok(())
     }
 

@@ -334,7 +334,12 @@ const GUEST_WAIT: Duration = Duration::from_secs(600);
 
 /// Keep trying to connect to a guest until it answers. `failure` begins the
 /// error for one that never does, e.g. `No SSH connection to root@localhost:2222`.
-pub(super) fn wait_until_up<T>(failure: &str, mut connect: impl FnMut() -> Result<T>) -> Result<T> {
+/// Gives up as soon as the build is aborted.
+pub(super) fn wait_until_up<T>(
+    build: &BuildSession,
+    failure: &str,
+    mut connect: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let deadline = Instant::now() + GUEST_WAIT;
     loop {
         match connect() {
@@ -350,20 +355,26 @@ pub(super) fn wait_until_up<T>(failure: &str, mut connect: impl FnMut() -> Resul
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        build.sleep(Duration::from_secs(5))?;
     }
 }
 
 /// A connection dropped while a command ran, so the VM is probably
 /// rebooting; reconnect once the guest is back up. `what` names what
-/// disconnected, e.g. `SSH`.
-pub(super) fn wait_until_back<T>(what: &str, mut connect: impl FnMut() -> Result<T>) -> Result<T> {
+/// disconnected, e.g. `SSH`. Gives up as soon as the build is aborted, which
+/// is what drops the connection when its VM is killed.
+pub(super) fn wait_until_back<T>(
+    build: &BuildSession,
+    what: &str,
+    mut connect: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    build.check_aborted()?;
     info!("{what} disconnected; waiting for it to come back");
-    std::thread::sleep(Duration::from_secs(10));
+    build.sleep(Duration::from_secs(10))?;
     for _ in 0..5 {
         match connect() {
             Ok(connection) => return Ok(connection),
-            Err(_) => std::thread::sleep(Duration::from_secs(50)),
+            Err(_) => build.sleep(Duration::from_secs(50))?,
         }
     }
     bail!("{what} did not come back in a reasonable amount of time");
@@ -441,15 +452,15 @@ impl Drop for QemuProcess {
     }
 }
 
-/// Make a child process die along with the thread that spawns it, so VMs
-/// don't outlive a registry that exits without cleaning up.
-fn die_with_parent(command: &mut Command) {
+/// Send a child process `signal` when the thread that spawns it ends, so VMs
+/// and playbooks don't outlive a registry that exits without cleaning up.
+pub(super) fn die_with_parent(command: &mut Command, signal: libc::c_int) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -567,13 +578,19 @@ impl QemuProcess {
 
     /// Wait for goldboot-agent in the guest.
     pub fn agent(&mut self) -> Result<AgentConnection> {
-        AgentConnection::new(self.ssh_port, self.os_category)
+        AgentConnection::new(self.ssh_port, self.os_category, self.vnc.session.clone())
     }
 
     /// Wait for the SSH server of the guest, forwarded with
     /// [`QemuBuilder::forward_ssh`].
     pub fn ssh(&mut self, username: &str) -> Result<SshConnection> {
-        SshConnection::new(username, &self.private_key, self.ssh_port, self.os_category)
+        SshConnection::new(
+            username,
+            &self.private_key,
+            self.ssh_port,
+            self.os_category,
+            self.vnc.session.clone(),
+        )
     }
 
     /// Save a qcow2 snapshot of the current VM state with the given name.
@@ -681,7 +698,7 @@ impl QemuArgs {
     pub fn command(self, arch: ImageArch) -> Result<Command> {
         let mut command = Command::new(format!("qemu-system-{}", qemu_arch(arch)?));
         command.args(Vec::<String>::from(self));
-        die_with_parent(&mut command);
+        die_with_parent(&mut command, libc::SIGKILL);
         Ok(command)
     }
 
@@ -1291,7 +1308,7 @@ impl QemuBuilder {
             info!(args = ?args, "Spawning new TPM emulator process");
             let mut command = Command::new("swtpm");
             command.args(args);
-            die_with_parent(&mut command);
+            die_with_parent(&mut command, libc::SIGKILL);
             let mut tpm = command
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("Failed to start swtpm (is it installed?): {e}"))?;
@@ -1449,6 +1466,26 @@ mod tests {
             .filter(|pair| pair[0] == name)
             .map(|pair| pair[1].as_str())
             .collect()
+    }
+
+    /// The VM of an aborted build is gone, so nothing will answer.
+    #[test]
+    fn aborting_ends_the_wait_for_a_guest() {
+        let build = BuildSession::new(false);
+        let start = Instant::now();
+
+        // Aborted between two attempts
+        let error = wait_until_up(&build, "No answer", || -> Result<()> {
+            build.abort();
+            bail!("connection refused")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "build aborted");
+
+        // The abort is what dropped the connection
+        let error = wait_until_back(&build, "SSH", || Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "build aborted");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

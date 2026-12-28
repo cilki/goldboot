@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::builder::prompt::Prompt;
-use crate::builder::{qemu::GuestConnection, ssh::SshConnection};
+use crate::builder::{qemu::GuestConnection, session::BuildSession, ssh::SshConnection};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -38,7 +38,7 @@ pub enum PreStep {
 }
 
 impl PreStep {
-    pub fn run(&self, context_dir: &Path) -> Result<()> {
+    pub fn run(&self, context_dir: &Path, build: &BuildSession) -> Result<()> {
         match self {
             Self::AnsibleLocal {
                 playbook,
@@ -51,6 +51,7 @@ impl PreStep {
                 vars_files,
                 extra_vars,
                 ansible::Connection::Local,
+                build,
             ),
         }
     }
@@ -106,6 +107,7 @@ impl PostStep {
                 vars_files,
                 extra_vars,
                 ansible::Connection::Ssh(ssh),
+                &ssh.build,
             ),
             Self::HostExecutable { path } => {
                 info!(%path, "Running executable post-step");

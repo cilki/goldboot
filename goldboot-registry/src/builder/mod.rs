@@ -237,7 +237,7 @@ impl Builder {
         // client uploaded, so pre-steps modify it in place.
         for element in self.elements.iter() {
             for pre_step in element.0.pre_steps() {
-                pre_step.run(&self.context_dir)?;
+                pre_step.run(&self.context_dir, &self.session)?;
             }
         }
 
@@ -390,7 +390,10 @@ impl Builder {
                 None => &disk,
             },
             &options.output,
-            |bytes, total| session.add_converted(bytes, total),
+            |bytes, total| {
+                session.add_converted(bytes, total);
+                session.check_aborted()
+            },
         )?;
         if let Some(reorganized) = reorganized {
             reorganized.log_unchanged(&options.output)?;
