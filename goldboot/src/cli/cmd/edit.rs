@@ -160,8 +160,13 @@ fn run_editor(file: &Path, registry: &RegistryArgs) -> Result<()> {
     Ok(())
 }
 
-/// Replace a file's contents in one step, keeping its permissions.
+/// Replace a file's contents in one step, keeping its permissions. A link stays
+/// one: the file it leads to is replaced, which would otherwise keep its
+/// secrets in plaintext.
 fn replace(path: &Path, content: &str) -> Result<()> {
+    let path = &path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", path.display()))?;
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -246,6 +251,26 @@ mod tests {
         let err = edit(&path, &wrong, |_| panic!("opened"), never).unwrap_err();
         assert!(format!("{err:#}").contains("doesn't decrypt"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&path)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_encrypts_the_file_a_link_leads_to() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("hosts"))?;
+        let file = dir.path().join("hosts/web.ron");
+        std::fs::write(
+            &file,
+            "NixOs(secrets: [NixSecret(path: \"/a\", value: Plaintext(\"hunter2\"))])\n",
+        )?;
+        let link = dir.path().join("goldboot.ron");
+        std::os::unix::fs::symlink("hosts/web.ron", &link)?;
+
+        let passphrase = passphrase(dir.path(), "passphrase", "correct horse");
+        assert!(edit(&link, &passphrase, |_| Ok(()), never)?);
+        assert!(link.is_symlink());
+        let saved = std::fs::read_to_string(&file)?;
+        assert!(!saved.contains("hunter2"), "{saved}");
         Ok(())
     }
 
