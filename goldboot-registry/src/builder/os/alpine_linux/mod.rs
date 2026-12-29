@@ -117,11 +117,7 @@ fn fetch_alpine_iso(
     edition: AlpineEdition,
     arch: ImageArch,
 ) -> Result<Iso> {
-    let arch = match arch {
-        ImageArch::Amd64 => "x86_64",
-        ImageArch::Arm64 => "aarch64",
-        _ => bail!("goldboot can't build Alpine Linux for {arch}"),
-    };
+    let arch = arch.gnu_name();
     let branch = match release {
         AlpineRelease::V3_23 => "v3.23",
         AlpineRelease::V3_22 => "v3.22",

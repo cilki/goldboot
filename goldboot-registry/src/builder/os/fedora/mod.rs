@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -118,10 +118,10 @@ impl Fedora {
                 "814801fbdda7492d9ee24dab8426c72b29f1635fe98d4ba675ede7e81189d57e",
             ),
         };
-        let (arch, sha256) = match self.arch.0 {
-            ImageArch::Amd64 => ("x86_64", amd64),
-            ImageArch::Arm64 => ("aarch64", arm64),
-            arch => bail!("goldboot can't build Fedora for {arch}"),
+        let arch = self.arch.0.gnu_name();
+        let sha256 = match self.arch.0 {
+            ImageArch::Arm64 => arm64,
+            _ => amd64,
         };
         Iso::with_sha256(
             &format!(

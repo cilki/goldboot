@@ -2,7 +2,7 @@ use crate::{
     builder::{
         Builder,
         agent::AgentConnection,
-        ovmf::{Firmware, qemu_arch},
+        ovmf::Firmware,
         serial::SerialConnection,
         session::{BuildSession, VmHandle},
         ssh::SshConnection,
@@ -185,16 +185,16 @@ pub fn serial_tty(arch: ImageArch) -> &'static str {
 
 /// The acceleration a VM of the given architecture gets: none when disabled
 /// or when it can't work because the guest is another architecture.
-pub fn select_accel(arch: ImageArch, no_accel: bool) -> Result<Accel> {
+pub fn select_accel(arch: ImageArch, no_accel: bool) -> Accel {
     let native = match arch {
         ImageArch::I386 => matches!(std::env::consts::ARCH, "x86" | "x86_64"),
-        _ => qemu_arch(arch)? == std::env::consts::ARCH,
+        _ => arch.gnu_name() == std::env::consts::ARCH,
     };
-    Ok(if no_accel || !native {
+    if no_accel || !native {
         Accel::Tcg
     } else {
         detect_accel()
-    })
+    }
 }
 
 /// Command line that starts goldboot-agent on a Windows guest from the drive
@@ -695,11 +695,11 @@ pub struct Hardware<'a> {
 impl QemuArgs {
     /// The command that runs a VM of the given architecture with these
     /// arguments, for as long as the thread that spawns it.
-    pub fn command(self, arch: ImageArch) -> Result<Command> {
-        let mut command = Command::new(format!("qemu-system-{}", qemu_arch(arch)?));
+    pub fn command(self, arch: ImageArch) -> Command {
+        let mut command = Command::new(format!("qemu-system-{}", arch.gnu_name()));
         command.args(Vec::<String>::from(self));
         die_with_parent(&mut command, libc::SIGKILL);
-        Ok(command)
+        command
     }
 
     pub fn new(hardware: Hardware) -> Self {
@@ -1333,7 +1333,7 @@ impl QemuBuilder {
         info!(args = ?self.args, "Spawning new qemu process");
 
         // Start the VM
-        let mut process = self.args.command(self.arch)?.spawn()?;
+        let mut process = self.args.command(self.arch).spawn()?;
 
         // Log QEMU CPU usage every 30 seconds from /proc/{pid}/stat
         let cpu_logger_stop = Arc::new(AtomicBool::new(false));

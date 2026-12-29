@@ -47,6 +47,24 @@ impl ImageArch {
         }
         .to_string()
     }
+
+    /// The architecture's name in GNU triplets, which QEMU, Linux and most
+    /// distributions use too.
+    pub fn gnu_name(self) -> &'static str {
+        match self {
+            ImageArch::Amd64 => "x86_64",
+            ImageArch::Arm64 => "aarch64",
+            ImageArch::I386 => "i386",
+            ImageArch::Mips => "mips",
+            ImageArch::Mips64 => "mips64",
+            ImageArch::S390x => "s390x",
+        }
+    }
+
+    /// The architecture's name in Debian and the distributions made from it.
+    pub fn debian_name(self) -> String {
+        self.to_string().to_lowercase()
+    }
 }
 
 impl Default for ImageArch {

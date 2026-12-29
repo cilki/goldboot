@@ -1,5 +1,4 @@
-use anyhow::{Result, bail};
-use goldboot_image::ImageArch;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use validator::Validate;
@@ -102,11 +101,7 @@ impl Kali {
         if let Some(iso) = &self.iso {
             return Ok(iso.clone());
         }
-        let arch = match self.arch.0 {
-            ImageArch::Amd64 => "amd64",
-            ImageArch::Arm64 => "arm64",
-            arch => bail!("goldboot can't build Kali for {arch}"),
-        };
+        let arch = self.arch.0.debian_name();
         Iso::newest(
             "https://cdimage.kali.org/current",
             "kali-linux-",

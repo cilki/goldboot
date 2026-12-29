@@ -34,14 +34,14 @@ pub const SECTOR: u64 = 512;
 /// Partitions are aligned to 1 MiB boundaries.
 const ALIGN_SECTORS: u64 = 2048;
 
-/// Firmware fallback loader filename for the given architecture (the alloy
-/// disk's boot architecture is decided at build time, not compile time).
-fn fallback_boot_file(arch: ImageArch) -> Result<&'static str> {
+/// Name of the loader that firmware of the given architecture starts from
+/// `EFI/BOOT` when it has no boot entries.
+pub fn fallback_boot_file(arch: ImageArch) -> Result<&'static str> {
     Ok(match arch {
         ImageArch::Amd64 => "BOOTX64.EFI",
         ImageArch::Arm64 => "BOOTAA64.EFI",
         ImageArch::I386 => "BOOTIA32.EFI",
-        _ => bail!("Unsupported architecture for multiboot: {arch:?}"),
+        _ => bail!("Unsupported architecture: {arch:?}"),
     })
 }
 

@@ -502,7 +502,7 @@ impl VmManager {
         let qmp_socket = dir.join("qmp.sock");
         let mut args = QemuArgs::new(Hardware {
             arch,
-            accel: qemu::select_accel(arch, self.config.no_accel)?,
+            accel: qemu::select_accel(arch, self.config.no_accel),
             os_category,
             firmware,
             vars_path: vars_path.as_deref(),
@@ -519,7 +519,7 @@ impl VmManager {
         let log_path = dir.join("qemu.log");
         let log = File::create(&log_path)?;
         let mut child = args
-            .command(arch)?
+            .command(arch)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)

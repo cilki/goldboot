@@ -32,7 +32,7 @@ const AGENT_BINARIES: &[&str] = include!(concat!(env!("OUT_DIR"), "/agent_binari
 
 /// Name of the agent's binary for the given platform on the agent's drive.
 pub fn binary_name(os: OsCategory, arch: ImageArch) -> String {
-    let arch = arch.to_string().to_lowercase();
+    let arch = arch.debian_name();
     match os {
         OsCategory::Darwin => format!("agent-darwin-{arch}"),
         OsCategory::FreeBsd => format!("agent-freebsd-{arch}"),

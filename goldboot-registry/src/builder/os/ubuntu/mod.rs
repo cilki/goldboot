@@ -1,5 +1,5 @@
 use crate::builder::options::vm::{Cpus, Memory};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -253,18 +253,14 @@ impl UbuntuRelease {
 pub fn fetch_ubuntu_iso(release: UbuntuRelease, arch: ImageArch) -> Result<Iso> {
     let codename = release.codename();
     // Only amd64 is on the main mirror
-    let (directory, arch_str) = match arch {
-        ImageArch::Amd64 => (format!("https://releases.ubuntu.com/{codename}"), "amd64"),
-        ImageArch::Arm64 => (
-            format!("https://cdimage.ubuntu.com/releases/{codename}/release"),
-            "arm64",
-        ),
-        _ => bail!("Unsupported architecture"),
+    let directory = match arch {
+        ImageArch::Amd64 => format!("https://releases.ubuntu.com/{codename}"),
+        _ => format!("https://cdimage.ubuntu.com/releases/{codename}/release"),
     };
     Iso::newest(
         &directory,
         "ubuntu-",
-        &format!("-live-server-{arch_str}.iso"),
+        &format!("-live-server-{}.iso", arch.debian_name()),
     )
 }
 

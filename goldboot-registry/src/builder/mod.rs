@@ -190,7 +190,7 @@ impl Builder {
             bail!("All elements of a multiboot image must share the same architecture");
         }
 
-        self.accel = qemu::select_accel(arch, options.config.no_accel)?;
+        self.accel = qemu::select_accel(arch, options.config.no_accel);
 
         // An OS that boots from the BIOS can't be part of a multiboot image,
         // so the first element's firmware is that of all of them

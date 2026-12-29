@@ -15,6 +15,7 @@ use walkdir::WalkDir;
 use crate::{
     builder::{
         Builder,
+        alloy::fallback_boot_file,
         options::{
             arch::Arch, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
             partition_layout::PartitionLayout,
@@ -41,11 +42,7 @@ const CHANNEL_STATUS_URL: &str = "https://prometheus.nixos.org/api/v1/query?quer
 
 /// Find the minimal ISO of the latest stable NixOS release.
 fn latest_iso(arch: ImageArch) -> Result<Iso> {
-    let system = match arch {
-        ImageArch::Amd64 => "x86_64-linux",
-        ImageArch::Arm64 => "aarch64-linux",
-        _ => bail!("NixOS has no install ISO for {arch:?}"),
-    };
+    let arch = arch.gnu_name();
 
     // A release's channel exists while it's still in beta, so ask which one
     // is stable rather than taking the newest
@@ -65,7 +62,7 @@ fn latest_iso(arch: ImageArch) -> Result<Iso> {
     // Use that URL so the cache keeps one copy per revision.
     let url = reqwest::blocking::Client::new()
         .head(format!(
-            "https://channels.nixos.org/{channel}/latest-nixos-minimal-{system}.iso"
+            "https://channels.nixos.org/{channel}/latest-nixos-minimal-{arch}-linux.iso"
         ))
         .send()?
         .error_for_status()?
@@ -311,10 +308,7 @@ impl BuildImage for NixOs {
         // `boot.loader.efi.canTouchEfiVariables`, and the firmware would
         // otherwise go back to the ISO, so boot the removable-media loader
         // next
-        let loader = match self.arch.0 {
-            ImageArch::Arm64 => "BOOTAA64.EFI",
-            _ => "BOOTX64.EFI",
-        };
+        let loader = fallback_boot_file(self.arch.0)?;
         qemu.vnc.run(vec![enter!(format!(
             "efibootmgr -n $(efibootmgr -c -d {DISK} -p 1 -L goldboot -l '\\EFI\\BOOT\\{loader}' \
              | awk '/ goldboot/{{print substr($1,5,4)}}'); reboot"

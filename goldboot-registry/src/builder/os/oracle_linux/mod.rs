@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
@@ -121,21 +121,13 @@ fn newest_update(list: &str, release: OracleLinuxRelease, suffix: &str) -> Optio
 }
 
 impl OracleLinux {
-    fn rpm_arch(&self) -> Result<&'static str> {
-        match self.arch.0 {
-            ImageArch::Amd64 => Ok("x86_64"),
-            ImageArch::Arm64 => Ok("aarch64"),
-            arch => bail!("goldboot can't build Oracle Linux for {arch}"),
-        }
-    }
-
     /// The install media: the configured ISO, or else the one of the
     /// release's latest update, which is looked up.
     fn iso(&self) -> Result<Iso> {
         if let Some(iso) = &self.iso {
             return Ok(iso.clone());
         }
-        let arch = self.rpm_arch()?;
+        let arch = self.arch.0.gnu_name();
         let release = self.release;
         // The installer runs the kernel it installs
         let suffix = match self.kernel {

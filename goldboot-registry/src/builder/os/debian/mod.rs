@@ -152,12 +152,7 @@ pub enum DebianEdition {
 /// Find the netinst ISO of an edition's latest point release for an
 /// architecture.
 pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> {
-    let arch_str = match arch {
-        ImageArch::Amd64 => "amd64",
-        ImageArch::Arm64 => "arm64",
-        ImageArch::I386 => "i386",
-        _ => bail!("Unsupported architecture"),
-    };
+    let arch = arch.debian_name();
     let version_path = match edition {
         DebianEdition::Bullseye => "archive/latest-oldoldstable",
         DebianEdition::Bookworm => "archive/latest-oldstable",
@@ -166,8 +161,8 @@ pub fn fetch_debian_iso(edition: DebianEdition, arch: ImageArch) -> Result<Iso> 
             "Debian has no install media of its own for {edition}; give an `iso` to install it from"
         ),
     };
-    let directory = format!("https://cdimage.debian.org/cdimage/{version_path}/{arch_str}/iso-cd");
-    Iso::newest(&directory, "debian-", &format!("-{arch_str}-netinst.iso"))
+    let directory = format!("https://cdimage.debian.org/cdimage/{version_path}/{arch}/iso-cd");
+    Iso::newest(&directory, "debian-", &format!("-{arch}-netinst.iso"))
 }
 
 #[cfg(test)]

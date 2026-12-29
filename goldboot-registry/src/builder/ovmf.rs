@@ -56,7 +56,7 @@ pub fn parse_override(arg: &str) -> Result<(ImageArch, Firmware)> {
 pub fn resolve(arch: ImageArch, overrides: &[(ImageArch, Firmware)]) -> Result<Firmware> {
     let firmware = match overrides.iter().find(|(a, _)| *a == arch) {
         Some((_, firmware)) => firmware.clone(),
-        None => find(arch)?.ok_or_else(|| {
+        None => find(arch).ok_or_else(|| {
             anyhow::anyhow!(
                 "No UEFI firmware found for {arch:?}. Install your distribution's edk2 \
                  firmware package (e.g. ovmf/edk2-ovmf for amd64, aavmf/edk2-aarch64 for \
@@ -96,17 +96,6 @@ pub fn resolve_for(
         return Ok(None);
     }
     resolve(arch, overrides).map(Some)
-}
-
-/// QEMU's name for the architecture (as used in firmware descriptors and
-/// `qemu-system-*` binaries).
-pub fn qemu_arch(arch: ImageArch) -> Result<&'static str> {
-    Ok(match arch {
-        ImageArch::Amd64 => "x86_64",
-        ImageArch::Arm64 => "aarch64",
-        ImageArch::I386 => "i386",
-        _ => bail!("Unsupported architecture: {arch:?}"),
-    })
 }
 
 /// A versioned name of the machine type build VMs use, to match against the
@@ -216,13 +205,11 @@ fn descriptor_dirs(arch: ImageArch) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     // QEMU's own installation prefix, for installs outside /usr (e.g. Nix)
-    if let Ok(arch) = qemu_arch(arch) {
-        if let Some(prefix) = which(&format!("qemu-system-{arch}"))
-            .and_then(|bin| bin.canonicalize().ok())
-            .and_then(|bin| bin.parent()?.parent().map(Path::to_path_buf))
-        {
-            dirs.push(prefix.join("share/qemu/firmware"));
-        }
+    if let Some(prefix) = which(&format!("qemu-system-{}", arch.gnu_name()))
+        .and_then(|bin| bin.canonicalize().ok())
+        .and_then(|bin| bin.parent()?.parent().map(Path::to_path_buf))
+    {
+        dirs.push(prefix.join("share/qemu/firmware"));
     }
 
     dirs.push(PathBuf::from("/usr/share/qemu/firmware"));
@@ -244,13 +231,11 @@ fn which(name: &str) -> Option<PathBuf> {
 
 /// Search the QEMU firmware descriptors for a firmware usable by build VMs of
 /// the given architecture.
-pub fn find(arch: ImageArch) -> Result<Option<Firmware>> {
+pub fn find(arch: ImageArch) -> Option<Firmware> {
     find_in(&descriptor_dirs(arch), arch)
 }
 
-fn find_in(dirs: &[PathBuf], arch: ImageArch) -> Result<Option<Firmware>> {
-    let qemu_arch = qemu_arch(arch)?;
-
+fn find_in(dirs: &[PathBuf], arch: ImageArch) -> Option<Firmware> {
     // Descriptors are considered in file name order; a file in a later
     // directory replaces one of the same name in an earlier directory.
     let mut descriptors = BTreeMap::new();
@@ -277,16 +262,16 @@ fn find_in(dirs: &[PathBuf], arch: ImageArch) -> Result<Option<Firmware>> {
                 continue;
             }
         };
-        if let Some(firmware) = descriptor.firmware(qemu_arch, machine(arch)) {
+        if let Some(firmware) = descriptor.firmware(arch.gnu_name(), machine(arch)) {
             if firmware.code.is_file()
                 && firmware.vars_template.as_ref().is_none_or(|v| v.is_file())
             {
                 debug!(descriptor = %path.display(), ?firmware, "Found UEFI firmware");
-                return Ok(Some(firmware));
+                return Some(firmware);
             }
         }
     }
-    Ok(None)
+    None
 }
 
 #[cfg(test)]
@@ -339,9 +324,9 @@ mod tests {
         let arm = descriptor(dir.path(), "60-aarch64", "aarch64", r#""virt-*""#, "");
 
         let dirs = vec![dir.path().to_path_buf()];
-        assert_eq!(find_in(&dirs, ImageArch::Amd64).unwrap().unwrap().code, x86);
-        assert_eq!(find_in(&dirs, ImageArch::Arm64).unwrap().unwrap().code, arm);
-        assert_eq!(find_in(&dirs, ImageArch::I386).unwrap(), None);
+        assert_eq!(find_in(&dirs, ImageArch::Amd64).unwrap().code, x86);
+        assert_eq!(find_in(&dirs, ImageArch::Arm64).unwrap().code, arm);
+        assert_eq!(find_in(&dirs, ImageArch::I386), None);
     }
 
     #[test]
@@ -369,10 +354,7 @@ mod tests {
         let replacement = descriptor(local.path(), "60-x86_64", "x86_64", r#""pc-*""#, "");
 
         let dirs = vec![system.path().to_path_buf(), local.path().to_path_buf()];
-        assert_eq!(
-            find_in(&dirs, ImageArch::Amd64).unwrap().unwrap().code,
-            replacement
-        );
+        assert_eq!(find_in(&dirs, ImageArch::Amd64).unwrap().code, replacement);
     }
 
     #[test]
