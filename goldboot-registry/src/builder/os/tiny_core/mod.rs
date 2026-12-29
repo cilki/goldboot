@@ -123,10 +123,11 @@ impl BuildImage for TinyCore {
         };
         install_from_live_system(
             qemu,
-            include_bytes!("install.sh"),
+            include_str!("install.sh"),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
+            None,
             &[("GB_GUI", gui)],
         )
     }

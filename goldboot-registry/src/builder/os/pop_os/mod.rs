@@ -147,20 +147,16 @@ impl BuildImage for PopOs {
             enter!("sudo -i"),
             wait_text_ocr!("root@pop-os"),
         ])?;
-        let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
         install_from_live_system(
             qemu,
-            include_bytes!("install.sh"),
+            concat!(include_str!("../live.sh"), include_str!("install.sh")),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
+            Some((&self.locale, &self.timezone, &self.ntp)),
             &[
-                ("GB_KEYBOARD", &self.locale.keyboard),
-                ("GB_LANG", &lang),
-                ("GB_TIMEZONE", &self.timezone.0),
                 ("GB_USERNAME", &self.user.username),
                 ("GB_PASSWORD", &self.user.password),
-                ("GB_NTP", &self.ntp.0.to_string()),
             ],
         )
     }

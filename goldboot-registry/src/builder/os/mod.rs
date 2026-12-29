@@ -1,6 +1,7 @@
 use crate::builder::Builder;
 use crate::builder::options::{
-    hostname::Hostname, minimum_size::MinimumSize, netboot::Netboot, unix_users::UnixUsers,
+    hostname::Hostname, locale::Locale, minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp,
+    timezone::Timezone, unix_users::UnixUsers,
 };
 use crate::builder::prompt::Prompt;
 use crate::builder::qemu::{GuestConnection, QemuProcess};
@@ -59,12 +60,17 @@ pub trait BuildImage {
 /// - `GB_PASSWORDS`: root's and their passwords, as
 ///   [`UnixUsers::chpasswd_lines`] without the last line break
 /// - `GB_PACKAGES`: the packages to install, space separated
+/// - `GB_KEYBOARD`, `GB_LANG`, `GB_TIMEZONE` and `GB_NTP`, for an OS that has
+///   the `settings`
+///
+/// `live.sh` has steps that the scripts for Linux distributions share.
 fn install_from_live_system(
     mut qemu: QemuProcess,
-    script: &[u8],
+    script: &str,
     hostname: &Hostname,
     users: &UnixUsers,
     packages: &[String],
+    settings: Option<(&Locale, &Timezone, &Ntp)>,
     env: &[(&str, &str)],
 ) -> Result<BuildOutput> {
     qemu.start_agent()?;
@@ -73,15 +79,27 @@ fn install_from_live_system(
     let user_lines = users.script_lines();
     let passwords = users.chpasswd_lines();
     let packages = packages.join(" ");
+    let settings = settings.map(|(locale, timezone, ntp)| {
+        [
+            ("GB_KEYBOARD", locale.keyboard.clone()),
+            (
+                "GB_LANG",
+                format!("{}.{}", locale.language, locale.encoding),
+            ),
+            ("GB_TIMEZONE", timezone.0.clone()),
+            ("GB_NTP", ntp.0.to_string()),
+        ]
+    });
     let mut vars = vec![
         ("GB_HOSTNAME", hostname.0.as_str()),
         ("GB_USERS", &user_lines),
         ("GB_PASSWORDS", passwords.trim_end_matches('\n')),
         ("GB_PACKAGES", &packages),
     ];
+    vars.extend(settings.iter().flatten().map(|(k, v)| (*k, v.as_str())));
     vars.extend_from_slice(env);
     agent
-        .upload_run(script, vars)
+        .upload_run(script.as_bytes(), vars)
         .context("Installation failed")?;
 
     // The free space is the live system's, not the image's

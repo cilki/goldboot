@@ -121,6 +121,8 @@ a secret alone doesn't discard checkpoints.
    `exec(...)` only returns the exit code. An OS installed by an `install.sh`
    run in its live system (e.g. `tiny_core`) ends its `build()` with
    `install_from_live_system(...)`, called once a root shell is on the screen.
+   Scripts that install a Linux distribution into a chroot start with
+   `os/live.sh`, which has the steps they share (see `void_linux`).
    A live system that runs systemd gives its services mount namespaces of
    their own, which keep what the script mounts after it unmounts it, and can
    have a firewall that keeps the build from the agent (see `open_suse`).

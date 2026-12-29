@@ -1,17 +1,9 @@
-#!/bin/sh
+# shellcheck shell=sh source=../live.sh
 # Install Pop!_OS onto /dev/vda with distinst, the installer's own backend,
-# then configure the installed system from a chroot. Run as root from the live
-# session. Takes:
-#   GB_HOSTNAME, GB_KEYBOARD, GB_LANG, GB_TIMEZONE
+# then configure the installed system from a chroot. Run from the live session.
+# Takes, besides what live.sh lists:
 #   GB_USERNAME, GB_PASSWORD  the primary user, which distinst creates
-#   GB_USERS                  more users, one per line as name:sudo
-#   GB_PASSWORDS              root's and their passwords, as chpasswd reads them
-#   GB_PACKAGES               packages to install, space separated
-#   GB_NTP                    "true" to keep time synchronization enabled
 set -eux
-
-DISK=/dev/vda
-TARGET=/mnt/goldboot
 
 # The ESP holds the kernels, so it's as large as the installer makes it.
 # distinst installs systemd-boot to the removable-media path as well. The
@@ -33,8 +25,8 @@ distinst \
 	--profile_icon /usr/share/pixmaps/faces/pop-robot.png
 
 mkdir -p "$TARGET"
-mount "${DISK}2" "$TARGET"
-mount "${DISK}1" "$TARGET/boot/efi"
+mount "$ROOT" "$TARGET"
+mount "$ESP" "$TARGET/boot/efi"
 test -f "$TARGET/boot/efi/EFI/BOOT/BOOTX64.EFI"
 # /run for the live system's resolver, which the installed resolv.conf points
 # to
@@ -48,17 +40,10 @@ in_target() {
 
 # distinst writes the zone's data to /etc/timezone and leaves /etc/localtime
 # at UTC
-test -f "$TARGET/usr/share/zoneinfo/$GB_TIMEZONE"
-ln -sfn "/usr/share/zoneinfo/$GB_TIMEZONE" "$TARGET/etc/localtime"
+set_timezone
 printf '%s\n' "$GB_TIMEZONE" >"$TARGET/etc/timezone"
 
-printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
-	[ -n "$name" ] || continue
-	in_target useradd -m -s /bin/bash "$name"
-	if [ "$sudo" = 1 ]; then
-		in_target usermod -aG sudo "$name"
-	fi
-done
+create_users sudo
 # In a here-document, which `set -x` doesn't write to the build's log
 in_target chpasswd <<EOF
 $GB_USERNAME:$GB_PASSWORD

@@ -106,10 +106,11 @@ impl BuildImage for SteamOs {
         let aur = self.aur.as_ref().map_or(String::new(), |p| p.0.join(" "));
         install_from_live_system(
             qemu,
-            include_bytes!("install.sh"),
+            include_str!("install.sh"),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
+            None,
             &[("GB_AUR", &aur), ("GB_AUR_SCRIPT", Aur::INSTALL_SCRIPT)],
         )
     }

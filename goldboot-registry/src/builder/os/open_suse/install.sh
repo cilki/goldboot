@@ -1,21 +1,8 @@
-#!/bin/sh
-# Install openSUSE onto /dev/vda with zypper, run as root from the live system
-# of a Tumbleweed Rescue CD. Takes:
-#   GB_HOSTNAME
-#   GB_USERS          more users, one per line as name:sudo
-#   GB_PASSWORDS      root's and their passwords, as chpasswd reads them
-#   GB_PACKAGES       packages to install, space separated
+# shellcheck shell=sh source=../live.sh
+# Install openSUSE onto /dev/vda with zypper, from the live system of a
+# Tumbleweed Rescue CD. Takes, besides what live.sh lists:
 #   GB_RELEASE        tumbleweed, or a version of Leap, e.g. 16.0
-#   GB_KEYBOARD       a keymap, e.g. us
-#   GB_LANG           e.g. en_US.UTF-8
-#   GB_TIMEZONE       e.g. America/New_York
-#   GB_NTP            true or false
 set -eu
-
-DISK=/dev/vda
-ESP=${DISK}1
-ROOT=${DISK}2
-TARGET=/mnt/goldboot
 
 case "$GB_RELEASE" in
 tumbleweed)
@@ -28,55 +15,26 @@ tumbleweed)
 	;;
 esac
 
-fail() {
-	echo "$*" >&2
-	exit 1
-}
-
 # The live system's services have mount namespaces of their own, where copies
 # of the mounts below would keep the disk busy after they're unmounted here
 mount --make-rprivate /
 
-sfdisk "$DISK" <<EOF
-label: gpt
-size=512M, type=uefi, name=EFI
-type=linux, name=opensuse
-EOF
-udevadm settle
-mkfs.vfat -F 32 -n EFI "$ESP"
-mkfs.ext4 -q -F -L opensuse "$ROOT"
-mkdir -p "$TARGET"
-mount "$ROOT" "$TARGET"
-mkdir -p "$TARGET/boot/efi"
-mount "$ESP" "$TARGET/boot/efi"
+make_filesystems opensuse 512M /boot/efi
 
 # Package scripts expect a running system's file systems
-mkdir -p "$TARGET/dev" "$TARGET/proc" "$TARGET/sys"
-for d in dev proc sys; do
-	mount --rbind "/$d" "$TARGET/$d"
-done
+mount_live dev proc sys
 # Without the firmware's variables, the boot loader goes where firmware looks
 # by default, because deployed images start out with empty NVRAM
 umount "$TARGET/sys/firmware/efi/efivars"
-
-in_target() {
-	chroot "$TARGET" "$@"
-}
 
 zypp() {
 	zypper --root "$TARGET" --non-interactive "$@"
 }
 
-# The image is deployed to other hardware than the build VM's
-mkdir -p "$TARGET/etc/dracut.conf.d"
-echo 'hostonly="no"' >"$TARGET/etc/dracut.conf.d/goldboot.conf"
+use_generic_initramfs
 
 # The initramfs and GRUB's menu name the root file system
-mkdir -p "$TARGET/etc"
-cat >"$TARGET/etc/fstab" <<EOF
-UUID=$(blkid -s UUID -o value "$ROOT") / ext4 defaults 0 1
-UUID=$(blkid -s UUID -o value "$ESP") /boot/efi vfat defaults 0 2
-EOF
+write_fstab
 
 # The keys that packages are signed with, which the live system came with
 rpm --root "$TARGET" --import /usr/lib/rpm/gnupg/keys/*.asc
@@ -93,11 +51,9 @@ zypp install kernel-default
 
 printf '%s\n' "$GB_HOSTNAME" >"$TARGET/etc/hostname"
 
-[ -f "$TARGET/usr/share/zoneinfo/$GB_TIMEZONE" ] || fail "There's no time zone '$GB_TIMEZONE'"
-ln -sfn "/usr/share/zoneinfo/$GB_TIMEZONE" "$TARGET/etc/localtime"
+set_timezone
 
-find "$TARGET/usr/share/kbd/keymaps" -name "$GB_KEYBOARD.map.gz" | grep -q . ||
-	fail "openSUSE has no keymap '$GB_KEYBOARD'"
+check_keymap /usr/share/kbd/keymaps
 printf 'KEYMAP=%s\n' "$GB_KEYBOARD" >"$TARGET/etc/vconsole.conf"
 
 # The base system only has a few locales
@@ -108,13 +64,7 @@ has_locale || zypp install glibc-locale
 has_locale || fail "openSUSE has no locale '$GB_LANG'"
 printf 'LANG=%s\n' "$GB_LANG" >"$TARGET/etc/locale.conf"
 
-printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
-	[ -n "$name" ] || continue
-	in_target useradd -m -s /bin/bash "$name"
-	if [ "$sudo" = 1 ]; then
-		in_target usermod -aG wheel "$name"
-	fi
-done
+create_users wheel
 printf '%s\n' "$GB_PASSWORDS" | in_target chpasswd
 
 in_target systemctl enable NetworkManager chronyd
@@ -141,6 +91,4 @@ in_target setfiles -F -e /dev -e /proc -e /sys \
 
 zypp removerepo goldboot
 zypp clean --all
-fstrim "$TARGET"
-umount -R "$TARGET"
-sync
+finish

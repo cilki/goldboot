@@ -1,41 +1,13 @@
-#!/bin/sh
+# shellcheck shell=sh source=../live.sh
 # Install Gentoo onto /dev/vda from a stage 3 archive and the packages of
-# Gentoo's binary host, run as root from the live system of the minimal
-# installation CD. Takes:
-#   GB_HOSTNAME
-#   GB_USERS          more users, one per line as name:sudo
-#   GB_PASSWORDS      root's and their passwords, as chpasswd reads them
-#   GB_PACKAGES       packages to install, space separated
+# Gentoo's binary host, from the live system of the minimal installation CD.
+# Takes, besides what live.sh lists:
 #   GB_INIT           openrc or systemd
-#   GB_KEYBOARD       a keymap, e.g. us
-#   GB_LANG           e.g. en_US.UTF-8
-#   GB_TIMEZONE       e.g. America/New_York
-#   GB_NTP            true or false
 set -eu
 
-DISK=/dev/vda
-ESP=${DISK}1
-ROOT=${DISK}2
-TARGET=/mnt/gentoo
 AUTOBUILDS=https://distfiles.gentoo.org/releases/amd64/autobuilds
 
-fail() {
-	echo "$*" >&2
-	exit 1
-}
-
-sfdisk "$DISK" <<EOF
-label: gpt
-size=256M, type=uefi, name=EFI
-type=linux, name=gentoo
-EOF
-udevadm settle
-mkfs.vfat -F 32 -n EFI "$ESP"
-mkfs.ext4 -q -F -L gentoo "$ROOT"
-mkdir -p "$TARGET"
-mount "$ROOT" "$TARGET"
-mkdir -p "$TARGET/efi"
-mount "$ESP" "$TARGET/efi"
+make_filesystems gentoo 256M /efi
 
 # The newest stage 3, signed with the key that the live system came with
 stage3=$(wget -qO- "$AUTOBUILDS/latest-stage3-amd64-$GB_INIT.txt" |
@@ -65,21 +37,12 @@ echo 'sys-kernel/linux-firmware compress-zstd deduplicate' \
 echo 'sys-kernel/linux-firmware linux-fw-redistributable' \
 	>"$TARGET/etc/portage/package.license/linux-firmware"
 
-# The image is deployed to other hardware than the build VM's
-mkdir -p "$TARGET/etc/dracut.conf.d"
-echo 'hostonly="no"' >"$TARGET/etc/dracut.conf.d/goldboot.conf"
+use_generic_initramfs
 
-cat >"$TARGET/etc/fstab" <<EOF
-UUID=$(blkid -s UUID -o value "$ROOT") / ext4 defaults 0 1
-UUID=$(blkid -s UUID -o value "$ESP") /efi vfat defaults 0 2
-EOF
+write_fstab
 
 cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf"
-mount -t proc /proc "$TARGET/proc"
-for d in sys dev run; do
-	mount --rbind "/$d" "$TARGET/$d"
-	mount --make-rslave "$TARGET/$d"
-done
+mount_live proc sys dev run
 # With the firmware's variables, GRUB's menu gets an entry for each of the
 # build VM's boot entries
 umount "$TARGET/sys/firmware/efi/efivars"
@@ -107,8 +70,7 @@ in_target emerge --quiet --noreplace $packages $GB_PACKAGES
 
 printf '%s\n' "$GB_HOSTNAME" >"$TARGET/etc/hostname"
 
-[ -f "$TARGET/usr/share/zoneinfo/$GB_TIMEZONE" ] || fail "There's no time zone '$GB_TIMEZONE'"
-ln -sfn "../usr/share/zoneinfo/$GB_TIMEZONE" "$TARGET/etc/localtime"
+set_timezone
 
 charset=${GB_LANG#*.}
 grep -qx "$GB_LANG $charset" "$TARGET/usr/share/i18n/SUPPORTED" ||
@@ -116,8 +78,7 @@ grep -qx "$GB_LANG $charset" "$TARGET/usr/share/i18n/SUPPORTED" ||
 printf '%s %s\n' "$GB_LANG" "$charset" >>"$TARGET/etc/locale.gen"
 in_target locale-gen --quiet
 
-find "$TARGET/usr/share/keymaps" -name "$GB_KEYBOARD.map.gz" | grep -q . ||
-	fail "Gentoo has no keymap '$GB_KEYBOARD'"
+check_keymap /usr/share/keymaps
 
 case "$GB_INIT" in
 systemd)
@@ -141,19 +102,11 @@ systemd)
 	;;
 esac
 
-printf '%s\n' "$GB_USERS" | while IFS=: read -r name sudo; do
-	[ -n "$name" ] || continue
-	in_target useradd -m -s /bin/bash "$name"
-	if [ "$sudo" = 1 ]; then
-		in_target usermod -aG wheel "$name"
-	fi
-done
+create_users wheel
 # Hashed like PAM does, which chpasswd otherwise goes through, and which
 # objects to passwords it finds weak
 printf '%s\n' "$GB_PASSWORDS" | chroot "$TARGET" chpasswd -c YESCRYPT
-mkdir -p "$TARGET/etc/sudoers.d"
-echo '%wheel ALL=(ALL:ALL) ALL' >"$TARGET/etc/sudoers.d/wheel"
-chmod 440 "$TARGET/etc/sudoers.d/wheel"
+let_wheel_sudo
 
 # Where firmware looks by default, because deployed images start out with
 # empty NVRAM
@@ -165,6 +118,4 @@ grep -q '^[[:space:]]*linux[[:space:]]' "$TARGET/boot/grub/grub.cfg"
 # The build VM's resolver
 rm "$TARGET/etc/resolv.conf"
 rm -rf "$TARGET"/var/cache/distfiles/* "$TARGET"/var/cache/binpkgs/* "$TARGET"/var/tmp/portage/*
-fstrim "$TARGET"
-umount -R "$TARGET"
-sync
+finish

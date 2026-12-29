@@ -124,20 +124,14 @@ impl BuildImage for OpenSuse {
             // The live system's firewall keeps the build from the agent
             enter!("systemctl stop firewalld"),
         ])?;
-        let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
         install_from_live_system(
             qemu,
-            include_bytes!("install.sh"),
+            concat!(include_str!("../live.sh"), include_str!("install.sh")),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
-            &[
-                ("GB_RELEASE", &self.release.to_string()),
-                ("GB_KEYBOARD", &self.locale.keyboard),
-                ("GB_LANG", &lang),
-                ("GB_TIMEZONE", &self.timezone.0),
-                ("GB_NTP", &self.ntp.0.to_string()),
-            ],
+            Some((&self.locale, &self.timezone, &self.ntp)),
+            &[("GB_RELEASE", &self.release.to_string())],
         )
     }
 }

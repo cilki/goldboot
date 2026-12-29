@@ -151,20 +151,14 @@ impl BuildImage for FreeBsd {
             // OCR misreads the DHCPACK before it
             wait_text_ocr!("bound to"),
         ])?;
-        let lang = format!("{}.{}", self.locale.language, self.locale.encoding);
         install_from_live_system(
             qemu,
-            include_bytes!("install.sh"),
+            include_str!("install.sh"),
             &self.hostname,
             &self.users,
             self.packages.as_ref().map_or(&[], |p| &p.0),
-            &[
-                ("GB_KEYBOARD", &self.locale.keyboard),
-                ("GB_LANG", &lang),
-                ("GB_TIMEZONE", &self.timezone.0),
-                ("GB_NTP", &self.ntp.0.to_string()),
-                ("GB_RC_CONF", &self.rc_conf.script_lines()),
-            ],
+            Some((&self.locale, &self.timezone, &self.ntp)),
+            &[("GB_RC_CONF", &self.rc_conf.script_lines())],
         )
     }
 }
