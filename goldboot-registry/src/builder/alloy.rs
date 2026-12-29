@@ -17,7 +17,10 @@
 
 use super::qemu::create_qcow2;
 use anyhow::{Context, Result, bail};
-use goldboot::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, PartitionEntry, read_gpt, write_gpt};
+use goldboot::{
+    boot::{format_esp, write_to_esp},
+    gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, PartitionEntry, read_gpt, write_gpt},
+};
 use goldboot_image::{ImageArch, qcow::Qcow3};
 use std::{
     fs::File,
@@ -153,51 +156,14 @@ pub fn merge_disks<S: Read + Seek>(
         )?;
     }
 
-    write_goldboot_esp(&mut dest, &goldboot_esp, goldboot_efi, boot_file_name)
+    debug!(efi_size = goldboot_efi.len(), "Formatting goldboot ESP");
+    let boot_file = format!("\\EFI\\BOOT\\{boot_file_name}");
+    format_esp(&mut dest, &goldboot_esp, *b"GOLDBOOT   ")
+        .and_then(|_| write_to_esp(&mut dest, &goldboot_esp, &boot_file, goldboot_efi))
         .context("failed to populate the goldboot ESP")?;
 
     dest.sync_all()?;
     Ok(disk_size)
-}
-
-/// Format the goldboot ESP region and write the EFI binary to the firmware
-/// fallback path `EFI/BOOT/<boot_file_name>`.
-fn write_goldboot_esp(
-    dest: &mut File,
-    esp: &PartitionEntry,
-    goldboot_efi: &[u8],
-    boot_file_name: &str,
-) -> Result<()> {
-    debug!(
-        first_lba = esp.first_lba,
-        last_lba = esp.last_lba,
-        efi_size = goldboot_efi.len(),
-        "Formatting goldboot ESP"
-    );
-
-    let slice = fscommon::StreamSlice::new(
-        dest.try_clone()?,
-        esp.first_lba * SECTOR,
-        (esp.last_lba + 1) * SECTOR,
-    )?;
-    let mut stream = fscommon::BufStream::new(slice);
-    // Let fatfs pick the FAT type; forcing FAT32 fails on small volumes.
-    fatfs::format_volume(
-        &mut stream,
-        fatfs::FormatVolumeOptions::new().volume_label(*b"GOLDBOOT   "),
-    )?;
-
-    let fs = fatfs::FileSystem::new(stream, fatfs::FsOptions::new())?;
-    {
-        let boot_dir = fs.root_dir().create_dir("EFI")?.create_dir("BOOT")?;
-        let mut file = boot_dir.create_file(boot_file_name)?;
-        file.write_all(goldboot_efi)?;
-    }
-
-    // Flush eagerly so write errors surface here instead of being swallowed
-    // by the implicit unmount on drop.
-    fs.unmount()?;
-    Ok(())
 }
 
 /// Copy `len` bytes from `src_offset` in `src` to `dst_offset` in `dst`,
@@ -230,32 +196,13 @@ pub fn copy_range<S: Read + Seek, D: Write + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goldboot::boot::read_from_esp;
     use std::io::Cursor;
     use uuid::Uuid;
 
     const LINUX_FS_GUID: Uuid = Uuid::from_u128(0x0FC63DAF_8483_4772_8E79_3D69D8477DE4);
     const MIB: u64 = 1024 * 1024;
     const FAKE_UKI: &[u8] = b"fake goldboot uki";
-
-    /// Read a file from the FAT filesystem inside the given partition of a
-    /// merged disk. Returns `None` if the file doesn't exist.
-    fn read_fat_file(disk: &File, part: &PartitionEntry, path: &str) -> Result<Option<Vec<u8>>> {
-        let slice = fscommon::StreamSlice::new(
-            disk.try_clone()?,
-            part.first_lba * SECTOR,
-            (part.last_lba + 1) * SECTOR,
-        )?;
-        let fs = fatfs::FileSystem::new(fscommon::BufStream::new(slice), fatfs::FsOptions::new())?;
-        let content = match fs.root_dir().open_file(path) {
-            Ok(mut f) => {
-                let mut content = Vec::new();
-                f.read_to_end(&mut content)?;
-                Some(content)
-            }
-            Err(_) => None,
-        };
-        Ok(content)
-    }
 
     /// Build a 16 MiB synthetic UEFI disk: a 2 MiB FAT ESP containing
     /// `esp_files`, and a 2 MiB "root" partition filled with `fill`.
@@ -283,25 +230,9 @@ mod tests {
         let mut disk = Cursor::new(vec![0u8; disk_size as usize]);
         write_gpt(&mut disk, disk_size, &[esp.clone(), root.clone()])?;
 
-        // Format and populate the ESP
-        {
-            let mut slice = fscommon::StreamSlice::new(
-                &mut disk,
-                esp.first_lba * SECTOR,
-                (esp.last_lba + 1) * SECTOR,
-            )?;
-            fatfs::format_volume(&mut slice, fatfs::FormatVolumeOptions::new())?;
-            let fs = fatfs::FileSystem::new(&mut slice, fatfs::FsOptions::new())?;
-            let root_dir = fs.root_dir();
-            for (path, content) in esp_files {
-                let components: Vec<&str> = path.split('/').collect();
-                let mut dir = root_dir.clone();
-                for component in &components[..components.len() - 1] {
-                    dir = dir.create_dir(component)?;
-                }
-                let mut file = dir.create_file(components.last().unwrap())?;
-                file.write_all(content)?;
-            }
+        format_esp(&mut disk, &esp, *b"ESP        ")?;
+        for (path, content) in esp_files {
+            write_to_esp(&mut disk, &esp, path, content)?;
         }
 
         // Fill the root partition with a recognizable pattern
@@ -352,8 +283,8 @@ mod tests {
         assert_eq!(gpt.entries[0].type_guid, ESP_TYPE_GUID);
         assert_eq!(gpt.entries[0].name, GOLDBOOT_ESP_NAME);
         assert_eq!(
-            read_fat_file(&merged, &gpt.entries[0], "EFI/BOOT/BOOTX64.EFI")?.as_deref(),
-            Some(FAKE_UKI)
+            read_from_esp(&mut merged, &gpt.entries[0], "EFI/BOOT/BOOTX64.EFI")?,
+            FAKE_UKI
         );
 
         // Element ESPs are verbatim: original PARTUUIDs and unmerged contents
@@ -367,14 +298,14 @@ mod tests {
             assert_eq!(esp.type_guid, ESP_TYPE_GUID);
             assert_eq!(esp.unique_guid, source_esp_guids[i]);
             assert_eq!(
-                read_fat_file(&merged, esp, "EFI/BOOT/BOOTX64.EFI")?.as_deref(),
-                Some(*bootloader)
+                read_from_esp(&mut merged, esp, "EFI/BOOT/BOOTX64.EFI")?,
+                *bootloader
             );
         }
-        assert!(read_fat_file(&merged, &gpt.entries[1], "EFI/a/a.conf")?.is_some());
-        assert!(read_fat_file(&merged, &gpt.entries[1], "EFI/b/b.conf")?.is_none());
-        assert!(read_fat_file(&merged, &gpt.entries[3], "EFI/b/b.conf")?.is_some());
-        assert!(read_fat_file(&merged, &gpt.entries[3], "EFI/a/a.conf")?.is_none());
+        assert!(read_from_esp(&mut merged, &gpt.entries[1], "EFI/a/a.conf").is_ok());
+        assert!(read_from_esp(&mut merged, &gpt.entries[1], "EFI/b/b.conf").is_err());
+        assert!(read_from_esp(&mut merged, &gpt.entries[3], "EFI/b/b.conf").is_ok());
+        assert!(read_from_esp(&mut merged, &gpt.entries[3], "EFI/a/a.conf").is_err());
 
         // Roots keep distinct PARTUUIDs and their original size
         assert_eq!(gpt.entries[2].type_guid, LINUX_FS_GUID);

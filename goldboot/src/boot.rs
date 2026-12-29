@@ -5,7 +5,11 @@ use efivar::{
     },
     efi::{Variable, VariableFlags},
 };
-use std::path::{Path, PathBuf};
+use fscommon::{BufStream, StreamSlice};
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 use tracing::{info, warn};
 
 use crate::gpt::{PartitionEntry, find_esp};
@@ -266,29 +270,22 @@ pub fn find_goldboot_efi() -> Option<UkiSource> {
 #[cfg(feature = "uki")]
 fn find_booted_uki() -> Option<UkiSource> {
     let partuuid = crate::boot_scan::own_esp_partuuid()?;
-    for device in crate::gui::state::scan_block_devices() {
-        let disk = PathBuf::from(format!("/dev/{}", device.name));
-        let Ok(mut file) = std::fs::File::open(&disk) else {
-            continue;
-        };
-        let Ok(Some(gpt)) = crate::gpt::read_gpt(&mut file) else {
-            continue;
-        };
-        let Some(partition) = gpt.entries.into_iter().find(|e| e.unique_guid == partuuid) else {
-            continue;
-        };
-        for path in [UKI_EFI_PATH, DEFAULT_EFI_PATH] {
-            if read_from_esp(&mut file, &partition, path).is_ok() {
-                return Some(UkiSource::Esp {
-                    disk,
-                    partition,
-                    path: path.to_string(),
-                });
-            }
-        }
-        return None;
-    }
-    None
+    let (name, mut disk, partition) =
+        crate::boot_scan::gpt_disks().find_map(|(name, disk, gpt)| {
+            let partition = gpt
+                .entries
+                .into_iter()
+                .find(|e| e.unique_guid == partuuid)?;
+            Some((name, disk, partition))
+        })?;
+    let path = [UKI_EFI_PATH, DEFAULT_EFI_PATH]
+        .into_iter()
+        .find(|path| read_from_esp(&mut disk, &partition, path).is_ok())?;
+    Some(UkiSource::Esp {
+        disk: PathBuf::from(format!("/dev/{name}")),
+        partition,
+        path: path.to_string(),
+    })
 }
 
 /// Copy goldboot.efi onto the ESP of the disk at `device`, add a `goldboot`
@@ -310,32 +307,50 @@ pub fn install_uki(device: &Path, source: &UkiSource) -> Result<u16> {
 }
 
 /// The path components of an EFI path like `\goldboot\goldboot.efi`.
-#[cfg(any(feature = "ui", test))]
 fn efi_path_components(path: &str) -> Vec<&str> {
-    path.split('\\').filter(|c| !c.is_empty()).collect()
+    path.split(['\\', '/']).filter(|c| !c.is_empty()).collect()
+}
+
+/// The part of `disk` that `esp` takes up.
+fn esp_stream<S: Read + Write + Seek>(
+    disk: S,
+    esp: &PartitionEntry,
+) -> Result<BufStream<StreamSlice<S>>> {
+    let slice = StreamSlice::new(disk, esp.first_lba * 512, (esp.last_lba + 1) * 512)?;
+    Ok(BufStream::new(slice))
+}
+
+/// Make an empty FAT filesystem in `esp`, whose sectors must be zeros.
+pub fn format_esp<S: Read + Write + Seek>(
+    disk: &mut S,
+    esp: &PartitionEntry,
+    label: [u8; 11],
+) -> Result<()> {
+    let mut stream = esp_stream(disk, esp)?;
+    // Let fatfs pick the FAT type; forcing FAT32 fails on small volumes.
+    let options = fatfs::FormatVolumeOptions::new().volume_label(label);
+    fatfs::format_volume(&mut stream, options)?;
+    // Dropping the stream would hide a write error
+    stream.flush()?;
+    Ok(())
 }
 
 /// Open the FAT filesystem in `esp`.
-#[cfg(any(feature = "ui", test))]
-pub(crate) fn open_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
+pub(crate) fn open_esp<S: Read + Write + Seek>(
     disk: S,
     esp: &PartitionEntry,
-) -> Result<fatfs::FileSystem<fscommon::BufStream<fscommon::StreamSlice<S>>>> {
-    let slice = fscommon::StreamSlice::new(disk, esp.first_lba * 512, (esp.last_lba + 1) * 512)?;
-    fatfs::FileSystem::new(fscommon::BufStream::new(slice), fatfs::FsOptions::new())
+) -> Result<fatfs::FileSystem<BufStream<StreamSlice<S>>>> {
+    fatfs::FileSystem::new(esp_stream(disk, esp)?, fatfs::FsOptions::new())
         .map_err(|e| anyhow!("Failed to open the EFI system partition: {e}"))
 }
 
 /// Read a file from the FAT filesystem in `esp`. The `Write` bound comes from
 /// `fatfs`; nothing is written.
-#[cfg(any(feature = "uki", test))]
-fn read_from_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
+pub fn read_from_esp<S: Read + Write + Seek>(
     disk: &mut S,
     esp: &PartitionEntry,
     path: &str,
 ) -> Result<Vec<u8>> {
-    use std::io::Read;
-
     let fs = open_esp(disk, esp)?;
     let mut data = Vec::new();
     fs.root_dir()
@@ -346,15 +361,12 @@ fn read_from_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
 
 /// Write `data` to `path` in the FAT filesystem in `esp`, creating its
 /// directories and replacing the file if it's already there.
-#[cfg(any(feature = "ui", test))]
-fn write_to_esp<S: std::io::Read + std::io::Write + std::io::Seek>(
+pub fn write_to_esp<S: Read + Write + Seek>(
     disk: &mut S,
     esp: &PartitionEntry,
     path: &str,
     data: &[u8],
 ) -> Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-
     let components = efi_path_components(path);
     let (file_name, dirs) = components
         .split_last()
@@ -414,14 +426,7 @@ mod tests {
         };
         let mut disk = Cursor::new(vec![0u8; disk_size as usize]);
         write_gpt(&mut disk, disk_size, std::slice::from_ref(&esp))?;
-        {
-            let mut slice = fscommon::StreamSlice::new(
-                &mut disk,
-                esp.first_lba * 512,
-                (esp.last_lba + 1) * 512,
-            )?;
-            fatfs::format_volume(&mut slice, fatfs::FormatVolumeOptions::new())?;
-        }
+        format_esp(&mut disk, &esp, *b"ESP        ")?;
         Ok((disk, esp))
     }
 

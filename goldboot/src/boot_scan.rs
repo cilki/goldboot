@@ -383,6 +383,27 @@ fn build_menu(
         .collect()
 }
 
+/// The attached disks that have a GPT, ordered by name (e.g. "vda").
+#[cfg(feature = "uki")]
+pub(crate) fn gpt_disks() -> impl Iterator<Item = (String, std::fs::File, Gpt)> {
+    let mut devices = crate::gui::state::scan_block_devices();
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    devices.into_iter().filter_map(|device| {
+        let read = || -> Result<_> {
+            let mut disk = std::fs::File::open(format!("/dev/{}", device.name))?;
+            let gpt = crate::gpt::read_gpt(&mut disk)?;
+            Ok(gpt.map(|gpt| (disk, gpt)))
+        };
+        match read() {
+            Ok(found) => found.map(|(disk, gpt)| (device.name, disk, gpt)),
+            Err(e) => {
+                debug!(device = %device.name, error = %e, "Cannot read the partition table");
+                None
+            }
+        }
+    })
+}
+
 /// Build the boot menu from the firmware's boot entries and the loaders on
 /// attached disks.
 #[cfg(feature = "uki")]
@@ -391,28 +412,11 @@ pub fn scan_boot_targets() -> Vec<BootTarget> {
     let own_esp = own_esp_partuuid();
     debug!(own_esp = ?own_esp, "Scanning for boot targets");
 
-    let mut devices = crate::gui::state::scan_block_devices();
-    devices.sort_by(|a, b| a.name.cmp(&b.name));
-
     let mut partitions = HashSet::new();
     let mut loaders = Vec::new();
-    for device in devices {
-        let path = format!("/dev/{}", device.name);
-        let mut disk = match std::fs::File::options().read(true).open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                debug!(device = %path, error = %e, "Cannot open disk for scanning");
-                continue;
-            }
-        };
-        match crate::gpt::read_gpt(&mut disk) {
-            Ok(Some(gpt)) => {
-                partitions.extend(gpt.entries.iter().map(|e| e.unique_guid));
-                loaders.extend(scan_disk(&mut disk, &gpt, &device.name, own_esp));
-            }
-            Ok(None) => {}
-            Err(e) => debug!(device = %path, error = %e, "Failed to read partition table"),
-        }
+    for (name, mut disk, gpt) in gpt_disks() {
+        partitions.extend(gpt.entries.iter().map(|e| e.unique_guid));
+        loaders.extend(scan_disk(&mut disk, &gpt, &name, own_esp));
     }
 
     let (entries, current) = read_boot_entries(efivars);
@@ -535,10 +539,10 @@ fn scan_esp_loaders<T: fatfs::ReadWriteSeek>(fs: &fatfs::FileSystem<T>) -> Vec<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot::{format_esp, write_to_esp};
     use crate::gpt::{read_gpt, write_gpt};
-    use std::io::{Cursor, SeekFrom};
+    use std::io::Cursor;
 
-    const SECTOR: u64 = 512;
     const MIB: u64 = 1024 * 1024;
 
     /// One synthetic ESP: partition name, optional PARTUUID, and its files as
@@ -567,29 +571,11 @@ mod tests {
         write_gpt(&mut disk, disk_size, &entries)?;
 
         for (entry, (_, _, files)) in entries.iter().zip(esps.iter()) {
-            let mut slice = fscommon::StreamSlice::new(
-                &mut disk,
-                entry.first_lba * SECTOR,
-                (entry.last_lba + 1) * SECTOR,
-            )?;
-            fatfs::format_volume(&mut slice, fatfs::FormatVolumeOptions::new())?;
-            let fs = fatfs::FileSystem::new(&mut slice, fatfs::FsOptions::new())?;
-            {
-                let root = fs.root_dir();
-                for (path, content) in files.iter() {
-                    let components: Vec<&str> = path.split('/').collect();
-                    let mut dir = root.clone();
-                    for component in &components[..components.len() - 1] {
-                        dir = dir.create_dir(component)?;
-                    }
-                    let mut file = dir.create_file(components.last().unwrap())?;
-                    file.write_all(content)?;
-                }
+            format_esp(&mut disk, entry, *b"ESP        ")?;
+            for (path, content) in files.iter() {
+                write_to_esp(&mut disk, entry, path, content)?;
             }
-            fs.unmount()?;
         }
-
-        disk.seek(SeekFrom::Start(0))?;
         Ok(disk)
     }
 
@@ -694,7 +680,6 @@ mod tests {
                 name: "esp".to_string(),
             }],
         )?;
-        disk.seek(SeekFrom::Start(0))?;
 
         let targets = scan(&mut disk, "vda", None)?;
         assert!(targets.is_empty());
