@@ -399,9 +399,6 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   build without the TPM and without the skipped checks, so check that Setup
   gets through the out-of-box experience unattended to the first logon, and
   `debloat`, which runs Win11Debloat's defaults for Windows 11.
-- `oracle_linux` has only been built for amd64. For arm64, which only has the
-  `Uek` kernel, check that the `boot-uek` ISO is found and that the installed
-  system starts that kernel.
 - `open_suse` installs openSUSE's signed boot loader (shim), but its images
   have only been started with Secure Boot off. Start one on firmware that has
   Microsoft's keys enrolled.
