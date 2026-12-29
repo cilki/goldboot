@@ -9,6 +9,7 @@ use crate::{
     builder::{
         BuildOptions, Builder, VmConfig, config, random_name,
         session::BuildSession,
+        sources::SourceCache,
         vnc::{self, VncScreenshot},
     },
     cpu::{self, CpuSampler},
@@ -208,6 +209,7 @@ impl BuildManager {
             }
             std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
         }
+        SourceCache::remove_interrupted(&work_dir.join("sources"))?;
 
         Ok(Arc::new(Self {
             work_dir,
@@ -746,6 +748,24 @@ mod tests {
             manager.start("b".into(), BuildRequest::default()),
             Err(ApiError(StatusCode::BAD_REQUEST, _))
         ));
+    }
+
+    #[test]
+    fn interrupted_downloads_are_removed_at_startup() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let sources = data_dir.path().join(".build/sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        // The file a download goes to, which a killed registry doesn't remove
+        let (_, partial) = tempfile::NamedTempFile::new_in(&sources)
+            .unwrap()
+            .keep()
+            .unwrap();
+        let cached = sources.join("706869ecebb40c424e9107dbacea4b36650a80c1");
+        std::fs::write(&cached, b"an iso").unwrap();
+
+        manager(data_dir.path());
+        assert!(!partial.exists());
+        assert!(cached.exists());
     }
 
     #[test]

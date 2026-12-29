@@ -128,6 +128,23 @@ impl SourceCache {
         Ok(Self { directory, session })
     }
 
+    /// Remove the downloads in a cache that were cut off when the previous
+    /// registry process died. Finished files are named by a hash, temporary
+    /// ones with a leading dot.
+    pub fn remove_interrupted(directory: &Path) -> Result<()> {
+        if !directory.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("remove {}", entry.path().display()))?;
+            }
+        }
+        Ok(())
+    }
+
     fn abortable<R: Read>(&self, reader: R) -> Abortable<'_, R> {
         Abortable {
             reader,
