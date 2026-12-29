@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use console::style;
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     io::ErrorKind,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
@@ -127,27 +129,43 @@ fn config_in_context(context_dir: &Path, config: &Path) -> Result<String> {
 }
 
 /// The paths under a directory that git ignores, relative to it. Empty when
-/// the directory isn't in a git work tree (or there's no git to ask).
-fn git_ignored(dir: &Path) -> HashSet<PathBuf> {
+/// the directory isn't in a git work tree (or there's no git to ask). Those in
+/// repositories further down, and behind links, aren't listed.
+fn git_ignored(dir: &Path) -> Result<Vec<PathBuf>> {
     let listed = Command::new("git")
         .arg("-C")
         .arg(dir)
         // An ignored directory is listed once, rather than each of its files
         .args(["ls-files", "-z", "--others", "--ignored"])
         .args(["--exclude-standard", "--directory"])
+        // The error looked for below is translated otherwise
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output();
-    match listed {
-        Ok(output) if output.status.success() => output
-            .stdout
-            .split(|byte| *byte == 0)
-            .map(|path| path.strip_suffix(b"/").unwrap_or(path))
-            .filter(|path| !path.is_empty())
-            .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
-            .collect(),
-        _ => HashSet::new(),
+    let output = match listed {
+        Ok(output) => output,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("Failed to run git"),
+    };
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        if error.contains("not a git repository (or any") {
+            return Ok(Vec::new());
+        }
+        // Going on would upload the files that git ignores
+        bail!(
+            "git can't tell which files it ignores in {}: {}",
+            dir.display(),
+            error.trim()
+        );
     }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        // The directory itself, which was asked for even though it's ignored
+        .filter(|path| !path.is_empty() && *path != b"./")
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .collect())
 }
 
 /// Pack a context directory into an uncompressed tar archive, skipping `.git`
@@ -158,13 +176,15 @@ fn git_ignored(dir: &Path) -> HashSet<PathBuf> {
 /// file's path in the directory, and `decrypted` the content archived in place
 /// of its own.
 fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut ignored = git_ignored(dir);
-    // A build can't do without its config
-    ignored.remove(config);
-    debug!(count = ignored.len(), "Skipping what git ignores");
+    let mut ignored: HashSet<PathBuf> = git_ignored(dir)?.into_iter().collect();
 
     let name_of = |path: &Path| path.strip_prefix(dir).unwrap_or(path).to_path_buf();
-    let skipped = |path: &Path| path.ends_with(".git") || ignored.contains(&name_of(path));
+    let skipped = |name: &Path, ignored: &HashSet<PathBuf>| {
+        name.ends_with(".git")
+            // A build can't do without its config, which may be in a directory
+            // that's ignored as a whole
+            || !config.starts_with(name) && name.ancestors().any(|path| ignored.contains(path))
+    };
     let leave_out = |path: &Path, reason: &str| {
         eprintln!(
             "Leaving {} out of the build context: {reason}",
@@ -173,18 +193,16 @@ fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Resul
     };
 
     let mut archive = tar::Builder::new(Vec::new());
-    let entries = WalkDir::new(dir)
+    let mut entries = WalkDir::new(dir)
         .min_depth(1)
         .follow_links(true)
-        .into_iter()
-        .filter_entry(|entry| !skipped(entry.path()));
-    for entry in entries {
+        .into_iter();
+    while let Some(entry) = entries.next() {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                // Links that can't be followed don't go through the filter
                 match e.path() {
-                    Some(path) if skipped(path) => {}
+                    Some(path) if skipped(&name_of(path), &ignored) => {}
                     Some(path) if e.loop_ancestor().is_some() => {
                         leave_out(path, "it's a link to a directory it's in")
                     }
@@ -201,11 +219,22 @@ fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Resul
                 continue;
             }
         };
-        if entry.file_type().is_dir() {
-            continue;
-        }
         let path = entry.path();
         let name = name_of(path);
+        if skipped(&name, &ignored) {
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            // git looks neither into other repositories (submodules) nor
+            // behind links
+            if entry.path_is_symlink() || path.join(".git").exists() {
+                ignored.extend(git_ignored(path)?.iter().map(|path| name.join(path)));
+            }
+            continue;
+        }
         if let Some(content) = decrypted.filter(|_| name == config) {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
@@ -635,6 +664,91 @@ mod tests {
             files,
             [".gitignore", "goldboot.ron", "nested/file", "untracked"]
         );
+        Ok(())
+    }
+
+    /// The names of the files in an archive of a context directory, sorted.
+    fn archived(dir: &Path, config: &str) -> Result<Vec<String>> {
+        let bytes = archive_context(dir, Path::new(config), None)?;
+        let mut files = tar::Archive::new(bytes.as_slice())
+            .entries()?
+            .map(|entry| Ok(entry?.path()?.display().to_string()))
+            .collect::<Result<Vec<_>>>()?;
+        files.sort();
+        Ok(files)
+    }
+
+    /// Make a git repository that ignores `secret` and `local/`, and has both.
+    /// False where there's no git.
+    fn repository(dir: &Path) -> Result<bool> {
+        std::fs::create_dir_all(dir.join("local"))?;
+        std::fs::write(dir.join(".gitignore"), "secret\nlocal/\n")?;
+        std::fs::write(dir.join("file"), "kept")?;
+        std::fs::write(dir.join("secret"), "ignored")?;
+        std::fs::write(dir.join("local/goldboot.ron"), "config")?;
+        std::fs::write(dir.join("local/secret"), "ignored")?;
+        Ok(Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir)
+            .status()
+            .is_ok_and(|status| status.success()))
+    }
+
+    #[test]
+    fn archive_context_skips_what_nested_repositories_ignore() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        if !repository(src.path())? {
+            return Ok(());
+        }
+        repository(&src.path().join("nested"))?;
+        std::fs::create_dir(src.path().join("dir"))?;
+        std::fs::write(src.path().join("dir/file"), "kept")?;
+        std::fs::write(src.path().join("dir/secret"), "ignored")?;
+        std::os::unix::fs::symlink("dir", src.path().join("link"))?;
+
+        assert_eq!(
+            archived(src.path(), "goldboot.ron")?,
+            [
+                ".gitignore",
+                "dir/file",
+                "file",
+                "link/file",
+                "nested/.gitignore",
+                "nested/file"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_context_keeps_a_config_in_an_ignored_directory() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        if !repository(src.path())? {
+            return Ok(());
+        }
+        assert_eq!(
+            archived(src.path(), "local/goldboot.ron")?,
+            [".gitignore", "file", "local/goldboot.ron"]
+        );
+        // As the context itself, an ignored directory is sent whole
+        assert_eq!(
+            archived(&src.path().join("local"), "goldboot.ron")?,
+            ["goldboot.ron", "secret"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_context_fails_when_git_does() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        if !repository(src.path())? {
+            return Ok(());
+        }
+        std::fs::write(src.path().join(".git/config"), "not a config")?;
+        let error = archived(src.path(), "goldboot.ron")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("which files it ignores"), "{error}");
         Ok(())
     }
 }

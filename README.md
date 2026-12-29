@@ -412,7 +412,8 @@ them, and `goldboot build --name Test .` only the one called `Test`. Elements
 that share a name are combined into a single multiboot image.
 
 The directory given to `goldboot build` (`.` when there's none) is the _context
-directory_: what the registry gets to build from, minus the files git ignores.
+directory_: what the registry gets to build from, minus the files git ignores,
+in submodules too. The build doesn't start if git can't tell which those are.
 The config is the `goldboot.ron` at the top of it, or any other file in it that
 `-f` names, which lets a config use files outside its own directory:
 
