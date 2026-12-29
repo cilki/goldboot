@@ -20,7 +20,7 @@ use crate::builder::{
         unix_users::UnixUsers,
         vm::{Cpus, Memory},
     },
-    preseed::PreseedInstall,
+    preseed::{BootMenu, PreseedInstall},
 };
 
 use super::{BuildImage, BuildOutput};
@@ -111,9 +111,11 @@ impl Debian {
         PreseedInstall {
             os: "debian",
             arch: self.arch.0,
+            menu: BootMenu::Grub,
             kernel_args: "",
-            mirror: MIRROR,
+            answers: MIRROR,
             task: "minimal",
+            late_commands: &[],
             final_commands: &[],
             hostname: &self.hostname,
             users: &self.users,

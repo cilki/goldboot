@@ -14,14 +14,18 @@ pub mod alpine_linux;
 pub mod arch_linux;
 pub mod centos_stream;
 pub mod debian;
+pub mod devuan;
 pub mod fedora;
 pub mod free_bsd;
+pub mod gentoo;
 pub mod haiku;
 pub mod kali;
+pub mod oracle_linux;
 pub mod rocky_linux;
 pub mod tiny_core;
 // pub mod goldboot;
 pub mod nix;
+pub mod open_suse;
 pub mod plan9;
 pub mod pop_os;
 pub mod react_os;
@@ -229,11 +233,15 @@ mod tests {
             "ArchLinux",
             "CentosStream",
             "Debian",
+            "Devuan",
             "Fedora",
             "FreeBsd",
+            "Gentoo",
             "Haiku",
             "Kali",
             "NixOs",
+            "OpenSuse",
+            "OracleLinux",
             "Plan9",
             "PopOs",
             "ReactOs",

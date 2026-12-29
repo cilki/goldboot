@@ -121,13 +121,18 @@ a secret alone doesn't discard checkpoints.
    `exec(...)` only returns the exit code. An OS installed by an `install.sh`
    run in its live system (e.g. `tiny_core`) ends its `build()` with
    `install_from_live_system(...)`, called once a root shell is on the screen.
+   A live system that runs systemd gives its services mount namespaces of
+   their own, which keep what the script mounts after it unmounts it, and can
+   have a firewall that keeps the build from the agent (see `open_suse`).
    An installer that reads its answers from a labeled drive (e.g. Fedora's, with
    `labeled_drive_files`) needs no agent and nothing typed. Distributions
    installed by Anaconda share `KickstartInstall` in `builder/kickstart.rs`,
    and only say where their packages come from (see `rocky_linux`); those
    installed by the Debian installer share `PreseedInstall` in
-   `builder/preseed.rs` the same way (see `kali`). Installers can leave a copy
-   of their answers in the image, so check that no passwords are in it.
+   `builder/preseed.rs` the same way (see `kali`), and say which boot loader
+   their install media has (`BootMenu`: Devuan's is Syslinux). Installers can
+   leave a copy of their answers in the image, so check that no passwords are
+   in it.
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the
@@ -359,9 +364,10 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
    the `iso` field, or `default_iso()` where `iso` is optional (e.g. `debian`,
    `ubuntu`, `alpine_linux`). There, a config that leaves out `iso` gets the
    pinned ISO for the default release, and any other release's ISO is looked
-   up from upstream when the build starts. `rocky_linux`, `alma_linux` and
-   `kali` pin none, because their mirrors only keep the latest ISO where it
-   can be found: every ISO is looked up.
+   up from upstream when the build starts. `rocky_linux`, `alma_linux`,
+   `oracle_linux`, `kali`, `devuan`, `gentoo` and `open_suse` pin none, because
+   their mirrors only keep the latest ISO where it can be found: every ISO is
+   looked up.
 5. Run `cargo check` to confirm everything compiles.
 
 # TODO
@@ -393,6 +399,12 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
   build without the TPM and without the skipped checks, so check that Setup
   gets through the out-of-box experience unattended to the first logon, and
   `debloat`, which runs Win11Debloat's defaults for Windows 11.
+- `oracle_linux` has only been built for amd64. For arm64, which only has the
+  `Uek` kernel, check that the `boot-uek` ISO is found and that the installed
+  system starts that kernel.
+- `open_suse` installs openSUSE's signed boot loader (shim), but its images
+  have only been started with Secure Boot off. Start one on firmware that has
+  Microsoft's keys enrolled.
 - `aur` (`options::aur`) hasn't been through a real build yet; its script was
   tried in an Arch Linux ARM chroot. For `steam_os`, check that a system can be
   installed from SteamOS' repositories to build in, and that what's built fits

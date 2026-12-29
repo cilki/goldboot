@@ -19,7 +19,7 @@ use crate::builder::{
         unix_users::UnixUsers,
         vm::{Cpus, Memory},
     },
-    preseed::PreseedInstall,
+    preseed::{BootMenu, PreseedInstall},
 };
 
 use super::{BuildImage, BuildOutput};
@@ -118,10 +118,13 @@ impl Kali {
         PreseedInstall {
             os: "kali",
             arch: self.arch.0,
+            menu: BootMenu::Grub,
             // What Kali has, which turns off predictable interface names
             kernel_args: "net.ifnames=0",
-            mirror: MIRROR,
+            answers: MIRROR,
             task: "standard",
+            // Kali doesn't start the network services that packages install
+            late_commands: &["in-target systemctl enable ssh"],
             final_commands: FINAL_COMMANDS,
             hostname: &self.hostname,
             users: &self.users,

@@ -1,5 +1,5 @@
-//! The install that Debian and Kali share: their installer reads its answers
-//! from a preseed, fetched over HTTP.
+//! The install that Debian and the distributions made from it share: their
+//! installer reads its answers from a preseed, fetched over HTTP.
 
 use crate::{
     builder::{
@@ -11,23 +11,39 @@ use crate::{
         },
         os::BuildOutput,
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        vnc::VncCmd,
     },
-    input, key, screenshot, wait_text_ocr, wait_text_serial,
+    enter, input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
 use anyhow::Result;
 use goldboot_image::ImageArch;
+
+/// The boot loader of the install media, in whose menu the build gives the
+/// installer its kernel arguments.
+pub enum BootMenu {
+    /// GRUB, with the installer's kernel in the ISO's `install.<arch>`
+    /// directory
+    Grub,
+    /// Syslinux, whose first entry starts the text installer
+    Syslinux,
+}
 
 /// An unattended install with the Debian installer.
 pub struct PreseedInstall<'a> {
     /// What the OS is called in the build's log
     pub os: &'a str,
     pub arch: ImageArch,
+    pub menu: BootMenu,
     /// Arguments for the installer's kernel, besides those every install needs
     pub kernel_args: &'a str,
-    /// The answers (`mirror/...`) for where packages come from
-    pub mirror: &'a str,
+    /// The answers that are the distribution's own: where its packages come
+    /// from (`mirror/...`), and to the questions only its installer asks
+    pub answers: &'a str,
     /// The tasksel task to install
     pub task: &'a str,
+    /// Run by the installer once the system is installed, where `in-target`
+    /// runs a command in that system
+    pub late_commands: &'a [&'a str],
     /// Run in the installed system at the very end, when the build can't log
     /// in again anymore
     pub final_commands: &'a [&'a str],
@@ -71,7 +87,7 @@ d-i netcfg/wireless_wep string
 
 ### Mirror settings
 d-i mirror/country string manual
-{mirror}
+{answers}
 d-i mirror/http/proxy string
 
 ### Account setup
@@ -122,7 +138,7 @@ d-i grub-installer/force-efi-extra-removable boolean true
 d-i finish-install/reboot_in_progress note
 d-i preseed/late_command string {late_command}
 "#,
-            mirror = self.mirror,
+            answers = self.answers,
             task = self.task,
             language = self.locale.language,
             encoding = self.locale.encoding,
@@ -153,8 +169,7 @@ d-i preseed/late_command string {late_command}
             }
         }
 
-        // Kali doesn't start the network services that packages install
-        cmds.push("in-target systemctl enable ssh".to_string());
+        cmds.extend(self.late_commands.iter().map(ToString::to_string));
 
         cmds.push(format!(
             "echo '{}' > {}",
@@ -162,6 +177,50 @@ d-i preseed/late_command string {late_command}
             serial_tty(self.arch)
         ));
         cmds.join("; ")
+    }
+
+    /// What starts the installer with the given kernel arguments from the
+    /// boot menu of the install media.
+    #[rustfmt::skip]
+    fn menu_steps(&self, args: &str) -> Vec<VncCmd> {
+        match self.menu {
+            BootMenu::Grub => {
+                // Where the installer is on the ISO
+                let installer = match self.arch {
+                    ImageArch::Arm64 => "install.a64",
+                    _ => "install.amd",
+                };
+                vec![
+                    // The installer's GRUB menu, whose entries OCR reads unreliably
+                    wait_text_ocr!("GRUB"),
+                    // Edit the text installer's entry: its kernel command line is
+                    // the fourth line, after `setparams`, a blank line, and `set
+                    // background_color`
+                    key!("down"),
+                    input!("e"),
+                    wait_text_ocr!("(?i)setpar"),
+                    key!("down"),
+                    key!("down"),
+                    key!("down"),
+                    // Replace the line, which on Kali has a preseed of its own for a
+                    // system with a desktop
+                    key!("ctrl+a"),
+                    key!("ctrl+k"),
+                    input!(format!("linux /{installer}/vmlinuz {args}")),
+                    key!("ctrl+x"),
+                ]
+            }
+            BootMenu::Syslinux => vec![
+                // The menu waits for a choice. OCR misreads some of it.
+                wait_text_ocr!("Rescue mode"),
+                // Edit the command line of the first entry, the text
+                // installer's, which ends with `--- quiet` like ours
+                key!("tab"),
+                key!("ctrl+w"),
+                key!("ctrl+w"),
+                enter!(args),
+            ],
+        }
     }
 
     /// Install the OS from its netinst ISO.
@@ -177,42 +236,22 @@ d-i preseed/late_command string {late_command}
         let http =
             HttpServer::serve([("preseed.cfg", self.preseed(public_key.trim()).into_bytes())])?;
 
-        // Where the installer is on the ISO
-        let installer = match self.arch {
-            ImageArch::Arm64 => "install.a64",
-            _ => "install.amd",
-        };
-
-        #[rustfmt::skip]
-        qemu.vnc.run(vec![
-            // The installer's GRUB menu, whose entries OCR reads unreliably
-            wait_text_ocr!("GRUB"),
-            // Edit the text installer's entry: its kernel command line is
-            // the fourth line, after `setparams`, a blank line, and `set
-            // background_color`
-            key!("down"),
-            input!("e"),
-            wait_text_ocr!("(?i)setpar"),
-            key!("down"),
-            key!("down"),
-            key!("down"),
-            // Replace the line, which on Kali has a preseed of its own for a
-            // system with a desktop
-            key!("ctrl+a"),
-            key!("ctrl+k"),
-            // The network, and with it the hostname, is set up before the
-            // preseed is fetched. Kali's installer has a hostname of its own,
-            // which only netcfg/hostname overrides. Arguments after `---` go to
-            // the installed system too, so ours go before it.
-            input!(format!(
-                "linux /{installer}/vmlinuz auto=true priority=critical url=http://{}:{}/preseed.cfg netcfg/hostname={} domain= {} --- quiet",
-                HttpServer::ADDRESS, http.port, self.hostname.0, self.kernel_args
-            )),
-            key!("ctrl+x"),
-            // The preseed reports on the serial console when it's done,
-            // then the installer reboots into the installed system
-            wait_text_serial!(self.install_done()),
-        ])?;
+        // The network, and with it the hostname, is set up before the preseed
+        // is fetched. Kali's installer has a hostname of its own, which only
+        // netcfg/hostname overrides. Arguments after `---` go to the installed
+        // system too, so ours go before it.
+        let args = format!(
+            "auto=true priority=critical url=http://{}:{}/preseed.cfg netcfg/hostname={} domain= {} --- quiet",
+            HttpServer::ADDRESS,
+            http.port,
+            self.hostname.0,
+            self.kernel_args
+        );
+        let mut steps = self.menu_steps(&args);
+        // The preseed reports on the serial console when it's done, then the
+        // installer reboots into the installed system
+        steps.push(wait_text_serial!(self.install_done()));
+        qemu.vnc.run(steps)?;
 
         let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
