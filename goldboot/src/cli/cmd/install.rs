@@ -1,4 +1,7 @@
-use crate::boot::{UKI_EFI_PATH, describe_boot_entry, goldboot_efi_path, register_boot_entry};
+use crate::boot::{
+    DEFAULT_EFI_PATH, UKI_EFI_PATH, add_to_boot_order, describe_boot_entry, goldboot_efi_path,
+    register_boot_entry,
+};
 use crate::gpt::PartitionEntry;
 use anyhow::{Context, Result, anyhow, bail};
 use dialoguer::Confirm;
@@ -8,12 +11,14 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use tracing::warn;
 
 use super::registry::{RemoteImage, write_file};
 
 /// The largest file a FAT filesystem can hold.
 const FAT_MAX_FILE_SIZE: u64 = u32::MAX as u64;
+
+/// Where a machine mounts the ESP it boots from.
+const SYSTEM_ESPS: [&str; 3] = ["/boot", "/boot/efi", "/efi"];
 
 /// Where a file to place on the ESP comes from.
 enum Source {
@@ -172,16 +177,26 @@ pub fn run(
         );
     }
 
-    let gb_dir = dest.join("goldboot");
-    let efi_dest = if takeover {
-        #[cfg(target_arch = "aarch64")]
-        let name = "BOOTAA64.EFI";
-        #[cfg(not(target_arch = "aarch64"))]
-        let name = "BOOTX64.EFI";
-        dest.join("EFI/BOOT").join(name)
+    // Firmware boots a disk it has no entry for from the default path. That's
+    // the only way to boot a drive that's plugged into another machine; on this
+    // machine's own disks (a USB disk can be one) that path may be taken, so
+    // goldboot gets an entry.
+    let sysfs = mounted_device(&dest);
+    let portable = !SYSTEM_ESPS.iter().any(|esp| dest == Path::new(esp))
+        && sysfs.as_deref().is_ok_and(is_portable);
+    let efi_dest = dest.join(if takeover || portable {
+        DEFAULT_EFI_PATH.trim_start_matches('\\').replace('\\', "/")
     } else {
-        gb_dir.join("goldboot.efi")
-    };
+        "goldboot/goldboot.efi".into()
+    });
+    if portable && !takeover && efi_dest.exists() {
+        bail!(
+            "{} already exists, and a removable drive only boots from there; pass --takeover to \
+             replace it",
+            efi_dest.display()
+        );
+    }
+    let gb_dir = dest.join("goldboot");
 
     // Every file to write: goldboot.efi first, then the images
     let mut files = vec![InstallFile {
@@ -197,10 +212,7 @@ pub fn run(
     }
     files.retain(|file| !file.is_in_place());
 
-    // When installing to /boot (non-takeover), set BootNext so the firmware boots
-    // goldboot.efi on the next reboot. Takeover mode doesn't need this because
-    // EFI/BOOT/BOOTX64.EFI is already the firmware's default fallback path.
-    let boot_esp = (!takeover && dest == Path::new("/boot")).then(esp_from_boot_mount);
+    let boot_esp = (!takeover && !portable).then(|| sysfs.and_then(|dir| esp_entry(&dir)));
 
     if dryrun || std::io::stdout().is_terminal() {
         if dryrun {
@@ -223,8 +235,9 @@ pub fn run(
         if let Some(esp) = &boot_esp {
             let description = match esp {
                 Ok(esp) => describe_boot_entry(esp, "goldboot", UKI_EFI_PATH, true),
-                Err(err) => Err(anyhow!("{err}")),
+                Err(err) => Err(anyhow!("{err:#}")),
             }
+            .map(|entry| format!("{entry}\n  BootOrder: goldboot at the end, unless it's in there"))
             .unwrap_or_else(|err| format!("  (could not determine EFI variable changes: {err})"));
             println!("\nEFI variables that would be changed:\n{description}");
         }
@@ -249,49 +262,68 @@ pub fn run(
 
     install_files(&files, free.unwrap_or(0))?;
 
-    match boot_esp {
-        Some(Ok(esp)) => {
-            if let Err(err) = register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true) {
-                warn!(error = ?err, "Failed to set BootNext EFI variable; boot entry must be created manually");
-            }
-        }
-        Some(Err(err)) => {
-            warn!(error = ?err, "Failed to discover ESP from /boot mount; BootNext not set");
-        }
-        None => {}
+    if let Some(esp) = boot_esp {
+        esp.and_then(|esp| register_boot_entry(&esp, "goldboot", UKI_EFI_PATH, true))
+            .and_then(add_to_boot_order)
+            .with_context(|| {
+                format!(
+                    "The files are in {}, but the firmware has no boot entry for goldboot.efi; \
+                     create one by hand, or pass --takeover",
+                    dest.display()
+                )
+            })?;
     }
 
     Ok(ExitCode::SUCCESS)
 }
 
-/// Find the partition currently mounted at `/boot`. Used by the `install`
-/// command, which writes goldboot.efi onto the running system's ESP rather
-/// than a freshly-deployed disk. The partition is found through sysfs and read
-/// from its disk's GPT, like the ESPs of deployed disks.
-fn esp_from_boot_mount() -> Result<PartitionEntry> {
+/// The sysfs directory of the block device mounted at `path`.
+fn mounted_device(path: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
-    let dev = std::fs::metadata("/boot")?.dev();
-    if dev == std::fs::metadata("/")?.dev() {
-        bail!("/boot is not a separate mount point");
-    }
-
-    // A partition's sysfs directory sits in its disk's
-    let part = std::fs::canonicalize(format!(
+    let dev = std::fs::metadata(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?
+        .dev();
+    std::fs::canonicalize(format!(
         "/sys/dev/block/{}:{}",
         libc::major(dev),
         libc::minor(dev)
     ))
-    .context("/boot is not on a block device")?;
-    let number: u32 = std::fs::read_to_string(part.join("partition"))
-        .context("/boot is not on a disk partition")?
+    .with_context(|| format!("{} is not on a block device", path.display()))
+}
+
+/// The sysfs directory of the disk that the block device at `sysfs` is on. A
+/// partition's directory sits in its disk's.
+fn disk_of(sysfs: &Path) -> &Path {
+    match sysfs.parent() {
+        Some(disk) if sysfs.join("partition").exists() => disk,
+        _ => sysfs,
+    }
+}
+
+/// Whether the block device at `sysfs` is on a disk that's meant to boot other
+/// machines: removable, on USB (where most disks don't say they're removable),
+/// or an image file on a loop device.
+fn is_portable(sysfs: &Path) -> bool {
+    let disk = disk_of(sysfs);
+    std::fs::read_to_string(disk.join("removable")).is_ok_and(|r| r.trim() == "1")
+        || disk.join("loop").exists()
+        || disk
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with("usb"))
+}
+
+/// The partition at `sysfs`, read from its disk's GPT like the ESPs of deployed
+/// disks.
+fn esp_entry(sysfs: &Path) -> Result<PartitionEntry> {
+    let number: u32 = std::fs::read_to_string(sysfs.join("partition"))
+        .with_context(|| format!("{} is not a disk partition", sysfs.display()))?
         .trim()
         .parse()?;
-    let disk = Path::new("/dev").join(
-        part.parent()
-            .and_then(Path::file_name)
-            .context("/boot's partition has no disk")?,
-    );
+    let name = disk_of(sysfs)
+        .file_name()
+        .context("The partition has no disk")?;
+    let disk = Path::new("/dev").join(name);
 
     let gpt = crate::gpt::read_gpt(&mut std::fs::File::open(&disk)?)?
         .with_context(|| format!("{} has no GPT", disk.display()))?;
@@ -357,6 +389,31 @@ mod tests {
         // Without space for both, the old one has to go first
         assert!(install_files(&files, 99).is_err());
         assert_eq!(std::fs::read_dir(dir.path().join("esp"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn drives_for_other_machines_are_portable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A disk with one partition, whose directory is returned
+        let disk = |path: &str, removable: &str| -> Result<PathBuf> {
+            let disk = dir.path().join(path);
+            let partition = disk.join("part1");
+            std::fs::create_dir_all(&partition)?;
+            std::fs::write(disk.join("removable"), removable)?;
+            std::fs::write(partition.join("partition"), "1\n")?;
+            Ok(partition)
+        };
+        assert!(!is_portable(&disk("pci0/nvme/nvme0/nvme0n1", "0\n")?));
+        assert!(is_portable(&disk("pci0/ata1/block/sdb", "1\n")?));
+        assert!(is_portable(&disk("pci0/usb2/2-1/block/sdc", "0\n")?));
+
+        let image = disk("virtual/block/loop0", "0\n")?;
+        std::fs::create_dir(disk_of(&image).join("loop"))?;
+        assert!(is_portable(&image));
+
+        // Formatted without a partition table
+        assert!(is_portable(&dir.path().join("pci0/ata1/block/sdb")));
         Ok(())
     }
 

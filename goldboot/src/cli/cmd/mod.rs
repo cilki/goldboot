@@ -229,7 +229,9 @@ pub enum Commands {
 
     /// Install goldboot to a boot partition.
     Install {
-        /// Destination path (EFI system partition mount point)
+        /// Destination path (EFI system partition mount point). On one of this
+        /// machine's own disks, goldboot gets a boot entry, which the next
+        /// reboot uses. A removable drive boots goldboot on any machine.
         #[clap(long, default_value = "/boot")]
         dest: String,
 

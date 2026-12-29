@@ -442,10 +442,13 @@ goldboot along with the image to your boot partition:
 goldboot install --include Test
 ```
 
-If you don't have enough storage space under `/boot`, you can alternatively
-install to a USB drive by setting `--dest`.
+If your EFI system partition is mounted somewhere else, such as `/boot/efi`, say
+so with `--dest`. If it doesn't have enough space, you can alternatively install
+to a USB drive with an EFI system partition by setting `--dest` to where it's
+mounted.
 
-Now you should be able to boot into goldboot:
+Now you should be able to boot into goldboot. It starts with a menu of the
+systems on your disks; press F10 there to deploy an image:
 
 <p align="center">
 	<img src="https://raw.githubusercontent.com/goldboot/goldboot/master/.github/images/select_image.png" />

@@ -105,14 +105,15 @@ if [ -e "$esp_var" ]; then
   done
 fi
 
-# Mount goldboot images to /var/lib/goldboot/images
+# Mount goldboot images to /var/lib/goldboot/images. The partition goldboot was
+# booted from comes first: `goldboot install --include` puts images there.
 mkdir -p /var/lib/goldboot/images
 ls /dev
-for dev in /dev/sd?* /dev/vd?* /dev/hd?* /dev/nvme*; do
+for dev in "/dev/disk/by-partuuid/${esp_uuid:-none}" /dev/sd?* /dev/vd?* /dev/hd?* /dev/nvme*; do
   [ -e "$dev" ] || continue
   if mount -o ro "$dev" /var/lib/goldboot/images; then
-    # Check for .gb files at root
-    if ls /var/lib/goldboot/images/*.gb; then
+    # Check for .gb files at root and where `goldboot install` puts them
+    if ls /var/lib/goldboot/images/*.gb || ls /var/lib/goldboot/images/goldboot/*.gb; then
       break
     fi
     umount /var/lib/goldboot/images
