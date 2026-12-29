@@ -27,9 +27,9 @@ use reqwest::{
     Method,
     blocking::{Client as HttpClient, ClientBuilder, RequestBuilder, Response},
 };
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs::File, io::BufReader, ops::Range, path::PathBuf, time::Duration};
+use std::{fs::File, io::BufReader, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 use tracing::warn;
 use url::Url;
 
@@ -121,7 +121,9 @@ fn build_tls_config() -> Result<ClientConfig> {
         }
     }
 
-    Ok(ClientConfig::builder()
+    let provider = Arc::new(default_provider());
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth())
 }
@@ -560,7 +562,7 @@ impl Client {
         // The handshake must not time out, so the timeout is set afterwards
         // through a handle on the same socket
         let control = stream.try_clone()?;
-        let connector = tungstenite::Connector::Rustls(std::sync::Arc::new(build_tls_config()?));
+        let connector = tungstenite::Connector::Rustls(Arc::new(build_tls_config()?));
         let (socket, _) =
             tungstenite::client_tls_with_config(request, stream, None, Some(connector))
                 .map_err(|e| anyhow::anyhow!("failed to open the VM's display: {e}"))?;

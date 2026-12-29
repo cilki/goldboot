@@ -17,7 +17,7 @@ base64 = { version = "0.23", optional = true }
 binrw = "0.15.2"
 # TODO replace with sysinfo once it can get unmounted block devices
 block-utils = { version = "0.11.1", optional = true }
-chrono = "0.4.45"
+chrono = "0.4.46"
 cilki = { version = "0.2.2", optional = true, features = [
   "project-goldboot",
   "terminal-graphics",
@@ -27,8 +27,8 @@ clap = { version = "4.6.10", features = [
   "string",
   "env",
 ], optional = true }
-console = { version = "0.16.7", optional = true }
-dialoguer = { version = "0.12.0", optional = true }
+console = { version = "0.16.8", optional = true }
+dialoguer = { version = "0.12.1", optional = true }
 crc32fast = "1.5"
 libc = "0.2"
 fatfs = "0.3.6"
@@ -46,9 +46,9 @@ reqwest = { workspace = true, features = [
 ] }
 rustls-pemfile = "2"
 webpki-roots = "1.0"
-rustls = { version = "0.23.48" }
+rustls = { version = "0.23.49" }
 roniker = { workspace = true, features = ["lsp"], optional = true }
-serde_json = { version = "1.0.154" }
+serde_json = { version = "1.0.157" }
 slint = { version = "1.19", optional = true, default-features = false, features = [
   "std",
   "compat-1-18",
@@ -57,18 +57,18 @@ slint = { version = "1.19", optional = true, default-features = false, features 
 serde = { workspace = true }
 strum = { workspace = true }
 sysinfo = { version = "0.40.5", optional = true }
-tar = { version = "0.4.46", optional = true }
+tar = { version = "0.4.47", optional = true }
 tempfile = { version = "3.27.0", optional = true }
-tokio = { version = "1.54.1", features = ["full"], optional = true }
+tokio = { version = "1.55.1", features = ["full"], optional = true }
 tracing = { workspace = true }
 tungstenite = { version = "0.30", optional = true, default-features = false, features = [
   "handshake",
   "rustls-tls-webpki-roots",
 ] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }
-uuid = { version = "1.29.3", features = ["v4"] }
-walkdir = { version = "2", optional = true }
+uuid = { version = "1.30.0", features = ["v4"] }
+walkdir = { version = "3", optional = true }
 efivar = "2.0.0"
 
 [build-dependencies]

@@ -24,10 +24,6 @@ struct CommandLine {
 }
 
 pub fn main() -> ExitCode {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .ok();
-
     // UKI mode: Run fullscreen GUI with automatic environment checks and reboot
     #[cfg(feature = "uki")]
     return uki_main();

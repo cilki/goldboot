@@ -16,10 +16,10 @@ async-tftp = "0.4.2"
 axum = { version = "0.8.9", features = ["macros", "ws"] }
 byte-unit = "5.2.6"
 bzip2 = "0.6"
-chrono = "0.4.45"
+chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive", "string"] }
 fatfs = "0.3.6"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 fscommon = "0.1.1"
 futures-util = { version = "0.3", features = ["io"] }
 goldboot = { path = "../goldboot", default-features = false }
@@ -31,7 +31,7 @@ libc = "0.2"
 object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 ocrs = "0.14.0"
 png = "0.18.1"
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
@@ -48,29 +48,29 @@ smart-default = "0.7.1"
 socket2 = { version = "0.6", features = ["all"] }
 # TODO russh
 ssh2 = "0.9.7"
-ssh-key = { version = "0.7.0", features = ["ed25519"] }
+ssh-key = { version = "0.7.1", features = ["ed25519"] }
 strum = { workspace = true }
-tar = "0.4.46"
+tar = "0.4.47"
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 tower-http = { version = "0.7", features = ["limit", "trace", "set-header"] }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 validator = { version = "0.21.0", features = ["derive"] }
 vnc = "0.4.0"
-walkdir = "2"
+walkdir = "3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zstd = { workspace = true }
 
 [build-dependencies]
 fatfs = "0.3.6"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 roniker = { workspace = true, features = ["analyze"] }
-serde_json = "1.0.154"
-walkdir = "2"
+serde_json = "1.0.157"
+walkdir = "3"
 
 [dev-dependencies]
 goldboot-image = { path = "../goldboot-image", version = "0.0.5", features = ["test-fixtures"] }

@@ -8,12 +8,12 @@ resolver = "3"
 [workspace.dependencies]
 anyhow = "1.0.105"
 hex = "0.4.3"
-rand = "0.10.4"
+rand = "0.10.5"
 regex = "1.13.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 strum = { version = "0.28.0", features = ["derive"] }
-tracing = "0.1.44"
-zstd = "0.14.5"
+tracing = "0.1.45"
+zstd = "0.14.6"
 reqwest = "0.13.5"
 roniker = "0.7.0"
