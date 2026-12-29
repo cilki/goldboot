@@ -68,6 +68,7 @@ tungstenite = { version = "0.30", optional = true, default-features = false, fea
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+walkdir = { version = "2", optional = true }
 efivar = "2.0.0"
 
 [build-dependencies]
@@ -99,6 +100,7 @@ cli = [
   "dep:tar",
   "dep:tempfile",
   "dep:tokio",
+  "dep:walkdir",
 ]
 
 # The Slint UI (ui/) shared by the desktop GUI and UKI mode. It needs one of

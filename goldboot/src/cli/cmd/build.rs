@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 use tracing::debug;
+use walkdir::WalkDir;
 
 // One argument per command-line option
 #[allow(clippy::too_many_arguments)]
@@ -153,94 +154,73 @@ fn git_ignored(dir: &Path) -> HashSet<PathBuf> {
 /// and what git ignores (build results, files kept out of the repository
 /// because they're secret). Symlinks are followed so the registry receives
 /// real files. What can't be sent as one (sockets, links to nothing) or has no
-/// end (links to a directory they're in) is left out. `config` is the config file's path in the directory, and
-/// `decrypted` the content archived in place of its own.
+/// end (links to a directory they're in) is left out. `config` is the config
+/// file's path in the directory, and `decrypted` the content archived in place
+/// of its own.
 fn archive_context(dir: &Path, config: &Path, decrypted: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut ignored = git_ignored(dir);
     // A build can't do without its config
     ignored.remove(config);
     debug!(count = ignored.len(), "Skipping what git ignores");
 
-    let mut archive = tar::Builder::new(Vec::new());
-    archive.follow_symlinks(true);
-    append_dir(
-        &mut archive,
-        dir,
-        Path::new(""),
-        &ignored,
-        decrypted.map(|content| (config, content)),
-        &mut Vec::new(),
-    )?;
-    Ok(archive.into_inner()?)
-}
-
-/// `parents` are the real paths of the directories `dir` was reached through.
-fn append_dir(
-    archive: &mut tar::Builder<Vec<u8>>,
-    dir: &Path,
-    prefix: &Path,
-    ignored: &HashSet<PathBuf>,
-    replacement: Option<(&Path, &[u8])>,
-    parents: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let real = dir
-        .canonicalize()
-        .with_context(|| format!("resolve {}", dir.display()))?;
-    if parents.contains(&real) {
+    let name_of = |path: &Path| path.strip_prefix(dir).unwrap_or(path).to_path_buf();
+    let skipped = |path: &Path| path.ends_with(".git") || ignored.contains(&name_of(path));
+    let leave_out = |path: &Path, reason: &str| {
         eprintln!(
-            "Leaving {} out of the build context: it's a link to a directory it's in",
-            dir.display()
-        );
-        return Ok(());
-    }
-    parents.push(real);
+            "Leaving {} out of the build context: {reason}",
+            path.display()
+        )
+    };
 
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let entry = entry?;
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        let name = prefix.join(entry.file_name());
-        if ignored.contains(&name) {
+    let mut archive = tar::Builder::new(Vec::new());
+    let entries = WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| !skipped(entry.path()));
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                // Links that can't be followed don't go through the filter
+                match e.path() {
+                    Some(path) if skipped(path) => {}
+                    Some(path) if e.loop_ancestor().is_some() => {
+                        leave_out(path, "it's a link to a directory it's in")
+                    }
+                    // Emacs keeps a link to nothing next to a file with
+                    // unsaved changes
+                    Some(path)
+                        if path.is_symlink()
+                            && e.io_error().map(|e| e.kind()) == Some(ErrorKind::NotFound) =>
+                    {
+                        leave_out(path, "it's a link to nothing")
+                    }
+                    _ => return Err(e.into()),
+                }
+                continue;
+            }
+        };
+        if entry.file_type().is_dir() {
             continue;
         }
         let path = entry.path();
-        // Follows symlinks, so what they lead to is included
-        let file_type = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata.file_type(),
-            // Emacs keeps a link to nothing next to a file with unsaved changes
-            Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
-                eprintln!(
-                    "Leaving {} out of the build context: it's a link to nothing",
-                    path.display()
-                );
-                continue;
-            }
-            Err(e) => return Err(e).with_context(|| format!("archive {}", path.display())),
-        };
-        if file_type.is_dir() {
-            append_dir(archive, &path, &name, ignored, replacement, parents)?;
-        } else if let Some((_, content)) = replacement.filter(|(path, _)| *path == name) {
+        let name = name_of(path);
+        if let Some(content) = decrypted.filter(|_| name == config) {
             let mut header = tar::Header::new_gnu();
             header.set_size(content.len() as u64);
             header.set_mode(0o600);
             header.set_cksum();
-            archive
-                .append_data(&mut header, &name, content)
-                .with_context(|| format!("archive {}", path.display()))?;
-        } else if file_type.is_file() {
-            archive
-                .append_path_with_name(&path, &name)
-                .with_context(|| format!("archive {}", path.display()))?;
+            archive.append_data(&mut header, &name, content)
+        } else if entry.file_type().is_file() {
+            archive.append_path_with_name(path, &name)
         } else {
-            eprintln!(
-                "Leaving {} out of the build context: it's not a regular file",
-                path.display()
-            );
+            leave_out(path, "it's not a regular file");
+            Ok(())
         }
+        .with_context(|| format!("archive {}", path.display()))?;
     }
-    parents.pop();
-    Ok(())
+    Ok(archive.into_inner()?)
 }
 
 /// Print a build's log from `offset` until it finishes or holds, then report

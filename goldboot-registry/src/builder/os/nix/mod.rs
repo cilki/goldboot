@@ -10,6 +10,7 @@ use std::{
 };
 use tracing::info;
 use validator::{Validate, ValidationError};
+use walkdir::WalkDir;
 
 use crate::{
     builder::{
@@ -418,7 +419,7 @@ impl FlakeRef {
         // Only what a flake keeps of a file: its content and whether it's
         // executable
         archive.mode(tar::HeaderMode::Deterministic);
-        append_tree(&mut archive, &dir, Path::new(""), config.as_deref())
+        append_tree(&mut archive, &dir, config.as_deref())
             .with_context(|| format!("failed to archive the flake at '{}'", path.display()))?;
         Ok(archive.into_inner()?)
     }
@@ -426,27 +427,13 @@ impl FlakeRef {
 
 impl Prompt for FlakeRef {}
 
-/// Add everything in a directory to an archive, under `prefix`, except the
-/// file at `skip`.
-fn append_tree(
-    archive: &mut tar::Builder<Vec<u8>>,
-    dir: &Path,
-    prefix: &Path,
-    skip: Option<&Path>,
-) -> Result<()> {
-    let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+/// Add everything in a directory to an archive, except the file at `skip`.
+fn append_tree(archive: &mut tar::Builder<Vec<u8>>, dir: &Path, skip: Option<&Path>) -> Result<()> {
+    for entry in WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+        let entry = entry?;
         let path = entry.path();
-        if Some(path.as_path()) == skip {
-            continue;
-        }
-        let name = prefix.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            archive.append_dir(&name, &path)?;
-            append_tree(archive, &path, &name, skip)?;
-        } else {
-            archive.append_path_with_name(&path, &name)?;
+        if Some(path) != skip {
+            archive.append_path_with_name(path, path.strip_prefix(dir)?)?;
         }
     }
     Ok(())

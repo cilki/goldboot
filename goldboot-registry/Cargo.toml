@@ -61,6 +61,7 @@ url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 validator = { version = "0.21.0", features = ["derive"] }
 vnc = "0.4.0"
+walkdir = "2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zstd = { workspace = true }
 

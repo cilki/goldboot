@@ -30,6 +30,7 @@ use std::{
 };
 use tracing::{Event, Level, Subscriber, error, field::Visit, info, warn};
 use tracing_subscriber::{Layer, layer::Context as LayerContext};
+use walkdir::WalkDir;
 
 /// How many finished builds stay inspectable before the oldest are forgotten.
 const MAX_FINISHED_BUILDS: usize = 10;
@@ -473,15 +474,13 @@ impl BuildManager {
 }
 
 /// Copy a directory and everything in it.
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    for entry in WalkDir::new(from) {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        let target = to.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
+        let target = to.join(entry.path().strip_prefix(from)?);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.path_is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
         } else {
             std::fs::copy(entry.path(), &target)?;

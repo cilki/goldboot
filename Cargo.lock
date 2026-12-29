@@ -2761,6 +2761,7 @@ dependencies = [
  "tungstenite 0.30.0",
  "url",
  "uuid",
+ "walkdir",
  "webpki-roots 1.0.12",
 ]
 
