@@ -75,6 +75,10 @@ impl PreseedInstall<'_> {
 
         format!(
             r#"#_preseed_V1
+# Shows that the install is getting somewhere: the installer itself only uses
+# the serial console on machines without a screen of their own
+d-i preseed/early_command string tail -f /var/log/syslog </dev/null >{tty} 2>/dev/null &
+
 ### Localization
 d-i debian-installer/locale string {language}.{encoding}
 d-i keyboard-configuration/xkb-keymap select {keyboard}
@@ -138,6 +142,7 @@ d-i grub-installer/force-efi-extra-removable boolean true
 d-i finish-install/reboot_in_progress note
 d-i preseed/late_command string {late_command}
 "#,
+            tty = serial_tty(self.arch),
             answers = self.answers,
             task = self.task,
             language = self.locale.language,
@@ -171,9 +176,12 @@ d-i preseed/late_command string {late_command}
 
         cmds.extend(self.late_commands.iter().map(ToString::to_string));
 
+        // The installer logs these commands before it runs them, and the log
+        // goes to the serial console too: the quotes keep the message apart
+        // from the command
         cmds.push(format!(
-            "echo '{}' > {}",
-            self.install_done(),
+            "echo 'goldboot: {}' installed > {}",
+            self.os,
             serial_tty(self.arch)
         ));
         cmds.join("; ")
@@ -266,5 +274,44 @@ d-i preseed/late_command string {late_command}
         }
         qemu.shutdown(ssh, "poweroff")?;
         Ok(BuildOutput::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_is_followed_on_the_serial_console() {
+        for (arch, tty) in [
+            (ImageArch::Amd64, "/dev/ttyS0"),
+            (ImageArch::Arm64, "/dev/ttyAMA0"),
+        ] {
+            let install = PreseedInstall {
+                os: "debian",
+                arch,
+                menu: BootMenu::Grub,
+                kernel_args: "",
+                answers: "",
+                task: "minimal",
+                late_commands: &[],
+                final_commands: &[],
+                hostname: &Hostname::default(),
+                users: &UnixUsers::with_root("root"),
+                packages: None,
+                timezone: &Timezone::default(),
+                locale: &Locale::default(),
+                ntp: &Ntp::default(),
+            };
+            let preseed = install.preseed("key");
+            assert!(
+                preseed.contains(&format!("tail -f /var/log/syslog </dev/null >{tty}")),
+                "{preseed}"
+            );
+            // The log has the commands of the preseed in it, which must not
+            // pass for the message that the install is done
+            assert!(preseed.contains(&format!("installed > {tty}")), "{preseed}");
+            assert!(!preseed.contains(&install.install_done()), "{preseed}");
+        }
     }
 }
