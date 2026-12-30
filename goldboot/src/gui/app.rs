@@ -7,7 +7,7 @@
 
 use super::{
     App, Hotkey, InfoRow, ListItem, Options, Page, block_grid, console, display, format,
-    state::{AppState, BlockState, SelectedImage, scan_block_devices},
+    state::{AppState, BlockState, SelectedImage, scan_block_devices, scan_local_images},
 };
 use crate::registry::{
     Client,
@@ -1647,6 +1647,8 @@ impl Controller {
             Next::Back => {
                 self.next = None;
                 self.state.write_progress = None;
+                // The ones on the disk that was written are gone
+                self.state.images = scan_local_images();
                 self.page = Page::Images;
             }
         }

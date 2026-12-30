@@ -889,13 +889,13 @@ fn open_dest(dest: &Path, size: u64) -> Result<File> {
 }
 
 /// Reads byte ranges of a file back-to-back.
-struct RangeReader {
+pub struct RangeReader {
     current: Take<File>,
     rest: std::vec::IntoIter<Range<u64>>,
 }
 
 impl RangeReader {
-    fn open(path: &Path, ranges: Vec<Range<u64>>) -> Result<Self> {
+    pub fn open(path: &Path, ranges: Vec<Range<u64>>) -> Result<Self> {
         Ok(Self {
             current: File::open(path)?.take(0),
             rest: ranges.into_iter(),

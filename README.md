@@ -454,7 +454,8 @@ systems on your disks; press F10 there to deploy an image:
 	<img src="https://raw.githubusercontent.com/goldboot/goldboot/master/.github/images/select_image.png" />
 </p>
 
-Select the source image and target disk and off you go.
+Select the source image and target disk and off you go. The disk can be the one
+that has the image on it, as long as the image (compressed) fits in memory.
 
 ## Configuring `goldboot.ron` the easy way
 

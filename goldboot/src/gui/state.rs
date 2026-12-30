@@ -1,12 +1,20 @@
-use crate::fs::resize_partition_fs;
+use crate::fs::{is_in_use, resize_partition_fs};
 use crate::gpt::fit_to_disk;
+use crate::gui::format;
 use crate::registry::Client;
 use crate::registry::protocol::RegistryImageEntry;
-use goldboot_image::{ImageHandle, Manifest};
+use anyhow::{Context, ensure};
+use goldboot_image::{ImageHandle, Manifest, RangeReader};
+use std::io::{Cursor, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, error, warn};
+
+/// Where local images are, unless `$GOLDBOOT_IMAGE_DIR` says otherwise. The
+/// init of goldboot.efi mounts the filesystem that has some here.
+const IMAGE_DIR: &str = "/var/lib/goldboot/images";
 
 /// What the user picked on the SelectImage screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +175,9 @@ pub struct AppState {
 
     // Image writing progress (shared with write thread)
     pub write_progress: Option<Arc<Mutex<WriteProgress>>>,
+    /// The local image last written. Its file is gone when that was to the
+    /// disk it was on.
+    written_image: Option<Arc<Manifest>>,
 
     /// Non-loopback IP addresses gathered once at startup, shown in the GUI corner.
     #[cfg(feature = "uki")]
@@ -285,8 +296,8 @@ pub(crate) fn scan_block_devices() -> Vec<block_utils::Device> {
 
 /// Find `.gb` files that can be written without a registry, such as the ones
 /// `goldboot install --include` places on the ESP. Searches
-/// `$GOLDBOOT_IMAGE_DIR` (default `/var/lib/goldboot/images`).
-fn scan_local_images() -> Vec<ImageHandle> {
+/// `$GOLDBOOT_IMAGE_DIR` (default [`IMAGE_DIR`]).
+pub(crate) fn scan_local_images() -> Vec<ImageHandle> {
     fn scan(dir: &Path, depth: usize, out: &mut Vec<ImageHandle>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -311,8 +322,7 @@ fn scan_local_images() -> Vec<ImageHandle> {
         }
     }
 
-    let directory = std::env::var("GOLDBOOT_IMAGE_DIR")
-        .unwrap_or_else(|_| "/var/lib/goldboot/images".to_string());
+    let directory = std::env::var("GOLDBOOT_IMAGE_DIR").unwrap_or_else(|_| IMAGE_DIR.to_string());
     let mut images = Vec::new();
     scan(Path::new(&directory), 2, &mut images);
     debug!(count = images.len(), directory, "Found local images");
@@ -331,6 +341,7 @@ impl AppState {
             registry_client: None,
             registry_images: Vec::new(),
             write_progress: None,
+            written_image: None,
             #[cfg(feature = "uki")]
             ip_addresses: collect_ip_addresses(),
             #[cfg(feature = "uki")]
@@ -399,9 +410,25 @@ impl AppState {
     fn start_local_write(&mut self, image_id: &str) -> Result<(), String> {
         let device = self.selected_device_path()?;
         let (path, manifest) = self.load_local_image(image_id)?;
+        let manifest = Arc::new(manifest);
+        self.written_image = Some(manifest.clone());
         let progress = self.new_progress(manifest.geometry());
         spawn_write(device, progress, move |device_path, record| {
-            manifest.write_from(&path, device_path, record)
+            if !is_in_use(device_path)? {
+                return manifest.write_from(&path, device_path, record);
+            }
+            // The image may be on the very disk it's written to, like the ones
+            // `goldboot install` puts next to goldboot.efi
+            manifest.write(
+                |ranges| {
+                    let clusters = read_into_memory(&path, ranges)?;
+                    #[cfg(feature = "uki")]
+                    unmount_images();
+                    Ok(Cursor::new(clusters))
+                },
+                device_path,
+                record,
+            )
         });
         Ok(())
     }
@@ -434,7 +461,10 @@ impl AppState {
     pub fn start_verify(&mut self, verify_only: bool) -> Result<(), String> {
         let image_id = self.selected_local_id()?;
         let device_path = self.selected_device_path()?;
-        let (_, manifest) = self.load_local_image(&image_id)?;
+        let manifest = match &self.written_image {
+            Some(manifest) if !verify_only => manifest.clone(),
+            _ => Arc::new(self.load_local_image(&image_id)?.1),
+        };
         let progress = self.new_progress(manifest.geometry());
         if let Ok(mut p) = progress.lock() {
             p.verifying = true;
@@ -480,6 +510,43 @@ impl AppState {
         let progress = Arc::new(Mutex::new(WriteProgress::new(clusters, block_size)));
         self.write_progress = Some(progress.clone());
         progress
+    }
+}
+
+/// Read ranges of an image's file that is about to be overwritten.
+fn read_into_memory(image: &Path, ranges: Vec<Range<u64>>) -> anyhow::Result<Vec<u8>> {
+    /// What to leave for writing the image. Running out of memory halfway
+    /// through would leave the disk with neither system.
+    const RESERVE: u64 = 256 << 20;
+
+    let needed: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    let mut system = sysinfo::System::new()?;
+    system.refresh_memory();
+    let available = system.available_memory().saturating_sub(RESERVE);
+    ensure!(
+        needed <= available,
+        "The disk is in use, so the image has to be read into memory before the disk is \
+         overwritten. That takes {}, but only {} is available. Nothing was written: use an \
+         image on another drive or in a registry.",
+        format::size(needed),
+        format::size(available),
+    );
+
+    let mut clusters = Vec::with_capacity(needed as usize);
+    RangeReader::open(image, ranges)?
+        .read_to_end(&mut clusters)
+        .context("Failed to read the image into memory")?;
+    ensure!(clusters.len() as u64 == needed, "The image is incomplete");
+    Ok(clusters)
+}
+
+/// Unmount the filesystem the images are on, so that the kernel can go by the
+/// new partitions once its disk is overwritten.
+#[cfg(feature = "uki")]
+fn unmount_images() {
+    match std::process::Command::new("umount").arg(IMAGE_DIR).status() {
+        Ok(status) if status.success() => {}
+        result => warn!(?result, "Failed to unmount {IMAGE_DIR}"),
     }
 }
 
@@ -540,6 +607,19 @@ mod tests {
         progress.record_cluster(2, None);
         assert_eq!(progress.block_states, [Verified, Failed, Active, Pending]);
         assert_eq!(progress.percentage(), 0.5);
+    }
+
+    #[test]
+    fn image_ranges_are_read_into_memory() {
+        let mut image = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut image, b"0123456789").unwrap();
+        let read = |ranges: &[Range<u64>]| read_into_memory(image.path(), ranges.to_vec());
+
+        assert_eq!(read(&[1..3, 6..10]).unwrap(), b"126789");
+        // Nothing may be missing by the time the disk is written
+        assert!(read(&[1..3, 6..11]).is_err());
+        let error = read(&[0..1 << 60]).unwrap_err().to_string();
+        assert!(error.contains("Nothing was written"), "{error}");
     }
 
     /// A write that fails still finishes, so the UI offers a way out of it,
