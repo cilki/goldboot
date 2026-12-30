@@ -6,7 +6,7 @@ use crate::pxe::{PxeError, PxeState};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Extension, Path},
-    http::{HeaderValue, StatusCode, header},
+    http::header,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -22,15 +22,14 @@ pub fn router() -> Router {
 }
 
 fn parse_mac(mac: &str) -> Result<MacAddress, ApiError> {
-    mac.parse()
-        .map_err(|e: anyhow::Error| ApiError::bad_request(e.to_string()))
+    mac.parse().map_err(ApiError::bad_request)
 }
 
 impl From<PxeError> for ApiError {
     fn from(e: PxeError) -> Self {
         match e {
-            PxeError::NoImage(_) => ApiError::not_found(e.to_string()),
-            PxeError::NoStub(_) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            PxeError::NoImage(_) => ApiError::not_found(e),
+            PxeError::NoStub(_) => ApiError::unprocessable(e),
             PxeError::Internal(e) => e.into(),
         }
     }
@@ -38,11 +37,10 @@ impl From<PxeError> for ApiError {
 
 /// `GET /v1/pxe/:mac` — the image that the machine netboots.
 pub async fn show(
-    state: Extension<Arc<PxeState>>,
+    Extension(state): Extension<Arc<PxeState>>,
     Path(mac): Path<String>,
 ) -> Result<Json<PxeResponse>, ApiError> {
     let mac = parse_mac(&mac)?;
-    let state = state.0.clone();
     let target = blocking(move || Ok(state.target(mac)?)).await?;
     Ok(Json(PxeResponse {
         mac: mac.to_string(),
@@ -53,21 +51,17 @@ pub async fn show(
 
 /// `GET /v1/pxe/:mac/uki` — the assembled UKI as an EFI binary.
 pub async fn uki(
-    state: Extension<Arc<PxeState>>,
+    Extension(state): Extension<Arc<PxeState>>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
     Path(mac): Path<String>,
 ) -> Result<Response, ApiError> {
     let mac = parse_mac(&mac)?;
-    let state = state.0.clone();
     let uki = blocking(move || Ok(state.uki_for_mac(mac, client.ip())?)).await?;
 
     Ok((
         // UEFI HTTP boot goes by this type, because the URL doesn't end in
         // `.efi`: it doesn't boot what it can't tell is an EFI binary
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/efi"),
-        )],
+        [(header::CONTENT_TYPE, "application/efi")],
         uki,
     )
         .into_response())

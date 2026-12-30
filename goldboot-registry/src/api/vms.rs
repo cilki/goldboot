@@ -12,7 +12,7 @@ use axum::{
         Extension, Path,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -39,10 +39,9 @@ fn find(manager: &VmManager, id: &str) -> Result<Arc<TestVm>, ApiError> {
 
 /// `POST /v1/vms` — boot an image from the library.
 pub async fn create(
-    manager: Extension<Arc<VmManager>>,
+    Extension(manager): Extension<Arc<VmManager>>,
     Json(request): Json<StartTestVmRequest>,
 ) -> Result<(StatusCode, Json<TestVmStatus>), ApiError> {
-    let manager = manager.0.clone();
     let vm = blocking(move || manager.start(&request.name, &request.tag)).await?;
 
     info!(event = "vm.start", vm = %vm.id, image = %vm.name, tag = %vm.tag);
@@ -85,17 +84,11 @@ pub async fn screenshot(
 ) -> Result<Response, ApiError> {
     let vm = find(&manager, &id)?;
     let png = blocking(move || {
-        let screen = vm
-            .screen()
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        let screen = vm.screen().map_err(ApiError::conflict)?;
         Ok(screen.to_png()?)
     })
     .await?;
-    Ok((
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
-        png,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }
 
 /// `POST /v1/vms/:id/power` — press the VM's reset or power button.
@@ -105,11 +98,7 @@ pub async fn power(
     Json(request): Json<PowerRequest>,
 ) -> Result<StatusCode, ApiError> {
     let vm = find(&manager, &id)?;
-    blocking(move || {
-        vm.power(request.action)
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))
-    })
-    .await?;
+    blocking(move || vm.power(request.action).map_err(ApiError::conflict)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

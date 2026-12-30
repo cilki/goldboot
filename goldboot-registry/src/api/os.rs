@@ -10,7 +10,7 @@ use crate::builder::{
 use axum::{
     Json, Router,
     extract::Path,
-    http::{HeaderValue, header},
+    http::header,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -70,10 +70,7 @@ fn configure(
                     notice: prompter.notice.take(),
                 }),
                 // An answer was rejected
-                None => Err(ApiError::new(
-                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("{e:#}"),
-                )),
+                None => Err(ApiError::unprocessable(e)),
             };
         }
     }
@@ -128,14 +125,7 @@ pub async fn config(
 
 /// `GET /v1/schema`
 pub async fn schema() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        SCHEMA,
-    )
-        .into_response()
+    ([(header::CONTENT_TYPE, "application/json")], SCHEMA).into_response()
 }
 
 #[cfg(test)]

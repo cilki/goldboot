@@ -1,22 +1,18 @@
 //! Build endpoints: start a build from an uploaded context, then observe and
 //! drive its VM.
 
-use super::{ApiError, blocking};
+use super::{ApiError, Upload, blocking};
 use crate::{
-    builder::{
-        qemu,
-        session::{HoldRequest, VmHandle},
-    },
+    builder::{qemu, session::HoldRequest},
     builds::{Build, BuildManager, BuildRequest},
 };
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Query, Request},
-    http::{HeaderValue, StatusCode, header},
+    extract::{Extension, Path, Query},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::TryStreamExt;
 use goldboot::registry::protocol::{
     BuildListResponse, BuildLogResponse, BuildState, BuildStatus, CheckpointRequest,
     ContinueRequest, HistoryResponse, InputRequest, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER,
@@ -38,8 +34,15 @@ pub fn router() -> Router {
         .route("/v1/builds/{id}/text", get(text))
         .route("/v1/builds/{id}/serial", get(serial))
         .route("/v1/builds/{id}/input", post(input))
-        .route("/v1/builds/{id}/checkpoint", post(checkpoint))
-        .route("/v1/builds/{id}/restore", post(restore))
+        // Later builds of the same image resume from the newest checkpoint
+        .route(
+            "/v1/builds/{id}/checkpoint",
+            post(|manager, id, request| snapshot(manager, id, request, qemu::save_checkpoint)),
+        )
+        .route(
+            "/v1/builds/{id}/restore",
+            post(|manager, id, request| snapshot(manager, id, request, qemu::load_checkpoint)),
+        )
         .route("/v1/builds/{id}/history", get(history))
         .route("/v1/builds/{id}/continue", post(resume))
 }
@@ -66,25 +69,17 @@ pub struct CreateParams {
 /// `name`. The config is `goldboot.ron` at the top of the archive, or else
 /// the file at the path `config`.
 pub async fn create(
-    manager: Extension<Arc<BuildManager>>,
+    Extension(manager): Extension<Arc<BuildManager>>,
     Query(params): Query<CreateParams>,
-    req: Request,
+    Upload(body): Upload,
 ) -> Result<(StatusCode, Json<BuildListResponse>), ApiError> {
-    let manager = manager.0.clone();
-    let body = tokio_util::io::StreamReader::new(
-        req.into_body()
-            .into_data_stream()
-            .map_err(std::io::Error::other),
-    );
-
     let builds = blocking(move || {
         let id = BuildManager::new_id();
         let context_dir = manager.context_dir(&id);
 
         // Unpacking refuses entries that would land outside the directory
-        let unpacked = std::fs::create_dir_all(&context_dir).and_then(|_| {
-            tar::Archive::new(tokio_util::io::SyncIoBridge::new(body)).unpack(&context_dir)
-        });
+        let unpacked = std::fs::create_dir_all(&context_dir)
+            .and_then(|_| tar::Archive::new(body).unpack(&context_dir));
         if let Err(e) = unpacked {
             let _ = std::fs::remove_dir_all(&context_dir);
             return Err(ApiError::bad_request(format!(
@@ -207,15 +202,11 @@ pub async fn screenshot(
     let rect = params.rect.as_deref().map(parse_rect).transpose()?;
 
     let (png, hash, width, height) = blocking(move || {
-        let screen = build
-            .screen()
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        let screen = build.screen().map_err(ApiError::conflict)?;
         let trimmed;
         let screen = match rect {
             Some(rect) => {
-                trimmed = screen
-                    .trim(rect)
-                    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+                trimmed = screen.trim(rect).map_err(ApiError::bad_request)?;
                 &trimmed
             }
             None => &*screen,
@@ -224,18 +215,13 @@ pub async fn screenshot(
     })
     .await?;
 
-    let mut response = (
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+    Ok((
+        [(header::CONTENT_TYPE, "image/png")],
+        [(SCREEN_HASH_HEADER, hash)],
+        [(SCREEN_WIDTH_HEADER, width), (SCREEN_HEIGHT_HEADER, height)],
         png,
     )
-        .into_response();
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&hash) {
-        headers.insert(SCREEN_HASH_HEADER, value);
-    }
-    headers.insert(SCREEN_WIDTH_HEADER, HeaderValue::from(width));
-    headers.insert(SCREEN_HEIGHT_HEADER, HeaderValue::from(height));
-    Ok(response)
+        .into_response())
 }
 
 /// `GET /v1/builds/:id/text` — the text on the VM's screen, as OCR (and
@@ -246,9 +232,7 @@ pub async fn text(
 ) -> Result<Json<TextResponse>, ApiError> {
     let build = find(&manager, &id)?;
     let text = blocking(move || {
-        let screen = build
-            .screen()
-            .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        let screen = build.screen().map_err(ApiError::conflict)?;
         Ok(screen.ocr_text()?)
     })
     .await?;
@@ -271,11 +255,11 @@ pub async fn input(
             timeout: request.timeout.map(Duration::from_secs),
             reply,
         })
-        .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        .map_err(ApiError::conflict)?;
 
     blocking(move || match result.recv() {
         Ok(Ok(())) => Ok(StatusCode::NO_CONTENT),
-        Ok(Err(message)) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)),
+        Ok(Err(message)) => Err(ApiError::unprocessable(message)),
         // The build thread dropped the request without serving it
         Err(_) => Err(ApiError::conflict(
             "the build stopped being held before running the steps",
@@ -284,47 +268,27 @@ pub async fn input(
     .await
 }
 
-/// The VM of a held build. Snapshots are only taken while held so they can't
-/// race with the build script.
-fn held_vm(build: &Build) -> Result<VmHandle, ApiError> {
+/// `POST /v1/builds/:id/checkpoint` and `POST /v1/builds/:id/restore` —
+/// snapshot the VM of a held build, or roll it back to a snapshot. Only while
+/// it's held, so this can't race with the build script.
+async fn snapshot(
+    manager: Extension<Arc<BuildManager>>,
+    Path(id): Path<String>,
+    Json(request): Json<CheckpointRequest>,
+    action: fn(&std::path::Path, &str) -> anyhow::Result<()>,
+) -> Result<StatusCode, ApiError> {
+    let build = find(&manager, &id)?;
     if build.session.state() != BuildState::Held {
         return Err(ApiError::conflict("build is not held"));
     }
-    build
+    let vm = build
         .session
         .vm()
-        .ok_or_else(|| ApiError::conflict("the build has no VM"))
-}
-
-/// `POST /v1/builds/:id/checkpoint` — snapshot the VM. Later builds of the
-/// same image resume from the newest snapshot.
-pub async fn checkpoint(
-    manager: Extension<Arc<BuildManager>>,
-    Path(id): Path<String>,
-    Json(request): Json<CheckpointRequest>,
-) -> Result<StatusCode, ApiError> {
-    let vm = held_vm(&*find(&manager, &id)?)?;
+        .ok_or_else(|| ApiError::conflict("the build has no VM"))?;
     blocking(move || {
-        qemu::save_checkpoint(&vm.qmp_socket, &request.name).map_err(|e| {
-            warn!(error = ?e, "checkpoint failed");
-            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}"))
-        })
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /v1/builds/:id/restore` — roll the VM back to a snapshot.
-pub async fn restore(
-    manager: Extension<Arc<BuildManager>>,
-    Path(id): Path<String>,
-    Json(request): Json<CheckpointRequest>,
-) -> Result<StatusCode, ApiError> {
-    let vm = held_vm(&*find(&manager, &id)?)?;
-    blocking(move || {
-        qemu::load_checkpoint(&vm.qmp_socket, &request.name).map_err(|e| {
-            warn!(error = ?e, "restore failed");
-            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}"))
+        action(&vm.qmp_socket, &request.name).map_err(|e| {
+            warn!(error = ?e, "checkpoint or restore failed");
+            ApiError::unprocessable(e)
         })
     })
     .await?;
@@ -352,6 +316,6 @@ pub async fn resume(
         .send(HoldRequest::Continue {
             retry: request.retry,
         })
-        .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+        .map_err(ApiError::conflict)?;
     Ok(StatusCode::NO_CONTENT)
 }

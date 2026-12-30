@@ -1,6 +1,6 @@
 //! Image endpoints: list, manifest, clusters, pull, screenshot, push, delete.
 
-use super::{ApiError, blocking};
+use super::{ApiError, Upload, blocking};
 use crate::{
     pxe::targets::{Target, Targets},
     storage::Storage,
@@ -10,8 +10,8 @@ use anyhow::Result;
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Extension, Path, Request},
-    http::{HeaderValue, StatusCode, header},
+    extract::{Extension, Path},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::{Stream, StreamExt, TryStreamExt};
@@ -25,8 +25,9 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 /// `GET /v1/images`
-pub async fn list(storage: Extension<Arc<Storage>>) -> Result<Json<ImageListResponse>, ApiError> {
-    let storage = storage.0.clone();
+pub async fn list(
+    Extension(storage): Extension<Arc<Storage>>,
+) -> Result<Json<ImageListResponse>, ApiError> {
     let images = blocking(move || {
         let mut images = Vec::new();
         for (name, tag) in storage.list()? {
@@ -66,7 +67,7 @@ pub(crate) fn existing_image(
 ) -> Result<PathBuf, ApiError> {
     let path = storage
         .image_path(name, tag)
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        .map_err(ApiError::bad_request)?;
     if !path.exists() {
         return Err(ApiError::not_found(format!(
             "no image {name}:{tag} in the registry"
@@ -77,30 +78,22 @@ pub(crate) fn existing_image(
 
 /// `GET /v1/images/:name/tags/:tag/manifest`
 pub async fn manifest(
-    storage: Extension<Arc<Storage>>,
+    Extension(storage): Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let storage = storage.0.clone();
     let blob_bytes = blocking(move || {
         let handle = ImageHandle::open(existing_image(&storage, &name, &tag)?)?;
         Ok(handle.read_manifest_blob()?.to_bytes()?)
     })
     .await?;
 
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(MANIFEST_CONTENT_TYPE),
-        )],
-        blob_bytes,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, MANIFEST_CONTENT_TYPE)], blob_bytes).into_response())
 }
 
 /// `GET /v1/images/:name/tags/:tag` — the image file as it is stored, with
 /// every section it has.
 pub async fn pull(
-    storage: Extension<Arc<Storage>>,
+    Extension(storage): Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let file = tokio::fs::File::open(existing_image(&storage, &name, &tag)?).await?;
@@ -111,10 +104,9 @@ pub async fn pull(
 /// `GET /v1/images/:name/tags/:tag/screenshot` — a PNG of the build VM's
 /// final screen.
 pub async fn screenshot(
-    storage: Extension<Arc<Storage>>,
+    Extension(storage): Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let storage = storage.0.clone();
     let png = blocking(move || {
         ImageHandle::open(existing_image(&storage, &name, &tag)?)?
             .read_screenshot()?
@@ -122,22 +114,17 @@ pub async fn screenshot(
     })
     .await?;
 
-    Ok((
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
-        png,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }
 
 /// `POST /v1/images/:name/tags/:tag/clusters` — streams the requested byte
 /// ranges of the cluster region. A POST because a disk that changed all over
 /// needs more ranges than fit in a `Range` header.
 pub async fn clusters(
-    storage: Extension<Arc<Storage>>,
+    Extension(storage): Extension<Arc<Storage>>,
     Path((name, tag)): Path<(String, String)>,
     Json(ClustersRequest { ranges }): Json<ClustersRequest>,
 ) -> Result<Response, ApiError> {
-    let storage = storage.0.clone();
     let (path, start, end) = blocking(move || {
         let path = existing_image(&storage, &name, &tag)?;
         let (start, end) = ImageHandle::open(&path)?.cluster_region_bounds()?;
@@ -179,13 +166,8 @@ fn octet_stream(
     body: impl Stream<Item = std::io::Result<Bytes>> + Send + 'static,
 ) -> Response {
     (
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            ),
-            (header::CONTENT_LENGTH, HeaderValue::from(len)),
-        ],
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        [(header::CONTENT_LENGTH, len)],
         Body::from_stream(body),
     )
         .into_response()
@@ -194,20 +176,12 @@ fn octet_stream(
 /// `PUT /v1/images/:name/tags/:tag` — upload an image, streamed to disk.
 /// Its size is capped by the RequestBodyLimitLayer on the router.
 pub async fn push(
-    storage: Extension<Arc<Storage>>,
-    vms: Extension<Arc<VmManager>>,
+    Extension(storage): Extension<Arc<Storage>>,
+    Extension(vms): Extension<Arc<VmManager>>,
     Path((name, tag)): Path<(String, String)>,
-    req: Request,
+    Upload(body): Upload,
 ) -> Result<StatusCode, ApiError> {
-    let body = tokio_util::io::StreamReader::new(
-        req.into_body()
-            .into_data_stream()
-            .map_err(std::io::Error::other),
-    );
-
-    let storage = storage.0.clone();
     blocking(move || {
-        let body = tokio_util::io::SyncIoBridge::new(body);
         let written = storage.put(&name, &tag, body).map_err(|e| {
             warn!(error = ?e, "push failed");
             ApiError::bad_request(format!("upload failed: {e:#}"))
@@ -223,7 +197,7 @@ pub async fn push(
     })
     .await?;
 
-    prune_vm_disks(vms.0.clone());
+    prune_vm_disks(vms);
     Ok(StatusCode::CREATED)
 }
 
@@ -234,19 +208,13 @@ fn prune_vm_disks(vms: Arc<VmManager>) {
 
 /// `DELETE /v1/images/:name/tags/:tag`
 pub async fn delete(
-    storage: Extension<Arc<Storage>>,
-    vms: Extension<Arc<VmManager>>,
+    Extension(storage): Extension<Arc<Storage>>,
+    Extension(vms): Extension<Arc<VmManager>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    match storage.delete(&name, &tag) {
-        Ok(true) => {
-            info!(event = "delete.ok", image = %name, tag = %tag);
-            prune_vm_disks(vms.0.clone());
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Ok(false) => Err(ApiError::not_found(format!(
-            "no image {name}:{tag} in the registry"
-        ))),
-        Err(e) => Err(ApiError::bad_request(format!("{e:#}"))),
-    }
+    existing_image(&storage, &name, &tag)?;
+    storage.delete(&name, &tag)?;
+    info!(event = "delete.ok", image = %name, tag = %tag);
+    prune_vm_disks(vms);
+    Ok(StatusCode::NO_CONTENT)
 }

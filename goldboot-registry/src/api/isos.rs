@@ -1,15 +1,14 @@
 //! ISO library endpoints: list, inspect, upload, and delete install media
 //! that builds reference as `registry:<name>:<tag>`.
 
-use super::{ApiError, blocking};
+use super::{ApiError, Upload, blocking};
 use crate::isos::IsoLibrary;
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Query, Request},
+    extract::{Extension, Path, Query},
     http::StatusCode,
     routing::get,
 };
-use futures_util::TryStreamExt;
 use goldboot::registry::protocol::{IsoEntry, IsoListResponse, IsoRef};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ pub fn router() -> Router {
 }
 
 fn iso_ref(name: &str, tag: &str) -> Result<IsoRef, ApiError> {
-    IsoRef::new(name, tag).map_err(|e| ApiError::bad_request(format!("{e:#}")))
+    IsoRef::new(name, tag).map_err(ApiError::bad_request)
 }
 
 fn not_found(r: &IsoRef) -> ApiError {
@@ -31,8 +30,9 @@ fn not_found(r: &IsoRef) -> ApiError {
 }
 
 /// `GET /v1/isos`
-pub async fn list(library: Extension<Arc<IsoLibrary>>) -> Result<Json<IsoListResponse>, ApiError> {
-    let library = library.0.clone();
+pub async fn list(
+    Extension(library): Extension<Arc<IsoLibrary>>,
+) -> Result<Json<IsoListResponse>, ApiError> {
     let isos = blocking(move || Ok(library.list()?)).await?;
     Ok(Json(IsoListResponse { isos }))
 }
@@ -40,11 +40,10 @@ pub async fn list(library: Extension<Arc<IsoLibrary>>) -> Result<Json<IsoListRes
 /// `GET /v1/isos/:name/tags/:tag` — hashes the ISO first if it was copied
 /// into the library by hand.
 pub async fn show(
-    library: Extension<Arc<IsoLibrary>>,
+    Extension(library): Extension<Arc<IsoLibrary>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<Json<IsoEntry>, ApiError> {
     let r = iso_ref(&name, &tag)?;
-    let library = library.0.clone();
     let entry = blocking(move || library.entry(&r, true)?.ok_or_else(|| not_found(&r))).await?;
     Ok(Json(entry))
 }
@@ -58,21 +57,13 @@ pub struct PushParams {
 /// `PUT /v1/isos/:name/tags/:tag` — the body is the ISO. An existing ISO
 /// with the same name and tag is only replaced with `?replace=true`.
 pub async fn push(
-    library: Extension<Arc<IsoLibrary>>,
+    Extension(library): Extension<Arc<IsoLibrary>>,
     Path((name, tag)): Path<(String, String)>,
     Query(params): Query<PushParams>,
-    req: Request,
+    Upload(body): Upload,
 ) -> Result<(StatusCode, Json<IsoEntry>), ApiError> {
     let r = iso_ref(&name, &tag)?;
-    let body = tokio_util::io::StreamReader::new(
-        req.into_body()
-            .into_data_stream()
-            .map_err(std::io::Error::other),
-    );
-
-    let library = library.0.clone();
     let entry = blocking(move || {
-        let body = tokio_util::io::SyncIoBridge::new(body);
         let stored = library.put(&r, body, params.replace).map_err(|e| {
             warn!(error = ?e, iso = %r, "ISO upload failed");
             ApiError::bad_request(format!("upload failed: {e:#}"))
@@ -95,11 +86,10 @@ pub async fn push(
 
 /// `DELETE /v1/isos/:name/tags/:tag`
 pub async fn delete(
-    library: Extension<Arc<IsoLibrary>>,
+    Extension(library): Extension<Arc<IsoLibrary>>,
     Path((name, tag)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let r = iso_ref(&name, &tag)?;
-    let library = library.0.clone();
     blocking(move || match library.delete(&r) {
         Ok(true) => {
             info!(event = "iso.delete", iso = %r);
