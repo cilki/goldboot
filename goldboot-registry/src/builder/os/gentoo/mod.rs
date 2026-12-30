@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::Display;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 use crate::{
     builder::{
@@ -41,6 +41,8 @@ pub struct Gentoo {
     /// name become one multiboot image.
     pub name: ImageName,
 
+    /// At least 10G, because Portage unpacks and builds packages on the disk
+    #[validate(custom(function = "has_room_for_portage"))]
     pub minimum_size: MinimumSize,
 
     /// Virtual CPUs of the VM that builds the image
@@ -82,6 +84,16 @@ pub struct Gentoo {
 
     /// Install media: a minimal installation CD. Defaults to the latest one.
     pub iso: Option<Iso>,
+}
+
+/// The kernel's package alone takes 3 GiB while it's installed, next to a system
+/// of 4 GiB. Without the room, a build only fails once it gets there.
+fn has_room_for_portage(size: &MinimumSize) -> Result<(), ValidationError> {
+    if u64::from(size.clone()) < 10_000_000_000 {
+        return Err(ValidationError::new("size")
+            .with_message("installing Gentoo takes a disk of at least 10G".into()));
+    }
+    Ok(())
 }
 
 /// Where Gentoo publishes its weekly builds
@@ -153,6 +165,23 @@ pub enum GentooInit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::os::OsTrait;
+
+    #[test]
+    fn disks_without_room_for_portage_are_refused() {
+        let validate = |size: &str| {
+            let os = Gentoo {
+                minimum_size: MinimumSize(size.to_string()),
+                ..Default::default()
+            };
+            os.os_validate()
+        };
+        validate("10G").unwrap();
+        Gentoo::default().os_validate().unwrap();
+        let e = validate("8G").unwrap_err();
+        assert!(e.to_string().contains("at least 10G"), "{e:#}");
+        assert!(validate("5 bananas").is_err());
+    }
 
     #[test]
     fn latest_build_is_read_from_the_signed_list() {

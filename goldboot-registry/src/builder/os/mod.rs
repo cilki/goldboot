@@ -386,6 +386,38 @@ mod tests {
         }
     }
 
+    /// `chpasswd -c` hashes everything it's given with the same salt.
+    #[test]
+    fn live_scripts_set_one_password_at_a_time() {
+        let run = |status: &str| {
+            let script = format!(
+                r#"set -eu
+                {}
+                in_target() {{ echo "$*: $(cat)"; return {status}; }}
+                set_passwords -c SHA512
+                echo done"#,
+                include_str!("live.sh")
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("GB_PASSWORDS", "root:it's $HOME \\ r00t\neve: a:b ")
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(
+            run("0"),
+            "chpasswd -c SHA512: root:it's $HOME \\ r00t\n\
+             chpasswd -c SHA512: eve: a:b \n\
+             done\n"
+        );
+        // Ends the script
+        assert_eq!(
+            run("1"),
+            "chpasswd -c SHA512: root:it's $HOME \\ r00t\n"
+        );
+    }
+
     #[test]
     fn configs_need_a_valid_image_name() {
         let e = os_config_from_ron("AlpineLinux()").unwrap_err();

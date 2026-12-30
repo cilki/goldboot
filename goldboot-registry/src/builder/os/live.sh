@@ -89,6 +89,15 @@ create_users() {
 	done
 }
 
+# Set everyone's password, with the given options of chpasswd. When these say how
+# to hash, chpasswd hashes all it's given with one salt, so it gets one user at a
+# time.
+set_passwords() {
+	printf '%s\n' "$GB_PASSWORDS" | while IFS= read -r line; do
+		printf '%s\n' "$line" | in_target chpasswd "$@"
+	done
+}
+
 let_wheel_sudo() {
 	mkdir -p "$TARGET/etc/sudoers.d"
 	echo '%wheel ALL=(ALL:ALL) ALL' >"$TARGET/etc/sudoers.d/wheel"

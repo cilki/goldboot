@@ -105,7 +105,7 @@ esac
 create_users wheel
 # Hashed like PAM does, which chpasswd otherwise goes through, and which
 # objects to passwords it finds weak
-printf '%s\n' "$GB_PASSWORDS" | chroot "$TARGET" chpasswd -c YESCRYPT
+set_passwords -c YESCRYPT
 let_wheel_sudo
 
 # Where firmware looks by default, because deployed images start out with

@@ -46,7 +46,7 @@ write_fstab
 echo 'tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0' >>"$TARGET/etc/fstab"
 
 create_users wheel
-printf '%s\n' "$GB_PASSWORDS" | in_target chpasswd -c SHA512
+set_passwords -c SHA512
 let_wheel_sudo
 
 services=dhcpcd
