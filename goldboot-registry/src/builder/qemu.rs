@@ -756,11 +756,13 @@ impl QemuArgs {
                 ],
             ),
             // QEMU's default CPU model lacks instructions current OSes
-            // require (e.g. POPCNT and SSE4.2 for Windows 11 24H2)
-            _ => (
+            // require (e.g. POPCNT and SSE4.2 for Windows 11 24H2, or all of
+            // x86-64-v2 for openSUSE Leap 16)
+            arch => (
                 "pc",
                 match hardware.accel {
                     Accel::Kvm => Some("host"),
+                    Accel::Tcg if arch == ImageArch::Amd64 => Some("max"),
                     Accel::Tcg => None,
                 },
                 "std",
@@ -1607,6 +1609,16 @@ mod tests {
         // Nor can its firmware write to flash that takes secure accesses only
         assert!(flag(&arm64, "-global").is_empty());
         assert!(flag(&arm64, "-device").contains(&"scsi-cd,drive=cdrom"));
+    }
+
+    /// QEMU's default model of an amd64 CPU is older than what openSUSE Leap
+    /// 16 and Enterprise Linux are compiled for.
+    #[test]
+    fn emulated_cpus_have_every_instruction_qemu_knows() {
+        for arch in [ImageArch::Amd64, ImageArch::Arm64] {
+            let args: Vec<String> = qemu_args(arch).into();
+            assert_eq!(flag(&args, "-cpu"), ["max"], "{arch}");
+        }
     }
 
     #[test]

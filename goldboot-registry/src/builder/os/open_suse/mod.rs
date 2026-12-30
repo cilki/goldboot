@@ -112,10 +112,11 @@ impl BuildImage for OpenSuse {
 
         // The live system logs in to its desktop by itself. Once it's up (so
         // it no longer takes over the screen), switch to a text console,
-        // where root needs no password.
+        // where root needs no password. Of the desktop's icons, "File System"
+        // is also in the messages of the boot.
         #[rustfmt::skip]
         qemu.vnc.run(vec![
-            wait_text_ocr!("File System"),
+            wait_text_ocr!("Trash"),
             wait!(20),
             key!("ctrl+alt+f3"),
             wait_text_ocr!("login:"),
