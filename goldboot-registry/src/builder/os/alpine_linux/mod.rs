@@ -306,6 +306,10 @@ grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$E
             bail!("Failed to rebuild GRUB core image (exit code {code})");
         }
 
+        // setup-alpine only puts the drivers of the build VM's kind of disk in
+        // the initramfs, next to those for SATA, SCSI and USB
+        ssh.run("sed -i 's/^features=\"/&nvme mmc /' /etc/mkinitfs/mkinitfs.conf && mkinitfs")?;
+
         // Install extra packages
         if let Some(packages) = &self.packages {
             if !packages.0.is_empty() {

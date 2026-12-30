@@ -215,9 +215,10 @@ Then loop:
 
 Then check the result: `goldboot deploy <name>:<tag> --output disk.raw
 --confirm` writes the image to a file. Boot it in QEMU with a fresh copy of the
-firmware's variable store to make sure it boots with empty NVRAM, and read
-files out of its partitions (e.g. with `debugfs`) to check that each setting
-in the config took effect.
+firmware's variable store to make sure it boots with empty NVRAM, once with the
+disk on NVMe: an initramfs made in the build VM may only have the drivers of its
+virtio disk. Read files out of its partitions (e.g. with `debugfs`) to check
+that each setting in the config took effect.
 
 `goldboot vm continue` resumes a held build's script (`--retry` re-runs the
 command that failed), and `goldboot vm status` shows the host port forwarded
