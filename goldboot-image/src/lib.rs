@@ -957,13 +957,18 @@ pub fn parse_manifest(blob: &ManifestBlob, password: Option<String>) -> Result<M
         &directory.protected_nonce,
         "protected",
     )?;
-    let digest: DigestTable = decode_section(
+    let mut digest: DigestTable = decode_section(
         &cipher,
         enc,
         &blob.digest_table_bytes,
         &directory.digest_table_nonce,
         "digest_table",
     )?;
+    // Images of builds that made checkpoints used to have empty blocks past the
+    // end of the disk, for the VM state
+    digest
+        .digest_table
+        .retain(|block| block.block_offset < primary.size);
 
     Ok(Manifest {
         primary_header: primary,
@@ -1422,11 +1427,8 @@ impl Manifest {
 
         let block_size = u64::from(protected_header.block_size);
         let disk_size = primary_header.size;
-        if entries
-            .iter()
-            .any(|e| e.block_offset % block_size != 0 || e.block_offset >= disk_size)
-        {
-            bail!("malformed image: the digest table has blocks that aren't on the disk");
+        if entries.iter().any(|e| e.block_offset % block_size != 0) {
+            bail!("malformed image: the digest table has blocks that aren't aligned");
         }
         let entry_by_offset: HashMap<u64, usize> = entries
             .iter()
@@ -1993,6 +1995,28 @@ mod tests {
         disk[2 * 4096 + 7] = 1;
         disk[5 * 4096 + 999] = 1;
         assert!(!write_over(&disk)?);
+        Ok(())
+    }
+
+    /// Images with blocks past the end of the disk are in registries, from
+    /// when the VM state of checkpoints was taken for a part of it.
+    #[test]
+    fn blocks_past_the_disk_are_ignored() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+        let blocks = [
+            (0, vec![1u8; 4096]),
+            (1, vec![2u8; 4096]),
+            (8, vec![0u8; 4096]),
+            (9, vec![0u8; 4096]),
+        ];
+        build_sparse_image(&img_path, 4096 + 1000, &blocks)?;
+
+        let manifest = ImageHandle::open(&img_path)?.load(None)?;
+        assert_eq!(manifest.geometry(), (2, 4096));
+        manifest.write_from(&img_path, &dest_path, |_, _| {})?;
+        assert!(std::fs::read(&dest_path)? == [vec![1; 4096], vec![2; 1000]].concat());
         Ok(())
     }
 

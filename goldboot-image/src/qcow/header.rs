@@ -112,4 +112,11 @@ impl QcowHeader {
     pub fn l2_entries_per_cluster(&self) -> u64 {
         self.cluster_size() / 8
     }
+
+    /// Get the number of entries in the active L1 table that map the disk.
+    pub fn disk_l1_size(&self) -> u64 {
+        self.size
+            .div_ceil(self.cluster_size() * self.l2_entries_per_cluster())
+            .min(self.l1_size.into())
+    }
 }

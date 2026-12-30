@@ -41,8 +41,9 @@ pub struct Qcow3 {
     #[br(seek_before = SeekFrom::Start(header.snapshots_offset), count = header.nb_snapshots)]
     pub snapshots: Vec<Snapshot>,
 
-    /// The "active" L1 table
-    #[br(seek_before = SeekFrom::Start(header.l1_table_offset), count = header.l1_size)]
+    /// The part of the "active" L1 table that maps the disk. QEMU maps the VM
+    /// state of snapshots with entries that follow it.
+    #[br(seek_before = SeekFrom::Start(header.l1_table_offset), count = header.disk_l1_size())]
     pub l1_table: Vec<L1Entry>,
 
     /// The file path
@@ -184,6 +185,25 @@ mod tests {
         // l1_refcount.qcow2: 2 GiB virtual, one cluster at 1 GiB (l1[2]),
         // l1[0] and l1[1] are empty — exercises multi-L1-entry traversal
         let qcow = Qcow3::open("test/l1_refcount.qcow2")?;
+        assert_eq!(qcow.count_clusters()?, 1);
+        Ok(())
+    }
+
+    /// The VM state of a snapshot stays mapped after the snapshot is loaded,
+    /// and as zeros after it's made. Neither is a part of the disk.
+    #[test]
+    fn vm_state_is_not_on_the_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.qcow2");
+        Qcow3::create(&path, 10 * 65536)?;
+        let status = Command::new("qemu-io")
+            .args(["-c", "write 0 64k", "-c", "write -b 0 256k"])
+            .arg(&path)
+            .status()?;
+        assert!(status.success(), "qemu-io failed");
+
+        let qcow = Qcow3::open(&path)?;
+        assert!(u64::from(qcow.header.l1_size) > qcow.header.disk_l1_size());
         assert_eq!(qcow.count_clusters()?, 1);
         Ok(())
     }
