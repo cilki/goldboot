@@ -857,7 +857,8 @@ fn read_region(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
 }
 
 /// Open the file or block device at `dest` to write a disk of `size` bytes.
-fn open_dest(dest: &Path, size: u64) -> Result<File> {
+/// Also returns whether it's known to hold only zeros: a file is emptied.
+fn open_dest(dest: &Path, size: u64) -> Result<(File, bool)> {
     info!(dest = ?dest, "Preparing to stream-write image");
 
     let mut dest_file = std::fs::OpenOptions::new()
@@ -869,9 +870,10 @@ fn open_dest(dest: &Path, size: u64) -> Result<File> {
         .read(true)
         .open(dest)?;
 
-    if dest_file.metadata()?.is_file() {
-        // Blocks of zeros have no cluster and are never written, so empty
-        // the file first: whatever it held before must not show through.
+    let is_file = dest_file.metadata()?.is_file();
+    if is_file {
+        // Whatever the file held before must not show through where the image
+        // has no cluster
         dest_file.set_len(0)?;
         dest_file.set_len(size)?;
     } else {
@@ -885,7 +887,7 @@ fn open_dest(dest: &Path, size: u64) -> Result<File> {
             );
         }
     }
-    Ok(dest_file)
+    Ok((dest_file, is_file))
 }
 
 /// Reads byte ranges of a file back-to-back.
@@ -1354,10 +1356,13 @@ impl Manifest {
     /// Write the image's disk to `dest`, fetching only the clusters of blocks
     /// that `dest` doesn't already hold.
     ///
-    /// Every block of `dest` is hashed first. Then `fetch` is called with the
+    /// Every block of `dest` is read first. Then `fetch` is called with the
     /// byte ranges of the `.gb` file that are needed, in increasing order and
     /// all within `cluster_region`, and returns a stream of their contents
-    /// back-to-back. It isn't called when `dest` is already up to date.
+    /// back-to-back. It isn't called when none are.
+    ///
+    /// Blocks that aren't in the digest table are zero, and are cleared where
+    /// a device still holds something else.
     ///
     /// Several blocks can share a cluster, which is fetched and decoded once.
     ///
@@ -1371,8 +1376,8 @@ impl Manifest {
         dest: impl AsRef<Path>,
         progress: F,
     ) -> Result<()> {
-        let mut dest = open_dest(dest.as_ref(), self.primary_header.size)?;
-        self.write_changed(fetch, &mut dest, progress)
+        let (mut dest, blank) = open_dest(dest.as_ref(), self.primary_header.size)?;
+        self.write_changed(fetch, &mut dest, blank, progress)
     }
 
     /// [`Self::write`] with the clusters of the image file at `image`, which
@@ -1387,11 +1392,12 @@ impl Manifest {
     }
 
     /// The part of [`Self::write`] that follows once `dest` is open and large
-    /// enough.
+    /// enough. A `blank` one is known to hold only zeros.
     fn write_changed<R: Read, F: Fn(usize, Option<bool>)>(
         &self,
         fetch: impl FnOnce(Vec<Range<u64>>) -> Result<R>,
         dest: &mut File,
+        blank: bool,
         progress: F,
     ) -> Result<()> {
         let Self {
@@ -1414,24 +1420,50 @@ impl Manifest {
         }
         offsets.push(region_end);
 
-        // Find the blocks that have to be written, by the cluster they need
-        let mut dirty: HashMap<u64, Vec<usize>> = HashMap::new();
-        let mut block = vec![0u8; protected_header.block_size as usize];
-        for (i, entry) in entries.iter().enumerate() {
-            // The digest of a trailing partial block only covers the bytes up
-            // to the end of the image's disk
-            let remaining = primary_header.size.saturating_sub(entry.block_offset);
-            let len = remaining.min(block.len() as u64) as usize;
-            let block = &mut block[..len];
+        let block_size = u64::from(protected_header.block_size);
+        let disk_size = primary_header.size;
+        if entries
+            .iter()
+            .any(|e| e.block_offset % block_size != 0 || e.block_offset >= disk_size)
+        {
+            bail!("malformed image: the digest table has blocks that aren't on the disk");
+        }
+        let entry_by_offset: HashMap<u64, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (entry.block_offset, i))
+            .collect();
 
-            dest.seek(SeekFrom::Start(entry.block_offset))?;
+        // Find the blocks that have to be written, by the cluster they need,
+        // and the ones that have to be cleared
+        let mut dirty: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut stale: Vec<u64> = Vec::new();
+        let mut block = vec![0u8; block_size as usize];
+        let zeros = vec![0u8; block_size as usize];
+        // The digest of a trailing partial block only covers the bytes up to
+        // the end of the image's disk
+        let block_len = |offset: u64| (disk_size - offset).min(block_size) as usize;
+        for offset in (0..disk_size).step_by(block_size as usize) {
+            let entry = entry_by_offset.get(&offset);
+            if entry.is_none() && blank {
+                continue;
+            }
+            let block = &mut block[..block_len(offset)];
+            dest.seek(SeekFrom::Start(offset))?;
             dest.read_exact(block)?;
+
+            let Some(&i) = entry else {
+                if *block != zeros[..block.len()] {
+                    stale.push(offset);
+                }
+                continue;
+            };
             let hash: [u8; 32] = Sha256::new().chain_update(&block).finalize().into();
-            if hash == entry.digest {
+            if hash == entries[i].digest {
                 progress(i, Some(false));
             } else {
                 progress(i, None);
-                dirty.entry(entry.cluster_offset).or_default().push(i);
+                dirty.entry(entries[i].cluster_offset).or_default().push(i);
             }
         }
 
@@ -1440,7 +1472,7 @@ impl Manifest {
             .map(|pair| pair[0]..pair[1])
             .filter(|cluster| dirty.contains_key(&cluster.start))
             .collect();
-        if clusters.is_empty() {
+        if clusters.is_empty() && stale.is_empty() {
             info!("The destination is already up to date");
             return Ok(());
         }
@@ -1453,13 +1485,26 @@ impl Manifest {
             total_blocks = entries.len(),
             bytes = ranges.iter().map(|r| r.end - r.start).sum::<u64>(),
             total_bytes = region_end - region_start,
+            cleared_blocks = stale.len(),
             "Fetching the clusters that changed"
         );
-        let mut stream = BufReader::new(fetch(ranges)?);
+        // Before anything is written, in case it fails
+        let stream = match ranges.is_empty() {
+            true => None,
+            false => Some(BufReader::new(fetch(ranges)?)),
+        };
+
+        for offset in stale {
+            dest.seek(SeekFrom::Start(offset))?;
+            dest.write_all(&zeros[..block_len(offset)])?;
+        }
+        let Some(mut stream) = stream else {
+            return Ok(());
+        };
 
         let cluster_cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(protected_header.cluster_key));
         let nonce_idx_by_offset = build_cluster_ordinal_map(entries);
-        let max_cluster_bytes = (protected_header.block_size as u64).saturating_mul(4);
+        let max_cluster_bytes = block_size.saturating_mul(4);
 
         for cluster in clusters {
             let cluster_offset = cluster.start;
@@ -1886,15 +1931,11 @@ mod tests {
         Ok(())
     }
 
-    /// Reads that span blocks, and ones shorter than a block, return the same
-    /// bytes as the disk the image is written to, including the parts that
-    /// aren't in the image because they're zero.
-    #[test]
-    fn disk_reader_reads_any_range() -> Result<()> {
-        let dir = tempdir()?;
-        let img_path = dir.path().join("image.gb");
+    /// Build an image of a disk of `size` bytes that only has the given 4 KiB
+    /// blocks.
+    fn build_sparse_image(path: &Path, size: u64, blocks: &[(u64, Vec<u8>)]) -> Result<()> {
         let mut writer = ImageWriter::create(
-            &img_path,
+            path,
             ImageConfig {
                 name: "synthetic".to_string(),
                 tag: "test".to_string(),
@@ -1904,20 +1945,76 @@ mod tests {
                 netboot: None,
                 screenshot: None,
             },
-            4 * 4096 + 1000,
+            size,
             4096,
-            4,
+            blocks.len() as u32,
         )?;
+        for (index, block) in blocks {
+            writer.push(index * 4096, block.clone())?;
+        }
+        writer.finish()
+    }
+
+    /// A device keeps what it held before, so blocks that the image leaves
+    /// out because they're zero have to be cleared there.
+    #[test]
+    fn write_clears_blocks_without_a_cluster() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
+        let dest_path = dir.path().join("disk.raw");
+        let blocks = [(1, vec![1u8; 4096]), (3, vec![3u8; 4096])];
+        build_sparse_image(&img_path, 5 * 4096 + 1000, &blocks)?;
+        let manifest = ImageHandle::open(&img_path)?.load(None)?;
+
+        // The disk is larger than the image
+        let mut expected = vec![0u8; 5 * 4096 + 1000];
+        expected[4096..2 * 4096].fill(1);
+        expected[3 * 4096..4 * 4096].fill(3);
+        expected.extend([0xCC; 5000]);
+
+        let write_over = |disk: &[u8]| -> Result<bool> {
+            std::fs::write(&dest_path, disk)?;
+            let mut fetched = false;
+            manifest.write_changed(
+                |ranges| {
+                    fetched = true;
+                    RangeReader::open(&img_path, ranges)
+                },
+                &mut File::options().read(true).write(true).open(&dest_path)?,
+                false,
+                |_, _| {},
+            )?;
+            assert!(std::fs::read(&dest_path)? == expected);
+            Ok(fetched)
+        };
+        assert!(write_over(&vec![0xCC; expected.len()])?);
+        // Clearing blocks takes nothing from the image
+        let mut disk = expected.clone();
+        disk[2 * 4096 + 7] = 1;
+        disk[5 * 4096 + 999] = 1;
+        assert!(!write_over(&disk)?);
+        Ok(())
+    }
+
+    /// Reads that span blocks, and ones shorter than a block, return the same
+    /// bytes as the disk the image is written to, including the parts that
+    /// aren't in the image because they're zero.
+    #[test]
+    fn disk_reader_reads_any_range() -> Result<()> {
+        let dir = tempdir()?;
+        let img_path = dir.path().join("image.gb");
         // The second block is zero, the third repeats the first, and the last
         // is cut off by the end of the disk
         let block = |seed: usize, len: usize| -> Vec<u8> {
             (0..len).map(|i| (i * seed % 251) as u8).collect()
         };
-        writer.push(0, block(3, 4096))?;
-        writer.push(2 * 4096, block(3, 4096))?;
-        writer.push(3 * 4096, block(5, 4096))?;
-        writer.push(4 * 4096, block(7, 1000))?;
-        writer.finish()?;
+        let blocks = [
+            (0, block(3, 4096)),
+            (2, block(3, 4096)),
+            (3, block(5, 4096)),
+            (4, block(7, 1000)),
+        ];
+        build_sparse_image(&img_path, 4 * 4096 + 1000, &blocks)?;
 
         let mut disk = vec![0; 4 * 4096 + 1000];
         disk[..4096].copy_from_slice(&block(3, 4096));
@@ -2006,6 +2103,7 @@ mod tests {
                     RangeReader::open(&img_path, ranges)
                 },
                 &mut File::options().read(true).write(true).open(&dest_path)?,
+                false,
                 |block, event| {
                     if event == Some(true) {
                         written.borrow_mut().push(block);
