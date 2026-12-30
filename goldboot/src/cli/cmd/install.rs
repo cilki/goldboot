@@ -279,17 +279,14 @@ pub fn run(
 
 /// The sysfs directory of the block device mounted at `path`.
 fn mounted_device(path: &Path) -> Result<PathBuf> {
+    use nix::sys::stat::{major, minor};
     use std::os::unix::fs::MetadataExt;
 
     let dev = std::fs::metadata(path)
         .with_context(|| format!("Failed to read {}", path.display()))?
         .dev();
-    std::fs::canonicalize(format!(
-        "/sys/dev/block/{}:{}",
-        libc::major(dev),
-        libc::minor(dev)
-    ))
-    .with_context(|| format!("{} is not on a block device", path.display()))
+    std::fs::canonicalize(format!("/sys/dev/block/{}:{}", major(dev), minor(dev)))
+        .with_context(|| format!("{} is not on a block device", path.display()))
 }
 
 /// The sysfs directory of the disk that the block device at `sysfs` is on. A

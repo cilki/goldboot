@@ -11,6 +11,8 @@ pub mod state;
 #[cfg(feature = "debug-shell")]
 mod terminal;
 
+#[cfg(feature = "uki")]
+pub use app::reboot;
 use std::process::ExitCode;
 
 slint::include_modules!();

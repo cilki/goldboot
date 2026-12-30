@@ -1,5 +1,6 @@
 use crate::gpt::PartitionEntry;
 use anyhow::{Context, Result, anyhow};
+use nix::fcntl::OFlag;
 use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom},
@@ -42,7 +43,7 @@ pub fn is_block_device(path: &Path) -> bool {
 pub fn is_in_use(device: &Path) -> std::io::Result<bool> {
     match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_EXCL)
+        .custom_flags(OFlag::O_EXCL.bits())
         .open(device)
     {
         Ok(_) => Ok(false),

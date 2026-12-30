@@ -4,6 +4,10 @@
 use crate::registry::protocol::{BuildPhase, BuildStatus};
 use console::{measure_text_width, style, truncate_str};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use nix::{
+    sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr},
+    unistd::{getpgrp, tcgetpgrp},
+};
 use std::{
     io::IsTerminal,
     time::{Duration, Instant},
@@ -24,7 +28,7 @@ pub struct BuildView {
     /// Holds the whole status as its message
     bar: Option<ProgressBar>,
     /// The terminal's settings, to restore afterwards
-    terminal: Option<libc::termios>,
+    terminal: Option<Termios>,
     start: Instant,
     /// The last status of each build that's running, and when it arrived
     builds: Vec<Option<(BuildStatus, Instant)>>,
@@ -112,8 +116,7 @@ impl BuildView {
             bar.finish_and_clear();
         }
         if let Some(terminal) = self.terminal.take() {
-            // SAFETY: these are the settings tcgetattr gave
-            unsafe { libc::tcsetattr(libc::STDOUT_FILENO, libc::TCSANOW, &terminal) };
+            let _ = tcsetattr(std::io::stdout(), SetArg::TCSANOW, &terminal);
         }
     }
 }
@@ -127,21 +130,17 @@ impl Drop for BuildView {
 /// Keep the terminal from showing what's typed, including the `^C` of Ctrl-C:
 /// it would move the cursor, and leave parts of the status behind. Returns the
 /// settings to restore, if they were changed.
-fn hide_typing() -> Option<libc::termios> {
-    // SAFETY: `original` is only read once tcgetattr has filled it in
-    unsafe {
-        // Changing the settings from the background would stop the process
-        if libc::tcgetpgrp(libc::STDOUT_FILENO) != libc::getpgrp() {
-            return None;
-        }
-        let mut original: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDOUT_FILENO, &mut original) != 0 {
-            return None;
-        }
-        let mut changed = original;
-        changed.c_lflag &= !libc::ECHO;
-        (libc::tcsetattr(libc::STDOUT_FILENO, libc::TCSANOW, &changed) == 0).then_some(original)
+fn hide_typing() -> Option<Termios> {
+    let stdout = std::io::stdout();
+    // Changing the settings from the background would stop the process
+    if tcgetpgrp(&stdout).ok()? != getpgrp() {
+        return None;
     }
+    let original = tcgetattr(&stdout).ok()?;
+    let mut changed = original.clone();
+    changed.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(&stdout, SetArg::TCSANOW, &changed).ok()?;
+    Some(original)
 }
 
 /// Color a line of a build's log by its level. The output of commands in the

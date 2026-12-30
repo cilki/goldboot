@@ -30,12 +30,12 @@ clap = { version = "4.6.10", features = [
 console = { version = "0.16.8", optional = true }
 dialoguer = { version = "0.12.1", optional = true }
 crc32fast = "1.5"
-libc = "0.2"
 fatfs = "0.3.6"
 fontdue = { version = "0.9", optional = true }
 fscommon = "0.1.1"
 goldboot-image = { path = "../goldboot-image", version = "0.0.5" }
 indicatif = { version = "0.18.6", optional = true }
+nix = { version = "0.32", features = ["fs", "process", "reboot", "term", "user"] }
 png = { version = "0.18", optional = true }
 rand = { workspace = true }
 reqwest = { workspace = true, features = [
@@ -44,7 +44,6 @@ reqwest = { workspace = true, features = [
   "json",
   "rustls",
 ] }
-rustls-pemfile = "2"
 webpki-roots = "1.0"
 rustls = { version = "0.23.49" }
 roniker = { workspace = true, features = ["lsp"], optional = true }
@@ -55,6 +54,7 @@ slint = { version = "1.19", optional = true, default-features = false, features 
   "renderer-software",
 ] }
 serde = { workspace = true }
+signal-hook = { version = "0.4", optional = true }
 strum = { workspace = true }
 sysinfo = { version = "0.40.5", optional = true }
 tar = { version = "0.4.47", optional = true }
@@ -94,6 +94,7 @@ cli = [
   "dep:dialoguer",
   "dep:indicatif",
   "dep:roniker",
+  "dep:signal-hook",
   "dep:sysinfo",
   "dep:tar",
   "dep:tempfile",

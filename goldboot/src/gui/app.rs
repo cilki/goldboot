@@ -347,17 +347,13 @@ fn wait_for_network(address: &str) {
 
 /// Restart the machine (UKI mode), or ask the system to. Returns only if it
 /// couldn't.
-fn reboot() -> Result<(), String> {
+pub fn reboot() -> Result<(), String> {
     #[cfg(feature = "uki")]
     {
-        unsafe {
-            libc::sync();
-            libc::reboot(libc::RB_AUTOBOOT);
-        }
-        Err(format!(
-            "Failed to reboot: {}",
-            std::io::Error::last_os_error()
-        ))
+        use nix::sys::reboot::{RebootMode, reboot};
+        nix::unistd::sync();
+        let Err(e) = reboot(RebootMode::RB_AUTOBOOT);
+        Err(format!("Failed to reboot: {}", e.desc()))
     }
     #[cfg(not(feature = "uki"))]
     {

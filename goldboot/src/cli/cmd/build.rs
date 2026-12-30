@@ -6,6 +6,7 @@ use crate::registry::{
 };
 use anyhow::{Context, Result, bail};
 use console::style;
+use signal_hook::consts::SIGINT;
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -14,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -281,13 +283,6 @@ struct Followed {
     offset: usize,
 }
 
-/// Set once the user has pressed Ctrl-C.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn interrupted(_signal: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
-}
-
 /// Print the logs of builds until each of them finishes or holds, reporting
 /// the outcome of each as it does. Fails if any of them did. Ctrl-C ends it
 /// early and leaves the builds running.
@@ -296,11 +291,9 @@ fn follow_all(
     builds: Vec<Followed>,
     registry: &super::RegistryArgs,
 ) -> Result<ExitCode> {
-    // SAFETY: the handler only stores to an atomic
-    unsafe {
-        let handler = interrupted as extern "C" fn(libc::c_int);
-        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
-    }
+    // Set once the user has pressed Ctrl-C
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, interrupted.clone())?;
 
     let mut code = ExitCode::SUCCESS;
     let mut view = BuildView::new(builds.len());
@@ -317,13 +310,13 @@ fn follow_all(
     });
 
     loop {
-        if INTERRUPTED.load(Ordering::Relaxed) {
+        if interrupted.load(Ordering::Relaxed) {
             view.close();
             let running = builds.iter().zip(&active).filter(|(_, active)| **active);
             print!("{}", detached(running.map(|(build, _)| build), registry));
             // What a shell gives a process ended by SIGINT, so that a script
             // doesn't take the build for finished
-            return Ok(ExitCode::from(128 + libc::SIGINT as u8));
+            return Ok(ExitCode::from(128 + SIGINT as u8));
         }
 
         match updates.recv_timeout(Duration::from_millis(100)) {

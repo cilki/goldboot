@@ -19,8 +19,7 @@ const PRESERVED_ENV: &[&str] = &[
 
 /// Whether this process runs as root.
 pub fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail
-    unsafe { libc::geteuid() == 0 }
+    nix::unistd::geteuid().is_root()
 }
 
 /// Run this program again, with the same arguments, as root through sudo.

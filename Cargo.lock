@@ -2729,16 +2729,16 @@ dependencies = [
  "fscommon",
  "goldboot-image",
  "indicatif",
- "libc",
+ "nix 0.32.0",
  "png",
  "rand 0.10.5",
  "reqwest",
  "resvg 0.51.0",
  "roniker",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
+ "signal-hook 0.4.7",
  "slint",
  "slint-build",
  "strum 0.28.0",
@@ -6748,15 +6748,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]

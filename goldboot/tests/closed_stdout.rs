@@ -16,5 +16,5 @@ fn closed_stdout_is_not_a_panic() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr, "");
-    assert_eq!(output.status.code(), Some(128 + libc::SIGPIPE));
+    assert_eq!(output.status.code(), Some(128 + nix::libc::SIGPIPE));
 }

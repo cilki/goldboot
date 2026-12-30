@@ -97,7 +97,7 @@ fn exit_quietly_on_closed_stdout() {
             .payload_as_str()
             .is_some_and(|m| m.starts_with("failed printing to stdout: Broken pipe"));
         if closed {
-            std::process::exit(128 + libc::SIGPIPE);
+            std::process::exit(128 + nix::libc::SIGPIPE);
         }
         default_hook(info);
     }));
@@ -105,7 +105,7 @@ fn exit_quietly_on_closed_stdout() {
 
 #[cfg(feature = "uki")]
 fn uki_main() -> ExitCode {
-    use tracing::{debug, info};
+    use tracing::{debug, error, info};
 
     // Initialize logging for UKI mode
     tracing_subscriber::fmt()
@@ -122,9 +122,8 @@ fn uki_main() -> ExitCode {
 
     debug!("Rebooting on GUI exit");
 
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_AUTOBOOT);
+    if let Err(e) = goldboot::gui::reboot() {
+        error!("{e}");
     }
     ExitCode::SUCCESS
 }

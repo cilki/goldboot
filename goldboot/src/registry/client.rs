@@ -27,9 +27,13 @@ use reqwest::{
     Method,
     blocking::{Client as HttpClient, ClientBuilder, RequestBuilder, Response},
 };
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::aws_lc_rs::default_provider,
+    pki_types::{CertificateDer, pem::PemObject},
+};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs::File, io::BufReader, ops::Range, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs::File, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 use tracing::warn;
 use url::Url;
 
@@ -111,9 +115,9 @@ fn build_tls_config() -> Result<ClientConfig> {
 
     let ca = custom_ca_path();
     if ca.exists() {
-        let bytes = std::fs::read(&ca).with_context(|| format!("read {}", ca.display()))?;
-        let mut reader = BufReader::new(bytes.as_slice());
-        for cert in rustls_pemfile::certs(&mut reader) {
+        let certs =
+            CertificateDer::pem_file_iter(&ca).with_context(|| format!("read {}", ca.display()))?;
+        for cert in certs {
             let cert = cert.with_context(|| format!("parse PEM cert from {}", ca.display()))?;
             roots
                 .add(cert)
@@ -603,7 +607,7 @@ impl Client {
 mod tests {
     use super::*;
     use std::{
-        io::{BufRead, Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
         time::Instant,
     };
