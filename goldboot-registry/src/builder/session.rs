@@ -9,6 +9,10 @@
 use crate::builder::vnc::VncScreenshot;
 use anyhow::{Result, bail};
 use goldboot::registry::protocol::{BuildPhase, BuildState, HistoryEntry, HoldInfo, VmStep};
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -316,9 +320,7 @@ impl BuildSession {
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::Relaxed);
         if let Some(vm) = self.vm() {
-            unsafe {
-                libc::kill(vm.pid as libc::pid_t, libc::SIGKILL);
-            }
+            let _ = kill(Pid::from_raw(vm.pid as i32), Signal::SIGKILL);
         }
     }
 

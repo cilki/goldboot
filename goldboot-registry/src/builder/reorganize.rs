@@ -26,6 +26,7 @@ use goldboot_image::{
     HeaderEncryptionType, ImageHandle, Manifest,
     qcow::{Qcow3, qemu_img},
 };
+use nix::fcntl::{FallocateFlags, fallocate};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -33,7 +34,6 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     ops::Range,
-    os::fd::AsRawFd,
     path::Path,
     process::Command,
 };
@@ -239,20 +239,13 @@ fn run(command: &mut Command) -> Result<()> {
 
 /// Make a range of a file read as zeros, without taking up space.
 fn clear(file: &File, range: &Range<u64>) -> Result<()> {
-    // SAFETY: the descriptor is open for as long as `file` is borrowed, and no
-    // memory is passed
-    let result = unsafe {
-        libc::fallocate(
-            file.as_raw_fd(),
-            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            range.start as libc::off_t,
-            (range.end - range.start) as libc::off_t,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("failed to clear the filesystem");
-    }
-    Ok(())
+    fallocate(
+        file,
+        FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE,
+        range.start as i64,
+        (range.end - range.start) as i64,
+    )
+    .context("failed to clear the filesystem")
 }
 
 /// The partitions of a GPT disk that hold an ext4 filesystem.

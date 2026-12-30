@@ -10,6 +10,7 @@ use super::{PxeError, PxeState};
 use async_tftp::packet;
 use async_tftp::server::Handler;
 use goldboot_image::mac::MacAddress;
+use procfs::net::ARPEntry;
 use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -40,23 +41,19 @@ fn mac_from_path(path: &Path) -> Option<MacAddress> {
     path.parse().ok()
 }
 
-/// The MAC address of a machine on one of this host's networks.
+/// The MAC address of a machine on one of this host's networks, from the
+/// kernel's ARP table.
 fn mac_from_ip(ip: IpAddr) -> Option<MacAddress> {
-    let table = std::fs::read_to_string("/proc/net/arp").ok()?;
-    find_neighbor(&table, ip.to_canonical())
+    find_neighbor(&procfs::net::arp().ok()?, ip.to_canonical())
 }
 
-/// Look up an address in the kernel's ARP table, whose columns are the IP
-/// address, hardware type, flags, MAC address, mask, and device.
-fn find_neighbor(table: &str, ip: IpAddr) -> Option<MacAddress> {
-    table.lines().skip(1).find_map(|line| {
-        let columns: Vec<&str> = line.split_whitespace().collect();
-        let [address, _, flags, mac, ..] = columns[..] else {
-            return None;
-        };
+fn find_neighbor(table: &[ARPEntry], ip: IpAddr) -> Option<MacAddress> {
+    table
+        .iter()
         // Without flags, the kernel is still waiting for an answer
-        (address.parse() == Ok(ip) && flags != "0x0").then(|| mac.parse().ok())?
-    })
+        .find(|entry| entry.ip_address == ip && !entry.flags.is_empty())
+        .and_then(|entry| entry.hw_address)
+        .map(MacAddress)
 }
 
 impl Handler for TftpHandler {
@@ -125,6 +122,7 @@ impl Handler for TftpHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use procfs::{FromRead, net::ArpEntries};
 
     #[test]
     fn mac_from_path_accepts_expected_forms() {
@@ -149,7 +147,8 @@ IP address       HW type     Flags       HW address            Mask     Device
 192.168.1.50     0x1         0x2         52:54:00:12:34:56     *        eth0
 192.168.1.5      0x1         0x0         00:00:00:00:00:00     *        eth0
 ";
-        let find = |ip: &str| find_neighbor(table, ip.parse().unwrap()).map(|m| m.to_string());
+        let table = ArpEntries::from_read(table.as_bytes()).unwrap().0;
+        let find = |ip: &str| find_neighbor(&table, ip.parse().unwrap()).map(|m| m.to_string());
         assert_eq!(find("192.168.1.50").as_deref(), Some("52:54:00:12:34:56"));
         assert_eq!(find("192.168.1.5"), None);
         assert_eq!(find("192.168.1.51"), None);

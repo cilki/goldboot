@@ -27,10 +27,11 @@ goldboot-image = { path = "../goldboot-image", version = "0.0.5" }
 goldboot-macros = { path = "../goldboot-macros", version = "0.0.3" }
 hex = { workspace = true }
 inventory = "0.3"
-libc = "0.2"
+nix = { version = "0.32", features = ["fs", "poll", "process", "signal"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 ocrs = "0.14.0"
 png = "0.18.1"
+procfs = { version = "0.18", default-features = false }
 quick-xml = { version = "0.43.0", features = ["serialize"] }
 rand = { workspace = true }
 regex = { workspace = true }

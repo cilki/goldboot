@@ -6,6 +6,7 @@ use crate::builder::{
     qemu::OsCategory,
 };
 use anyhow::Result;
+use procfs::{Current, Meminfo};
 use std::fmt;
 use tracing::warn;
 
@@ -107,9 +108,9 @@ impl HostResources {
             cpus: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(1),
-            memory_mib: std::fs::read_to_string("/proc/meminfo")
+            memory_mib: Meminfo::current()
                 .ok()
-                .and_then(|meminfo| parse_mem_total(&meminfo)),
+                .map(|meminfo| meminfo.mem_total / 1024 / 1024),
         }
     }
 
@@ -119,19 +120,6 @@ impl HostResources {
         self.memory_mib
             .map(|total| total.saturating_sub((total / 8).max(2048)))
     }
-}
-
-/// MemTotal from /proc/meminfo, in MiB.
-fn parse_mem_total(meminfo: &str) -> Option<u64> {
-    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kib: u64 = line
-        .trim_start_matches("MemTotal:")
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kib / 1024)
 }
 
 #[cfg(test)]
@@ -174,13 +162,6 @@ mod tests {
         );
         // Memory stays as asked when the host's is unknown
         assert_eq!(windows.fit(&host(2, None)), resources(2, 8192));
-    }
-
-    #[test]
-    fn reads_mem_total() {
-        let meminfo = "MemTotal:       32761396 kB\nMemFree:         1234 kB\n";
-        assert_eq!(parse_mem_total(meminfo), Some(31993));
-        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
     }
 
     #[test]

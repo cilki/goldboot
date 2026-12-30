@@ -18,11 +18,12 @@ use goldboot_image::{
     ImageArch,
     qcow::{Qcow3, qemu_img},
 };
+use nix::sys::{prctl::set_pdeathsig, signal::Signal};
 use std::{
     collections::HashMap,
     fs::OpenOptions,
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -454,18 +455,10 @@ impl Drop for QemuProcess {
 
 /// Send a child process `signal` when the thread that spawns it ends, so VMs
 /// and playbooks don't outlive a registry that exits without cleaning up.
-pub(super) fn die_with_parent(command: &mut Command, signal: libc::c_int) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+pub(super) fn die_with_parent(command: &mut Command, signal: Signal) {
+    // SAFETY: the closure only makes a system call
+    unsafe {
+        command.pre_exec(move || Ok(set_pdeathsig(signal)?));
     }
 }
 
@@ -698,7 +691,7 @@ impl QemuArgs {
     pub fn command(self, arch: ImageArch) -> Command {
         let mut command = Command::new(format!("qemu-system-{}", arch.gnu_name()));
         command.args(Vec::<String>::from(self));
-        die_with_parent(&mut command, libc::SIGKILL);
+        die_with_parent(&mut command, Signal::SIGKILL);
         command
     }
 
@@ -1310,7 +1303,7 @@ impl QemuBuilder {
             info!(args = ?args, "Spawning new TPM emulator process");
             let mut command = Command::new("swtpm");
             command.args(args);
-            die_with_parent(&mut command, libc::SIGKILL);
+            die_with_parent(&mut command, Signal::SIGKILL);
             let mut tpm = command
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("Failed to start swtpm (is it installed?): {e}"))?;

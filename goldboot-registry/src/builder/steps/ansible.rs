@@ -2,12 +2,18 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::{fd::AsRawFd, unix::process::CommandExt};
+use std::os::{fd::AsFd, unix::process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
 use tracing::info;
 
 use crate::builder::{
@@ -53,7 +59,7 @@ fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
 
     // In a process group of its own, it isn't told when Ctrl-C ends the
     // registry
-    die_with_parent(&mut cmd, libc::SIGTERM);
+    die_with_parent(&mut cmd, Signal::SIGTERM);
 
     // One pipe for both, so errors stay in order with the rest
     let (mut output, writer) = std::io::pipe()?;
@@ -76,7 +82,7 @@ fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
             stop(&mut child)?;
             return Err(aborted);
         }
-        if !readable(&output, Duration::from_millis(250))? {
+        if !readable(&output, 250u8.into())? {
             continue;
         }
         match output.read(&mut buf)? {
@@ -94,35 +100,26 @@ fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
 }
 
 /// Wait up to `timeout` for a pipe to have output, or to end.
-fn readable(pipe: &impl AsRawFd, timeout: Duration) -> Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll` is one valid pollfd
-    match unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as libc::c_int) } {
-        -1 => match std::io::Error::last_os_error() {
-            e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
-            e => Err(e.into()),
-        },
-        ready => Ok(ready > 0),
+fn readable(pipe: &impl AsFd, timeout: PollTimeout) -> Result<bool> {
+    match poll(&mut [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)], timeout) {
+        Err(Errno::EINTR) => Ok(false),
+        ready => Ok(ready? > 0),
     }
 }
 
 /// Stop a command that leads a process group. It's asked to at first, because
 /// Ansible runs its tasks in sessions of their own, which only it can stop.
 fn stop(child: &mut Child) -> Result<()> {
-    let group = child.id() as libc::pid_t;
+    // The child hasn't been reaped, so the group is still its own
+    let group = Pid::from_raw(child.id() as i32);
     let signal = |signal| {
-        // SAFETY: the child hasn't been reaped, so the group is still its own
-        unsafe { libc::killpg(group, signal) };
+        let _ = killpg(group, signal);
     };
-    signal(libc::SIGTERM);
+    signal(Signal::SIGTERM);
     let deadline = Instant::now() + STOP_WAIT;
     while child.try_wait()?.is_none() {
         if Instant::now() >= deadline {
-            signal(libc::SIGKILL);
+            signal(Signal::SIGKILL);
             child.wait()?;
             break;
         }

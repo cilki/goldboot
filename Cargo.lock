@@ -2802,11 +2802,12 @@ dependencies = [
  "goldboot-macros",
  "hex",
  "inventory",
- "libc",
+ "nix 0.32.0",
  "object 0.41.1",
  "ocrs",
  "png",
  "portpicker",
+ "procfs",
  "quick-xml 0.43.0",
  "rand 0.10.5",
  "regex",
@@ -5745,6 +5746,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "procfs"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25485360a54d6861439d60facef26de713b1e126bf015ec8f98239467a2b82f7"
+dependencies = [
+ "bitflags 2.13.3",
+ "procfs-core",
+ "rustix 1.1.7",
+]
+
+[[package]]
+name = "procfs-core"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6401bf7b6af22f78b563665d15a22e9aef27775b79b149a66ca022468a4e405"
+dependencies = [
+ "bitflags 2.13.3",
+ "hex",
 ]
 
 [[package]]
