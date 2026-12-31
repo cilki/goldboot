@@ -5,11 +5,15 @@
 //! filesystem path. This is the only barrier between an attacker-controlled
 //! path component and the host's filesystem.
 
+use crate::builder::sources::digest;
 use anyhow::{Context, Result, ensure};
-use goldboot_image::{ImageArch, ImageHandle, validate_ref_segment as validate_component};
+use goldboot_image::{
+    HeaderEncryptionType, ImageArch, ImageHandle, validate_ref_segment as validate_component,
+};
+use sha2::Sha256;
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -86,6 +90,34 @@ pub(crate) fn remove_tagged(path: &Path, extra: &[PathBuf]) -> Result<bool> {
     }
 }
 
+/// Check that an image file is whole: that no section is cut off, and that the
+/// clusters have the hash in the header.
+fn check_whole(image: &ImageHandle) -> Result<()> {
+    let header = &image.primary_header;
+    let directory = (header.directory_offset, header.directory_size.into());
+    let sections = [header.netboot_region(), header.screenshot_region()];
+    for (offset, size) in sections.into_iter().flatten().chain([directory]) {
+        ensure!(
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= image.file_size),
+            "the image is incomplete: its file was cut short"
+        );
+    }
+
+    // Where the clusters of an encrypted image are takes its password
+    if header.encryption_type == HeaderEncryptionType::None {
+        let (start, end) = image.cluster_region_bounds()?;
+        let mut file = fs::File::open(&image.path)?;
+        file.seek(SeekFrom::Start(start))?;
+        ensure!(
+            digest::<Sha256>(&mut file.take(end - start))? == image.id,
+            "the image is damaged: its contents don't match its content ID"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Storage {
     data_dir: PathBuf,
@@ -109,9 +141,9 @@ impl Storage {
     }
 
     /// Store an uploaded image: stream `body` into a temp file, then rename
-    /// it into place if it's an image whose header carries `name` and `tag`.
-    /// An image carries its own identity, so one uploaded as something else
-    /// means the client is misconfigured.
+    /// it into place if it's a whole image whose header carries `name` and
+    /// `tag`. An image carries its own identity, so one uploaded as something
+    /// else means the client is misconfigured.
     pub fn put(&self, name: &str, tag: &str, mut body: impl Read) -> Result<u64> {
         let final_path = self.image_path(name, tag)?;
         // Removed again if anything below fails. The permissions are those
@@ -123,14 +155,14 @@ impl Storage {
         let total = std::io::copy(&mut body, &mut tmp)?;
         tmp.as_file().sync_all()?;
 
-        let header = ImageHandle::open(tmp.path())
-            .context("not a goldboot image")?
-            .primary_header;
+        let image = ImageHandle::open(tmp.path()).context("not a goldboot image")?;
+        let header = &image.primary_header;
         let (header_name, header_tag) = (header.name_str(), header.tag_str());
         ensure!(
             header_name == name && header_tag == tag,
             "the image's header says it's {header_name}:{header_tag}, not {name}:{tag}"
         );
+        check_whole(&image)?;
 
         fs::create_dir_all(final_path.parent().unwrap())?;
         tmp.persist(&final_path)?;
@@ -188,7 +220,9 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldboot_image::test_support::build_synthetic_image;
+    use goldboot_image::test_support::{
+        build_synthetic_image, build_synthetic_image_with_screenshot,
+    };
     use tempfile::tempdir;
 
     #[test]
@@ -243,6 +277,45 @@ mod tests {
         assert!(s.put("synthetic", "test", &body[..body.len() / 2]).is_err());
         assert_eq!(fs::read(&path).unwrap(), body);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A damaged copy of an image must not take the place of a good one.
+    #[test]
+    fn put_refuses_damaged_images() {
+        let dir = tempdir().unwrap();
+        let s = Storage::new(dir.path()).unwrap();
+        let path = dir.path().join("upload.gb");
+        let blocks = [vec![7u8; 4096]];
+        let refused = |body: &[u8]| s.put("synthetic", "test", body).unwrap_err().to_string();
+
+        // The screenshot is the last section of the file
+        build_synthetic_image_with_screenshot(&path, &blocks, 4096, None, None, Some(b"png"))
+            .unwrap();
+        let image = fs::read(&path).unwrap();
+        s.put("synthetic", "test", image.as_slice()).unwrap();
+        let error = refused(&image[..image.len() - 1]);
+        assert!(error.contains("cut short"), "{error}");
+
+        let (start, end) = ImageHandle::open(&path)
+            .unwrap()
+            .cluster_region_bounds()
+            .unwrap();
+        for offset in [start, end - 1] {
+            let mut damaged = image.clone();
+            damaged[offset as usize] ^= 1;
+            let error = refused(&damaged);
+            assert!(error.contains("damaged"), "{error}");
+        }
+
+        let stored = s.image_path("synthetic", "test").unwrap();
+        assert_eq!(fs::read(&stored).unwrap(), image);
+
+        // The directory is the last section of an encrypted image
+        build_synthetic_image(&path, &blocks, 4096, Some("secret"), None).unwrap();
+        let encrypted = fs::read(&path).unwrap();
+        let error = refused(&encrypted[..encrypted.len() - 1]);
+        assert!(error.contains("cut short"), "{error}");
+        s.put("synthetic", "test", encrypted.as_slice()).unwrap();
     }
 
     #[test]

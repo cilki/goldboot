@@ -2278,8 +2278,8 @@ mod tests {
 
     /// `PrimaryHeader.content_id` (populated during build) must match the
     /// independently-recomputed SHA256 over the cluster region bytes. This
-    /// is the invariant the registry server relies on: it can trust the
-    /// header without re-hashing every push.
+    /// is the invariant the registry server relies on to refuse damaged
+    /// uploads.
     #[test]
     fn content_id_matches_cluster_region_hash() -> Result<()> {
         let dir = tempdir()?;
