@@ -41,13 +41,15 @@ pub fn main() -> ExitCode {
 
 #[cfg(all(feature = "cli", not(feature = "uki")))]
 fn cli_main() -> ExitCode {
-    // Parse command line options before we configure logging so we can set the
-    // default level
     let command_line = CommandLine::parse();
 
-    // Configure logging
+    // Goldboot's own warnings are for whoever runs it. They go to stderr,
+    // because stdout has a command's output (and carries the LSP protocol).
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,goldboot=warn"));
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .init();
 
     exit_quietly_on_closed_stdout();

@@ -10,7 +10,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::gpt::{PartitionEntry, find_esp};
 
@@ -156,19 +156,9 @@ pub fn add_to_boot_order(boot_id: u16) -> Result<()> {
 }
 
 /// Point a `goldboot` boot entry at [`DEFAULT_EFI_PATH`] on the ESP of the
-/// freshly-deployed disk at `device`, and set `BootNext` to it. Failures are
-/// logged rather than returned: the image is already written, and the entry
-/// can be created by hand.
-pub fn register_deployed_boot_entry(device: &Path) {
-    match find_esp(device) {
-        Ok(Some(esp)) => {
-            if let Err(err) = register_boot_entry(&esp, "goldboot", DEFAULT_EFI_PATH, true) {
-                warn!(error = ?err, "Failed to register EFI boot entry");
-            }
-        }
-        Ok(None) => info!("Skipping boot entry: no ESP found in GPT"),
-        Err(err) => warn!(error = ?err, "Failed to read GPT for ESP discovery"),
-    }
+/// freshly-deployed disk at `device`, and set `BootNext` to it.
+pub fn register_deployed_boot_entry(device: &Path) -> Result<u16> {
+    register_boot_entry(&esp_of(device)?, "goldboot", DEFAULT_EFI_PATH, true)
 }
 
 /// Describe what [`register_boot_entry`] would do, without writing anything.

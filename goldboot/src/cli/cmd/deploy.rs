@@ -3,7 +3,7 @@ use console::Style;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use indicatif::BinaryBytes;
 use std::{io::IsTerminal, path::Path, process::ExitCode};
-use tracing::info;
+use tracing::warn;
 
 use crate::{
     boot::register_deployed_boot_entry,
@@ -78,9 +78,15 @@ pub fn run(
 
     if boot_entry {
         if block_device {
-            register_deployed_boot_entry(output);
+            register_deployed_boot_entry(output).with_context(|| {
+                format!(
+                    "The image is on {}, but the firmware has no boot entry for it; create one \
+                     by hand",
+                    output.display()
+                )
+            })?;
         } else {
-            info!("Skipping boot entry: output is not a block device");
+            warn!("No boot entry was made, because the output is not a block device");
         }
     }
     Ok(ExitCode::SUCCESS)
