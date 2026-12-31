@@ -6,6 +6,7 @@ pub mod boot_scan;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod config;
+pub mod efi;
 pub mod fs;
 pub mod gpt;
 #[cfg(feature = "ui")]

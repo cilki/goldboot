@@ -1,17 +1,15 @@
 use anyhow::{Result, anyhow};
-use efivar::{
-    boot::{
-        BootEntry, BootEntryAttributes, EFIHardDrive, EFIHardDriveType, FilePath, FilePathList,
-    },
-    efi::{Variable, VariableFlags},
-};
 use fscommon::{BufStream, StreamSlice};
 use std::{
+    collections::BTreeSet,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use tracing::info;
 
+use crate::efi::{
+    EFI_GLOBAL_VENDOR, LoadOption, disk_load_option, efivars, read_u16s, read_var, write_var,
+};
 use crate::gpt::{PartitionEntry, find_esp};
 
 /// Default EFI binary path (the removable-media fallback) for the current
@@ -26,57 +24,24 @@ pub const DEFAULT_EFI_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 /// Where goldboot.efi goes on an ESP, next to the images it boots.
 pub const UKI_EFI_PATH: &str = "\\goldboot\\goldboot.efi";
 
-/// The device path firmware finds `efi_path` on the partition `esp` by. Its
-/// start and size are in sectors (UEFI spec §10.3.5.1), not bytes.
-fn build_file_path_list(esp: &PartitionEntry, efi_path: &str) -> FilePathList {
-    FilePathList {
-        file_path: FilePath {
-            path: efi_path.to_owned(),
-        },
-        hard_drive: EFIHardDrive {
-            partition_number: esp.index,
-            partition_start: esp.first_lba,
-            partition_size: esp.sectors(),
-            partition_sig: esp.unique_guid,
-            format: 0x02,
-            sig_type: EFIHardDriveType::Gpt,
-        },
-    }
-}
-
-/// `efivar::system()` panics when there's no EFI variable store, so check
-/// for one first.
-fn efi_vars() -> Result<Box<dyn efivar::VarManager>> {
-    if !Path::new("/sys/firmware/efi/efivars").exists() {
-        return Err(anyhow!("This machine wasn't booted with UEFI"));
-    }
-    Ok(efivar::system())
-}
-
 /// Find an existing Boot#### entry whose description matches `description` and
 /// return its ID, or pick a free slot starting at 0x0100. Every `Boot####`
 /// variable counts, not only those in `BootOrder`.
-fn pick_boot_id(manager: &dyn efivar::VarManager, description: &str) -> Result<(u16, bool)> {
-    let mut used: std::collections::HashSet<u16> = manager
-        .get_boot_order()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    if let Ok(vars) = manager.get_all_vars() {
+fn pick_boot_id(efivars: &Path, description: &str) -> Result<(u16, bool)> {
+    let mut used: BTreeSet<u16> = read_u16s(efivars, "BootOrder").into_iter().collect();
+    for file in std::fs::read_dir(efivars)? {
+        let name = file?.file_name();
         used.extend(
-            vars.filter(|var| var.vendor().is_efi())
-                .filter_map(|var| var.boot_var_id()),
+            name.to_str()
+                .and_then(|name| name.strip_suffix(EFI_GLOBAL_VENDOR)?.strip_prefix("Boot"))
+                .and_then(|id| u16::from_str_radix(id.strip_suffix('-')?, 16).ok()),
         );
     }
 
-    let mut ids: Vec<u16> = used.iter().copied().collect();
-    ids.sort_unstable();
-    for id in ids {
-        let var = Variable::new(&format!("Boot{:04X}", id));
-        if let Ok((data, _)) = manager.read(&var)
-            && let Ok(entry) = BootEntry::parse(data)
-            && entry.description == description
-        {
+    for &id in &used {
+        let entry = read_var(efivars, &format!("Boot{id:04X}"), EFI_GLOBAL_VENDOR)
+            .and_then(|data| LoadOption::parse(&data));
+        if entry.is_some_and(|entry| entry.description == description) {
             return Ok((id, true));
         }
     }
@@ -98,20 +63,13 @@ pub fn register_boot_entry(
     efi_path: &str,
     boot_next: bool,
 ) -> Result<u16> {
-    let file_path_list = build_file_path_list(esp, efi_path);
-    let entry = BootEntry {
-        attributes: BootEntryAttributes::LOAD_OPTION_ACTIVE,
-        description: description.to_owned(),
-        file_path_list: Some(file_path_list),
-        optional_data: vec![],
-    };
-
-    let mut manager = efi_vars()?;
-    let (boot_id, _existing) = pick_boot_id(&*manager, description)?;
-    manager.add_boot_entry(boot_id, entry)?;
+    let efivars = efivars()?;
+    let (boot_id, _existing) = pick_boot_id(efivars, description)?;
+    let entry = disk_load_option(description, esp, efi_path);
+    write_var(efivars, &format!("Boot{boot_id:04X}"), &entry)?;
 
     if boot_next {
-        write_boot_next(&mut *manager, boot_id)?;
+        write_var(efivars, "BootNext", &boot_id.to_le_bytes())?;
     }
 
     info!(
@@ -124,21 +82,10 @@ pub fn register_boot_entry(
     Ok(boot_id)
 }
 
-fn write_boot_next(manager: &mut dyn efivar::VarManager, boot_id: u16) -> Result<()> {
-    manager.write(
-        &Variable::new("BootNext"),
-        VariableFlags::NON_VOLATILE
-            | VariableFlags::BOOTSERVICE_ACCESS
-            | VariableFlags::RUNTIME_ACCESS,
-        &boot_id.to_le_bytes(),
-    )?;
-    Ok(())
-}
-
 /// Set `BootNext` so the firmware boots the existing `Boot####` entry
 /// `boot_id` on the next power cycle, without changing `BootOrder`.
 pub fn set_boot_next(boot_id: u16) -> Result<()> {
-    write_boot_next(&mut *efi_vars()?, boot_id)?;
+    write_var(efivars()?, "BootNext", &boot_id.to_le_bytes())?;
     info!(boot_id = format!("Boot{:04X}", boot_id), "Set BootNext");
     Ok(())
 }
@@ -146,11 +93,12 @@ pub fn set_boot_next(boot_id: u16) -> Result<()> {
 /// Add a boot entry to the end of `BootOrder`, if it isn't there yet, so
 /// firmware menus list it without it becoming the default.
 pub fn add_to_boot_order(boot_id: u16) -> Result<()> {
-    let mut manager = efi_vars()?;
-    let mut order = manager.get_boot_order().unwrap_or_default();
+    let efivars = efivars()?;
+    let mut order = read_u16s(efivars, "BootOrder");
     if !order.contains(&boot_id) {
         order.push(boot_id);
-        manager.set_boot_order(order)?;
+        let order: Vec<u8> = order.into_iter().flat_map(u16::to_le_bytes).collect();
+        write_var(efivars, "BootOrder", &order)?;
     }
     Ok(())
 }
@@ -168,15 +116,16 @@ pub fn describe_boot_entry(
     efi_path: &str,
     boot_next: bool,
 ) -> Result<String> {
-    let file_path_list = build_file_path_list(esp, efi_path);
-    let manager = efi_vars()?;
-    let (boot_id, existing) = pick_boot_id(&*manager, description)?;
+    let (boot_id, existing) = pick_boot_id(efivars()?, description)?;
     let action = if existing {
         "overwrite existing"
     } else {
         "create new"
     };
-    let mut text = format!("  Boot{boot_id:04X}  ({action})  {description}  {file_path_list}");
+    let mut text = format!(
+        "  Boot{boot_id:04X}  ({action})  {description}  HD({},GPT,{})/File({efi_path})",
+        esp.index, esp.unique_guid
+    );
     if boot_next {
         text.push_str(&format!("\n  BootNext = Boot{boot_id:04X}"));
     }
@@ -418,6 +367,27 @@ mod tests {
         write_gpt(&mut disk, disk_size, std::slice::from_ref(&esp))?;
         format_esp(&mut disk, &esp, *b"ESP        ")?;
         Ok((disk, esp))
+    }
+
+    /// Entries that firmware left in a state goldboot can't make sense of
+    /// don't keep it from registering its own.
+    #[test]
+    fn boot_ids_are_reused_by_description() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let efivars = dir.path();
+        let esp = disk_with_esp()?.1;
+        // A load option whose device path has a node shorter than its header
+        let odd = [1, 0, 0, 0, 4, 0, b'o', 0, 0, 0, 4, 4, 0, 0];
+        write_var(efivars, "Boot0001", &odd)?;
+        write_var(efivars, "BootOrder", &[1, 0, 2])?;
+        assert_eq!(pick_boot_id(efivars, "goldboot")?, (0x100, false));
+
+        // Counts although it isn't in BootOrder
+        let entry = disk_load_option("debian", &esp, DEFAULT_EFI_PATH);
+        write_var(efivars, "Boot0100", &entry)?;
+        assert_eq!(pick_boot_id(efivars, "debian")?, (0x100, true));
+        assert_eq!(pick_boot_id(efivars, "goldboot")?, (0x101, false));
+        Ok(())
     }
 
     #[test]

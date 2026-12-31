@@ -25,6 +25,7 @@
 //! appearing in its own menu, which merely re-enters the menu when chosen.
 
 use crate::boot::open_esp;
+use crate::efi::{EFI_GLOBAL_VENDOR, EFIVARS, LoadOption, read_u16s, read_var, utf16_string};
 use crate::fs::partition_device_path;
 use crate::gpt::{ESP_TYPE_GUID, GOLDBOOT_ESP_NAME, Gpt, PartitionEntry};
 use anyhow::Result;
@@ -36,23 +37,8 @@ use std::{
 use tracing::debug;
 use uuid::Uuid;
 
-/// Where efivarfs is mounted.
-const EFIVARS: &str = "/sys/firmware/efi/efivars";
-
-/// Vendor GUID of the variables the UEFI spec defines (`BootOrder`,
-/// `Boot####`, ...).
-const EFI_GLOBAL_VENDOR: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-
 /// Vendor GUID of the variables systemd-stub sets.
 const SYSTEMD_VENDOR: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
-
-/// Device path node types and subtypes (UEFI spec §10.3).
-const MEDIA_DEVICE_PATH: u8 = 0x04;
-const MEDIA_HARD_DRIVE: u8 = 0x01;
-const MEDIA_FILE_PATH: u8 = 0x04;
-const END_DEVICE_PATH: u8 = 0x7f;
-/// HARD_DRIVE signature type of a GPT partition
-const SIGNATURE_GUID: u8 = 0x02;
 
 /// Something the boot menu offers.
 #[derive(Debug, Clone)]
@@ -140,133 +126,6 @@ pub struct DiskLoader {
     pub efi_path: String,
     /// Human-readable menu label, e.g. "alpine (vda2)"
     pub label: String,
-}
-
-/// What the menu needs from a `Boot####` variable, an `EFI_LOAD_OPTION`
-/// (UEFI spec §3.1.3).
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoadOption {
-    pub attributes: u32,
-    pub description: String,
-    /// PARTUUID of the GPT partition holding the loader, for disk entries
-    pub partition: Option<Uuid>,
-    /// Loader path in EFI notation, for entries that name a file
-    pub path: Option<String>,
-}
-
-impl LoadOption {
-    const ACTIVE: u32 = 0x1;
-    const HIDDEN: u32 = 0x8;
-
-    /// Parse a load option. Only the first device path instance is read,
-    /// and a malformed device path just ends it, since firmware may still
-    /// be able to boot the entry. Returns `None` when even the description
-    /// is cut short.
-    pub fn parse(data: &[u8]) -> Option<Self> {
-        let attributes = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
-        let list_len = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?) as usize;
-        let rest = data.get(6..)?;
-        let description_len = rest.as_chunks::<2>().0.iter().position(|c| *c == [0, 0])?;
-        let description = utf16_string(&rest[..description_len * 2]);
-        let after = &rest[(description_len + 1) * 2..];
-        let mut list = &after[..list_len.min(after.len())];
-
-        let mut option = LoadOption {
-            attributes,
-            description,
-            partition: None,
-            path: None,
-        };
-        while let [node_type, subtype, len_lo, len_hi, ..] = *list {
-            let len = u16::from_le_bytes([len_lo, len_hi]) as usize;
-            if len < 4 || len > list.len() {
-                break;
-            }
-            let node = &list[4..len];
-            list = &list[len..];
-            match (node_type, subtype) {
-                (END_DEVICE_PATH, _) => break,
-                (MEDIA_DEVICE_PATH, MEDIA_HARD_DRIVE)
-                    if node.len() >= 38 && node[37] == SIGNATURE_GUID =>
-                {
-                    option.partition = Some(Uuid::from_bytes_le(node[20..36].try_into().ok()?));
-                }
-                // A path may be split across several nodes
-                (MEDIA_DEVICE_PATH, MEDIA_FILE_PATH) => {
-                    let part = utf16_string(node);
-                    option.path = Some(match option.path.take() {
-                        Some(dir) if !dir.ends_with('\\') && !part.starts_with('\\') => {
-                            format!("{dir}\\{part}")
-                        }
-                        Some(dir) => dir + &part,
-                        None => part,
-                    });
-                }
-                _ => {}
-            }
-        }
-        Some(option)
-    }
-
-    /// Whether firmware would offer it: active and not hidden.
-    fn shown(&self) -> bool {
-        self.attributes & Self::ACTIVE != 0 && self.attributes & Self::HIDDEN == 0
-    }
-
-    /// Whether it boots `path` on the partition `partition`.
-    fn points_at(&self, partition: Uuid, path: &str) -> bool {
-        self.partition == Some(partition)
-            && self.path.as_deref().is_some_and(|p| same_efi_path(p, path))
-    }
-}
-
-/// Compare EFI paths the way FAT would: ignoring case, separator style, and
-/// a leading separator.
-fn same_efi_path(a: &str, b: &str) -> bool {
-    let normalize = |p: &str| {
-        p.replace('/', "\\")
-            .trim_start_matches('\\')
-            .to_ascii_lowercase()
-    };
-    normalize(a) == normalize(b)
-}
-
-/// Decode a UCS-2 string, up to its NUL if it has one.
-fn utf16_string(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .take_while(|&c| c != 0)
-        .collect();
-    String::from_utf16_lossy(&units)
-}
-
-/// Read an EFI variable from efivarfs mounted at `efivars`. Reads the file
-/// directly instead of using `efivar::system()`, which panics when no EFI
-/// variable store exists.
-fn read_var(efivars: &Path, name: &str, vendor: &str) -> Option<Vec<u8>> {
-    let mut data = std::fs::read(efivars.join(format!("{name}-{vendor}"))).ok()?;
-    // efivarfs prefixes the value with a 4-byte attribute header
-    if data.len() < 4 {
-        return None;
-    }
-    data.drain(..4);
-    Some(data)
-}
-
-/// Read a variable holding a list of `u16`s, like `BootOrder`.
-fn read_u16s(efivars: &Path, name: &str) -> Vec<u16> {
-    read_var(efivars, name, EFI_GLOBAL_VENDOR)
-        .map(|data| {
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Read a string variable set by systemd-stub.
@@ -506,9 +365,11 @@ fn scan_esp_loaders<T: fatfs::ReadWriteSeek>(fs: &fatfs::FileSystem<T>) -> Vec<(
     let mut loaders = Vec::new();
 
     let root = fs.root_dir();
-    let Some(efi_dir) = root.iter().flatten().find(|e| {
-        e.is_dir() && e.file_name().eq_ignore_ascii_case("EFI")
-    }) else {
+    let Some(efi_dir) = root
+        .iter()
+        .flatten()
+        .find(|e| e.is_dir() && e.file_name().eq_ignore_ascii_case("EFI"))
+    else {
         return loaders;
     };
 
@@ -540,6 +401,10 @@ fn scan_esp_loaders<T: fatfs::ReadWriteSeek>(fs: &fatfs::FileSystem<T>) -> Vec<(
 mod tests {
     use super::*;
     use crate::boot::{format_esp, write_to_esp};
+    use crate::efi::{
+        tests::{disk_option, network_option},
+        ucs2,
+    };
     use crate::gpt::{read_gpt, write_gpt};
     use std::io::Cursor;
 
@@ -689,64 +554,6 @@ mod tests {
     const ACTIVE: u32 = LoadOption::ACTIVE;
     const HIDDEN: u32 = LoadOption::HIDDEN;
 
-    /// NUL-terminated UCS-2.
-    fn ucs2(text: &str) -> Vec<u8> {
-        text.encode_utf16()
-            .chain([0])
-            .flat_map(|c| c.to_le_bytes())
-            .collect()
-    }
-
-    fn node(node_type: u8, subtype: u8, data: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![node_type, subtype];
-        bytes.extend_from_slice(&(data.len() as u16 + 4).to_le_bytes());
-        bytes.extend_from_slice(data);
-        bytes
-    }
-
-    fn end_node() -> Vec<u8> {
-        node(END_DEVICE_PATH, 0xff, &[])
-    }
-
-    /// A load option with a hand-made device path list.
-    fn raw_option(attributes: u32, description: &str, list: &[u8]) -> Vec<u8> {
-        let mut bytes = attributes.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&(list.len() as u16).to_le_bytes());
-        bytes.extend(ucs2(description));
-        bytes.extend_from_slice(list);
-        bytes
-    }
-
-    /// A load option for a loader on a GPT partition, as goldboot writes them.
-    fn disk_option(attributes: u32, description: &str, partition: Uuid, path: &str) -> Vec<u8> {
-        use efivar::boot::{BootEntry, BootEntryAttributes, EFIHardDrive, EFIHardDriveType};
-        use efivar::boot::{FilePath, FilePathList};
-        BootEntry {
-            attributes: BootEntryAttributes::from_bits_retain(attributes),
-            description: description.into(),
-            file_path_list: Some(FilePathList {
-                file_path: FilePath { path: path.into() },
-                hard_drive: EFIHardDrive {
-                    partition_number: 1,
-                    partition_start: 2048,
-                    partition_size: 4096,
-                    partition_sig: partition,
-                    format: 0x02,
-                    sig_type: EFIHardDriveType::Gpt,
-                },
-            }),
-            optional_data: vec![1, 2, 3],
-        }
-        .to_bytes()
-    }
-
-    /// A PXE-like entry: a hardware node, no partition or file.
-    fn network_option(attributes: u32, description: &str) -> Vec<u8> {
-        let mut list = node(0x01, 0x01, &[0, 0x1f]);
-        list.extend(end_node());
-        raw_option(attributes, description, &list)
-    }
-
     fn loader(partition: Uuid, dir: &str, file: &str) -> DiskLoader {
         DiskLoader {
             esp: PartitionEntry {
@@ -786,86 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_disk_entries() {
-        let partition = Uuid::new_v4();
-        let option = LoadOption::parse(&disk_option(
-            ACTIVE,
-            "debian",
-            partition,
-            "\\EFI\\debian\\shimx64.efi",
-        ))
-        .unwrap();
-        assert_eq!(
-            option,
-            LoadOption {
-                attributes: ACTIVE,
-                description: "debian".into(),
-                partition: Some(partition),
-                path: Some("\\EFI\\debian\\shimx64.efi".into()),
-            }
-        );
-        assert!(option.shown());
-        assert!(option.points_at(partition, "efi/DEBIAN/shimx64.EFI"));
-        assert!(!option.points_at(Uuid::new_v4(), "\\EFI\\debian\\shimx64.efi"));
-    }
-
-    #[test]
-    fn parses_entries_without_a_disk() {
-        let option = LoadOption::parse(&network_option(ACTIVE | HIDDEN, "UEFI PXEv4")).unwrap();
-        assert_eq!(option.description, "UEFI PXEv4");
-        assert_eq!(option.partition, None);
-        assert_eq!(option.path, None);
-        assert!(!option.shown());
-    }
-
-    #[test]
-    fn joins_paths_split_across_nodes() {
-        let mut list = node(MEDIA_DEVICE_PATH, MEDIA_FILE_PATH, &ucs2("\\EFI\\debian"));
-        list.extend(node(
-            MEDIA_DEVICE_PATH,
-            MEDIA_FILE_PATH,
-            &ucs2("grubx64.efi"),
-        ));
-        list.extend(end_node());
-        let option = LoadOption::parse(&raw_option(ACTIVE, "debian", &list)).unwrap();
-        assert_eq!(option.path.as_deref(), Some("\\EFI\\debian\\grubx64.efi"));
-    }
-
-    #[test]
-    fn tolerates_malformed_entries() {
-        let good = disk_option(
-            ACTIVE,
-            "debian",
-            Uuid::new_v4(),
-            "\\EFI\\debian\\shimx64.efi",
-        );
-
-        // Cut off before the description ends
-        assert_eq!(LoadOption::parse(&good[..5]), None);
-        assert_eq!(LoadOption::parse(&good[..9]), None);
-        assert_eq!(LoadOption::parse(&[]), None);
-
-        // A device path cut short, or with a node too short to be one, still
-        // leaves the description
-        let cut = LoadOption::parse(&good[..good.len() - 30]).unwrap();
-        assert_eq!(cut.description, "debian");
-        let bad_node = LoadOption::parse(&raw_option(ACTIVE, "odd", &[0x04, 0x04, 0, 0])).unwrap();
-        assert_eq!(bad_node.description, "odd");
-        assert_eq!(bad_node.path, None);
-
-        // Unknown attribute bits don't matter
-        let category = LoadOption::parse(&network_option(ACTIVE | 0x100, "Shell")).unwrap();
-        assert!(category.shown());
-
-        // Arbitrary bytes never panic
-        for len in 0..good.len() {
-            let mut noise = good.clone();
-            noise[len] ^= 0xa5;
-            let _ = LoadOption::parse(&noise);
-        }
-    }
-
-    #[test]
     fn menu_follows_boot_order() {
         let dir = tempfile::tempdir().unwrap();
         let efivars = dir.path();
@@ -895,13 +622,13 @@ mod tests {
         write_entry(
             efivars,
             0x1,
-            &disk_option(ACTIVE, "goldboot", own, "\\efi\\boot\\bootx64.efi"),
+            &disk_option("goldboot", own, "\\efi\\boot\\bootx64.efi"),
         );
         write_entry(efivars, 0x2, &network_option(ACTIVE, "UEFI PXEv4"));
         write_entry(
             efivars,
             0x3,
-            &disk_option(ACTIVE, "debian", debian, "\\EFI\\debian\\shimx64.efi"),
+            &disk_option("debian", debian, "\\EFI\\debian\\shimx64.efi"),
         );
         write_entry(efivars, 0x4, &network_option(ACTIVE | HIDDEN, "UiApp"));
         // 0x5 is missing
@@ -909,7 +636,7 @@ mod tests {
         write_entry(
             efivars,
             0x7,
-            &disk_option(ACTIVE, "", gone, "\\EFI\\old\\grubx64.efi"),
+            &disk_option("", gone, "\\EFI\\old\\grubx64.efi"),
         );
         // Where this boot came from, by another name
         write_entry(efivars, 0x9, &network_option(ACTIVE, "UEFI QEMU HARDDISK"));
@@ -962,10 +689,7 @@ mod tests {
             let mut entries = vec![
                 entry(1, network_option(ACTIVE, "UEFI Misc Device")),
                 entry(2, network_option(ACTIVE, "UEFI PXEv4")),
-                entry(
-                    3,
-                    disk_option(ACTIVE, "old", gone, "\\EFI\\old\\grubx64.efi"),
-                ),
+                entry(3, disk_option("old", gone, "\\EFI\\old\\grubx64.efi")),
             ];
             entries.extend(extra);
             let partitions = HashSet::from([own, disk]);
@@ -976,7 +700,7 @@ mod tests {
 
         assert_eq!(default(vec![], loaders()).as_deref(), Some("alpine (vda2)"));
         // The firmware's own entry for an OS comes before what the scan found
-        let debian = disk_option(ACTIVE, "debian", disk, "\\EFI\\debian\\shimx64.efi");
+        let debian = disk_option("debian", disk, "\\EFI\\debian\\shimx64.efi");
         assert_eq!(
             default(vec![entry(4, debian)], loaders()).as_deref(),
             Some("debian")
@@ -1000,12 +724,12 @@ mod tests {
         write_entry(
             efivars,
             0x1,
-            &disk_option(ACTIVE, "goldboot", own, crate::boot::UKI_EFI_PATH),
+            &disk_option("goldboot", own, crate::boot::UKI_EFI_PATH),
         );
         write_entry(
             efivars,
             0x2,
-            &disk_option(ACTIVE, "debian", own, "\\EFI\\debian\\shimx64.efi"),
+            &disk_option("debian", own, "\\EFI\\debian\\shimx64.efi"),
         );
 
         let (entries, current) = read_boot_entries(efivars);

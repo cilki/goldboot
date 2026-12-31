@@ -1911,21 +1911,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "efivar"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9d0546b8d27d77742e0e95cb2e3ff8ebb16e487f093ab7564ca7ece9c9a0421"
-dependencies = [
- "bitflags 2.13.3",
- "byteorder 1.5.1",
- "lazy_static",
- "ntapi",
- "thiserror 1.0.69",
- "uuid",
- "winapi",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2723,7 +2708,6 @@ dependencies = [
  "console",
  "crc32fast",
  "dialoguer",
- "efivar",
  "fatfs",
  "fontdue",
  "fscommon",
