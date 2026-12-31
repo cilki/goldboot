@@ -1,10 +1,16 @@
 use crate::gpt::PartitionEntry;
-use anyhow::{Context, Result, anyhow};
-use nix::fcntl::OFlag;
+use anyhow::{Context, Result, anyhow, bail};
+use nix::{
+    fcntl::OFlag,
+    mount::{MsFlags, mount, umount},
+};
 use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom},
-    os::unix::fs::{FileTypeExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -57,23 +63,32 @@ pub fn is_in_use(device: &Path) -> std::io::Result<bool> {
 enum Filesystem {
     Ext,
     Ntfs,
+    Btrfs,
+    Xfs,
+    F2fs,
 }
 
-/// Read the first 2 KiB of the partition and check for filesystem magic
-/// bytes: the `"NTFS    "` OEM ID at offset 3 of the NTFS boot sector, or the
-/// ext2/3/4 superblock magic `0xEF53` at offset `0x438` (offset `0x38` within
-/// the superblock, which starts 1024 bytes into the partition).
+/// The magic bytes that tell filesystems apart, and where in the partition they
+/// are: the OEM ID in the boot sector of NTFS, and in the superblock of the
+/// others. Btrfs comes last because its superblock is the furthest in, where
+/// making another filesystem over it can leave it behind.
+const MAGIC: [(Filesystem, usize, &[u8]); 5] = [
+    (Filesystem::Ntfs, 3, b"NTFS    "),
+    (Filesystem::Xfs, 0, b"XFSB"),
+    (Filesystem::F2fs, 0x400, &0xF2F5_2010u32.to_le_bytes()),
+    (Filesystem::Ext, 0x438, &0xEF53u16.to_le_bytes()),
+    (Filesystem::Btrfs, 0x10040, b"_BHRfS_M"),
+];
+
 fn detect_filesystem(partition_path: &Path) -> Result<Option<Filesystem>> {
-    let mut f = OpenOptions::new().read(true).open(partition_path)?;
-    let mut buf = [0u8; 2048];
-    f.read_exact(&mut buf)?;
-    if &buf[3..11] == b"NTFS    " {
-        Ok(Some(Filesystem::Ntfs))
-    } else if buf[0x438] == 0x53 && buf[0x439] == 0xEF {
-        Ok(Some(Filesystem::Ext))
-    } else {
-        Ok(None)
-    }
+    let mut start = Vec::new();
+    File::open(partition_path)?
+        .take(0x10048)
+        .read_to_end(&mut start)?;
+    Ok(MAGIC
+        .iter()
+        .find(|(_, offset, magic)| start.get(*offset..offset + magic.len()) == Some(magic))
+        .map(|(fs, ..)| *fs))
 }
 
 /// Refresh the kernel's per-partition size cache after the GPT entry was
@@ -154,73 +169,158 @@ pub fn resize_partition_fs(parent: &Path, extended: &PartitionEntry) -> Result<(
             match fs {
                 Filesystem::Ext => resize_ext(&partition_path),
                 Filesystem::Ntfs => resize_ntfs(&partition_path),
+                Filesystem::Btrfs => resize_btrfs(&partition_path),
+                Filesystem::Xfs => resize_xfs(&partition_path, expected_size),
+                Filesystem::F2fs => resize_f2fs(&partition_path),
             }
         }
         None => {
             warn!(
                 partition = %partition_path.display(),
-                "FS extension skipped: not an ext2/3/4 or NTFS filesystem"
+                "FS extension skipped: not an ext2/3/4, Btrfs, XFS, F2FS or NTFS filesystem"
             );
             Ok(())
         }
     }
 }
 
-fn resize_ext(partition_path: &Path) -> Result<()> {
+fn resize_ext(partition: &Path) -> Result<()> {
     // resize2fs refuses to operate on a filesystem that hasn't been checked
     // recently. `-f -p` forces a check in preen mode (auto-fix safe errors,
     // no prompts). Exit codes 0/1/2 indicate clean or auto-corrected; 4+
     // means uncorrected errors and we shouldn't proceed to resize.
-    let fsck = Command::new("e2fsck")
-        .arg("-f")
-        .arg("-p")
-        .arg(partition_path)
-        .status()
-        .context("Failed to run e2fsck")?;
-    let fsck_code = fsck.code().unwrap_or(-1);
-    if !matches!(fsck_code, 0..=2) {
-        return Err(anyhow!(
-            "e2fsck {} exited with status {}; refusing to resize",
-            partition_path.display(),
-            fsck_code,
-        ));
-    }
+    run(Command::new("e2fsck").args(["-f", "-p"]).arg(partition), 2)?;
+    run(Command::new("resize2fs").arg(partition), 0)
+}
 
-    let status = Command::new("resize2fs")
-        .arg(partition_path)
+fn resize_ntfs(partition: &Path) -> Result<()> {
+    // Without a size, ntfsresize grows the filesystem to fill the partition.
+    // The first --force lets it proceed on a volume marked for a consistency
+    // check, the second skips its confirmation prompt.
+    run(
+        Command::new("ntfsresize")
+            .args(["--force", "--force", "--no-progress-bar"])
+            .arg(partition),
+        0,
+    )
+}
+
+fn resize_f2fs(partition: &Path) -> Result<()> {
+    // The kernel can only shrink a mounted one
+    run(Command::new("resize.f2fs").arg(partition), 0)
+}
+
+/// Run a program that fails with an exit code above `max_code`. With stdin
+/// closed, a prompt reads EOF and aborts instead of hanging.
+fn run(command: &mut Command, max_code: i32) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .stdin(Stdio::null())
         .status()
-        .context("Failed to run resize2fs")?;
-    if !status.success() {
-        return Err(anyhow!(
-            "resize2fs {} exited with status {:?}",
-            partition_path.display(),
-            status.code()
-        ));
+        .with_context(|| format!("Failed to run {program}"))?;
+    if status.code().is_none_or(|code| code > max_code) {
+        bail!("{program} failed ({status})");
     }
     Ok(())
 }
 
-fn resize_ntfs(partition_path: &Path) -> Result<()> {
-    // Without a size, ntfsresize grows the filesystem to fill the partition.
-    // The first --force lets it proceed on a volume marked for a consistency
-    // check, the second skips its confirmation prompt. With stdin closed, any
-    // other prompt reads EOF and aborts instead of hanging.
-    let status = Command::new("ntfsresize")
-        .arg("--force")
-        .arg("--force")
-        .arg("--no-progress-bar")
-        .arg(partition_path)
-        .stdin(Stdio::null())
-        .status()
-        .context("Failed to run ntfsresize")?;
-    if !status.success() {
-        return Err(anyhow!(
-            "ntfsresize {} exited with status {:?}",
-            partition_path.display(),
-            status.code()
-        ));
+/// Btrfs and XFS are grown by the kernel, while they're mounted. The ioctls are
+/// what `btrfs filesystem resize` and `xfs_growfs` come down to, and xfsprogs
+/// would bring Python, ICU and systemd into the UKI.
+mod ioctl {
+    /// `struct btrfs_ioctl_vol_args`
+    #[repr(C)]
+    pub struct BtrfsVolArgs {
+        pub fd: i64,
+        pub name: [u8; 4088],
     }
-    Ok(())
+
+    /// `struct xfs_fsop_geom_v1`
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct XfsGeometry {
+        pub block_size: u32,
+        unused: [u32; 6],
+        pub max_inode_percent: u32,
+        rest: [u64; 10],
+    }
+
+    /// `struct xfs_growfs_data`
+    #[repr(C)]
+    pub struct XfsGrowData {
+        pub new_blocks: u64,
+        pub max_inode_percent: u32,
+    }
+
+    nix::ioctl_write_ptr!(btrfs_resize, 0x94, 3, BtrfsVolArgs);
+    nix::ioctl_read!(xfs_geometry, b'X', 100, XfsGeometry);
+    nix::ioctl_write_ptr!(xfs_grow_data, b'X', 110, XfsGrowData);
+}
+
+fn resize_btrfs(partition: &Path) -> Result<()> {
+    let mut args = ioctl::BtrfsVolArgs {
+        fd: 0,
+        name: [0; 4088],
+    };
+    args.name[..3].copy_from_slice(b"max");
+    while_mounted(partition, "btrfs", None, |root| {
+        // SAFETY: the kernel only reads `args`, which has the layout it expects
+        let code = unsafe { ioctl::btrfs_resize(root.as_raw_fd(), &args) }?;
+        // One of `enum btrfs_err_code`, e.g. for a balance that mounting resumed
+        if code != 0 {
+            bail!("Btrfs is busy with something else (code {code})");
+        }
+        Ok(())
+    })
+}
+
+fn resize_xfs(partition: &Path, size: u64) -> Result<()> {
+    // The kernel won't mount two with the same UUID otherwise, and this machine
+    // may be running from the same image
+    while_mounted(partition, "xfs", Some("nouuid"), |root| {
+        let mut geometry = ioctl::XfsGeometry::default();
+        // SAFETY: the kernel writes a struct with the layout of `geometry`
+        unsafe { ioctl::xfs_geometry(root.as_raw_fd(), &mut geometry) }?;
+        let grown = ioctl::XfsGrowData {
+            new_blocks: size / u64::from(geometry.block_size),
+            max_inode_percent: geometry.max_inode_percent,
+        };
+        // SAFETY: the kernel only reads `grown`, which has the layout it expects
+        unsafe { ioctl::xfs_grow_data(root.as_raw_fd(), &grown) }?;
+        Ok(())
+    })
+}
+
+/// Mount a partition somewhere private for as long as `grow` takes, which is
+/// given the filesystem's root directory.
+fn while_mounted(
+    partition: &Path,
+    fs_type: &str,
+    options: Option<&str>,
+    grow: impl FnOnce(&File) -> Result<()>,
+) -> Result<()> {
+    // Not left to `TempDir` to delete: if unmounting failed, that would delete
+    // the files of the filesystem
+    let dir = tempfile::tempdir()?.keep();
+    let result = mount(
+        Some(partition),
+        &dir,
+        Some(fs_type),
+        MsFlags::empty(),
+        options,
+    )
+    .with_context(|| format!("Failed to mount {}", partition.display()))
+    .and_then(|()| {
+        let grown = File::open(&dir)
+            .map_err(Into::into)
+            .and_then(|root| grow(&root))
+            .with_context(|| format!("Failed to grow {}", partition.display()));
+        let unmounted =
+            umount(&dir).with_context(|| format!("Failed to unmount {}", dir.display()));
+        grown.and(unmounted)
+    });
+    let _ = std::fs::remove_dir(&dir);
+    result
 }
 
 #[cfg(test)]
@@ -229,7 +329,7 @@ mod tests {
     use std::io::Write;
 
     fn detect(contents: &[(usize, &[u8])]) -> Option<Filesystem> {
-        let mut buf = [0u8; 4096];
+        let mut buf = vec![0u8; 0x11000];
         for (offset, bytes) in contents {
             buf[*offset..*offset + bytes.len()].copy_from_slice(bytes);
         }
@@ -242,7 +342,25 @@ mod tests {
     fn detects_filesystems() {
         assert_eq!(detect(&[(3, b"NTFS    ")]), Some(Filesystem::Ntfs));
         assert_eq!(detect(&[(0x438, &[0x53, 0xEF])]), Some(Filesystem::Ext));
+        assert_eq!(detect(&[(0, b"XFSB")]), Some(Filesystem::Xfs));
+        let f2fs: (usize, &[u8]) = (0x400, &[0x10, 0x20, 0xF5, 0xF2]);
+        assert_eq!(detect(&[f2fs]), Some(Filesystem::F2fs));
+        let btrfs: (usize, &[u8]) = (0x10040, b"_BHRfS_M");
+        assert_eq!(detect(&[btrfs]), Some(Filesystem::Btrfs));
         assert_eq!(detect(&[]), None);
+
+        // What's left of a Btrfs that ext4 was made over
+        assert_eq!(
+            detect(&[(0x438, &[0x53, 0xEF]), btrfs]),
+            Some(Filesystem::Ext)
+        );
+    }
+
+    #[test]
+    fn a_partition_smaller_than_the_superblocks_has_no_filesystem() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[0; 512]).unwrap();
+        assert_eq!(detect_filesystem(file.path()).unwrap(), None);
     }
 
     #[test]

@@ -18,6 +18,7 @@
   iproute2,
   util-linuxMinimal,
   e2fsprogs,
+  f2fs-tools,
   ntfs3g,
   xz,
   zstd,
@@ -170,6 +171,10 @@ let
       {
         object = lib.getExe' e2fsprogs "resize2fs";
         symlink = "/bin/resize2fs";
+      }
+      {
+        object = lib.getExe' f2fs-tools "resize.f2fs";
+        symlink = "/bin/resize.f2fs";
       }
       {
         object = "${ntfs3g}/sbin/ntfsresize";

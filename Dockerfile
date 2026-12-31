@@ -83,6 +83,7 @@ RUN goldboot --version \
   && partx --version \
   && command -v e2fsck \
   && command -v resize2fs \
+  && command -v resize.f2fs \
   && command -v ntfsresize
 
 WORKDIR /root

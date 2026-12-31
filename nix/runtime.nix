@@ -10,10 +10,11 @@ with pkgs;
   client = [
     # Lists the files `goldboot build` leaves out of the context
     gitMinimal
-    # partx, e2fsprogs, and ntfs3g grow the trailing partition's filesystem
-    # after a deploy
+    # partx, e2fsprogs, f2fs-tools, and ntfs3g grow the trailing partition's
+    # filesystem after a deploy
     util-linux
     e2fsprogs
+    f2fs-tools
     ntfs3g
   ];
 
