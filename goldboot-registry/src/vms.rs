@@ -21,7 +21,7 @@ use crate::{
     cpu::CpuSampler,
     storage::Storage,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use goldboot::registry::protocol::{PowerAction, TestVmState, TestVmStatus};
 use goldboot_image::{HeaderEncryptionType, ImageHandle, qcow::qemu_img};
 use std::{
@@ -307,13 +307,6 @@ fn create_overlay(base: &Path, overlay: &Path) -> Result<()> {
     .context("failed to create the VM's disk")
 }
 
-/// The last lines QEMU wrote, to explain why it failed.
-fn log_tail(path: &Path) -> String {
-    let log = std::fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<&str> = log.lines().collect();
-    lines[lines.len().saturating_sub(5)..].join("\n")
-}
-
 pub struct VmManager {
     /// Files of the running VMs: `<data_dir>/.build/vms/run/<id>`
     run_dir: PathBuf,
@@ -533,26 +526,20 @@ impl VmManager {
             qmp_socket,
         });
 
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
+        let exit = loop {
+            if let Some(exit) = qemu::qemu_exit(child.id(), &log_path) {
+                break exit;
             }
             if vm.stop_requested() {
                 child.kill().unwrap_or_default();
-                let _ = child.wait();
-                break None;
+                break Ok(());
             }
             std::thread::sleep(POLL_INTERVAL);
         };
         // The disk is in use until QEMU is gone
+        child.wait()?;
         drop(base);
-
-        match status {
-            Some(status) if !status.success() => {
-                bail!("QEMU exited with {status}: {}", log_tail(&log_path))
-            }
-            _ => Ok(()),
-        }
+        exit
     }
 }
 

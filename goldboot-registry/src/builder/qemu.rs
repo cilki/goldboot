@@ -12,16 +12,23 @@ use crate::{
     enter,
     isos::IsoLibrary,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use goldboot::registry::protocol::IsoRef;
 use goldboot_image::{
     ImageArch,
     qcow::{Qcow3, qemu_img},
 };
-use nix::sys::{prctl::set_pdeathsig, signal::Signal};
+use nix::{
+    sys::{
+        prctl::set_pdeathsig,
+        signal::Signal,
+        wait::{Id, WaitPidFlag, WaitStatus, waitid},
+    },
+    unistd::Pid,
+};
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
@@ -335,7 +342,7 @@ const GUEST_WAIT: Duration = Duration::from_secs(600);
 
 /// Keep trying to connect to a guest until it answers. `failure` begins the
 /// error for one that never does, e.g. `No SSH connection to root@localhost:2222`.
-/// Gives up as soon as the build is aborted.
+/// Gives up as soon as the build is aborted or its VM is gone.
 pub(super) fn wait_until_up<T>(
     build: &BuildSession,
     failure: &str,
@@ -362,14 +369,14 @@ pub(super) fn wait_until_up<T>(
 
 /// A connection dropped while a command ran, so the VM is probably
 /// rebooting; reconnect once the guest is back up. `what` names what
-/// disconnected, e.g. `SSH`. Gives up as soon as the build is aborted, which
-/// is what drops the connection when its VM is killed.
+/// disconnected, e.g. `SSH`. Gives up as soon as the build is aborted or its VM
+/// is gone, which is what drops the connection when QEMU is killed.
 pub(super) fn wait_until_back<T>(
     build: &BuildSession,
     what: &str,
     mut connect: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    build.check_aborted()?;
+    build.check_vm()?;
     info!("{what} disconnected; waiting for it to come back");
     build.sleep(Duration::from_secs(10))?;
     for _ in 0..5 {
@@ -423,6 +430,8 @@ pub struct QemuProcess {
     pub arch: ImageArch,
     pub os_category: OsCategory,
     pub qmp_socket: PathBuf,
+    /// What QEMU wrote
+    log: PathBuf,
     cpu_logger_stop: Arc<AtomicBool>,
 }
 
@@ -431,9 +440,12 @@ impl Drop for QemuProcess {
         self.cpu_logger_stop.store(true, Ordering::Relaxed);
         let cpu_time = cpu::cpu_time(self.process.id()).unwrap_or_default();
 
-        // If the VM is still up, the build is ending early. Keep its last
-        // screen around because it usually shows why.
-        if matches!(self.process.try_wait(), Ok(None)) {
+        // The build is ending early, unless `shutdown_wait` is what drops
+        // this. Keep why the VM is gone, or the last screen of one that's
+        // still up, because it usually shows why.
+        if let Some(gone) = self.vnc.session.vm_gone() {
+            self.vnc.session.set_vm_error(gone);
+        } else if matches!(self.process.try_wait(), Ok(None)) {
             self.vnc.save_last_screen();
         }
         self.vnc.session.detach_vm(cpu_time);
@@ -443,6 +455,11 @@ impl Drop for QemuProcess {
         debug!("Stopping Qemu process");
         self.process.kill().unwrap_or_default();
         let _ = self.process.wait();
+        if let Ok(output) = std::fs::read_to_string(&self.log)
+            && !output.is_empty()
+        {
+            debug!("QEMU wrote: {}", output.trim_end());
+        }
 
         // Kill TPM emulator after the Qemu process
         if let Some(tpm_process) = self.tpm_process.as_mut() {
@@ -451,6 +468,37 @@ impl Drop for QemuProcess {
             let _ = tpm_process.wait();
         }
     }
+}
+
+/// How a VM's QEMU process ended, once it has: well if the guest turned the VM
+/// off, and with an error if QEMU failed or something else stopped it, which
+/// leaves the guest's disk as it is when the power fails. The process is left
+/// to be reaped.
+pub fn qemu_exit(pid: u32, log: &Path) -> Option<Result<()>> {
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    let status = waitid(Id::Pid(Pid::from_raw(pid as i32)), flags).ok()?;
+
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = output.lines().collect();
+    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+
+    let cause = match status {
+        // QEMU says so when a signal makes it exit, but does it with code 0
+        WaitStatus::Exited(_, 0) if !tail.contains("terminating on signal") => {
+            return Some(Ok(()));
+        }
+        WaitStatus::Exited(_, 0) => "QEMU was told to stop".to_string(),
+        WaitStatus::Exited(_, code) => format!("QEMU exited with code {code}"),
+        WaitStatus::Signaled(_, Signal::SIGKILL, _) => {
+            "QEMU was killed (is the registry's machine out of memory?)".to_string()
+        }
+        WaitStatus::Signaled(_, signal, _) => format!("QEMU was ended by {signal}"),
+        _ => return None,
+    };
+    Some(Err(match tail.as_str() {
+        "" => anyhow!(cause),
+        tail => anyhow!("{cause}: {tail}"),
+    }))
 }
 
 /// Send a child process `signal` when the thread that spawns it ends, so VMs
@@ -631,10 +679,15 @@ impl QemuProcess {
         // Wait for QEMU to exit. What it used is only known until it's reaped.
         let pid = self.process.id();
         cpu::wait_without_reaping(pid)?;
+        let exit = qemu_exit(pid, &self.log);
         self.vnc
             .session
             .detach_vm(cpu::cpu_time(pid).unwrap_or_default());
         self.process.wait()?;
+
+        // The disk is only whole if it was the guest that turned the VM off
+        exit.unwrap_or(Ok(()))
+            .context("the VM stopped before its guest had shut down")?;
         debug!("Shutdown complete");
         Ok(())
     }
@@ -1327,8 +1380,17 @@ impl QemuBuilder {
 
         info!(args = ?self.args, "Spawning new qemu process");
 
-        // Start the VM
-        let mut process = self.args.command(self.arch).spawn()?;
+        // Start the VM. What QEMU has to say goes to a file, to tell why it
+        // exited.
+        let log = self.temp.join("qemu.log");
+        let output = File::create(&log)?;
+        let mut process = self
+            .args
+            .command(self.arch)
+            .stdout(output.try_clone()?)
+            .stderr(output)
+            .spawn()
+            .context("failed to start QEMU")?;
 
         // Log QEMU CPU usage every 30 seconds from /proc/{pid}/stat
         let cpu_logger_stop = Arc::new(AtomicBool::new(false));
@@ -1376,18 +1438,14 @@ impl QemuBuilder {
                         break Err(e);
                     }
 
-                    // Check process
-                    match process.try_wait() {
-                        Ok(Some(_)) => {
-                            bail!("Qemu exited early")
-                        }
-                        Ok(None) => {
-                            // Wait before trying again. Keep it short: some
-                            // boot loaders only wait a few seconds for a key.
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                        Err(e) => break Err(e.into()),
+                    if let Some(exit) = qemu_exit(process.id(), &log) {
+                        process.wait()?;
+                        exit?;
+                        bail!("QEMU exited as soon as it started");
                     }
+                    // Wait before trying again. Keep it short: some boot
+                    // loaders only wait a few seconds for a key.
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
         }?;
@@ -1415,6 +1473,7 @@ impl QemuBuilder {
             ssh_port: self.ssh_port,
             ssh_private_key: self.ssh_private_key.clone(),
             qmp_socket: self.qmp_socket.clone(),
+            log: log.clone(),
         });
 
         Ok(QemuProcess {
@@ -1426,6 +1485,7 @@ impl QemuBuilder {
             arch: self.arch,
             os_category: self.os_category,
             qmp_socket: self.qmp_socket,
+            log,
             cpu_logger_stop,
         })
     }
@@ -1481,6 +1541,95 @@ mod tests {
         let error = wait_until_back(&build, "SSH", || Ok(())).unwrap_err();
         assert_eq!(error.to_string(), "build aborted");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A stand-in for QEMU that writes to its log and exits once it's told to
+    /// on its stdin, as the VM of a build.
+    fn attach_fake_vm(build: &BuildSession, dir: &Path, script: &str) -> Child {
+        let log = dir.join("qemu.log");
+        let output = File::create(&log).unwrap();
+        let process = Command::new("sh")
+            .args(["-c", &format!("read line; {script}")])
+            .stdin(std::process::Stdio::piped())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        build.attach_vm(VmHandle {
+            pid: process.id(),
+            vnc_port: 5900,
+            ssh_port: 2222,
+            ssh_private_key: PathBuf::new(),
+            qmp_socket: PathBuf::new(),
+            log,
+        });
+        process
+    }
+
+    #[test]
+    fn a_vm_that_stops_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        for (script, expected) in [
+            // The guest turned it off
+            ("exit 0", None),
+            (
+                "echo oops >&2; exit 1",
+                Some("QEMU exited with code 1: oops"),
+            ),
+            (
+                "echo 'qemu: terminating on signal 15 from pid 7 (earlyoom)' >&2; exit 0",
+                Some("QEMU was told to stop: qemu: terminating on signal 15 from pid 7 (earlyoom)"),
+            ),
+            (
+                "kill -9 $$",
+                Some("QEMU was killed (is the registry's machine out of memory?)"),
+            ),
+        ] {
+            let build = BuildSession::new(false);
+            let mut process = attach_fake_vm(&build, dir.path(), script);
+            let log = dir.path().join("qemu.log");
+            assert!(qemu_exit(process.id(), &log).is_none());
+            build.check_vm().unwrap();
+
+            drop(process.stdin.take());
+            cpu::wait_without_reaping(process.id()).unwrap();
+            let exit = qemu_exit(process.id(), &log).unwrap();
+            assert_eq!(exit.err().map(|e| e.to_string()).as_deref(), expected);
+
+            // Either way, there's nothing left to wait for
+            let error = build.check_vm().unwrap_err().to_string();
+            assert_eq!(error, expected.unwrap_or("the VM turned itself off"));
+            process.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dead_vm_ends_the_wait_for_a_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = BuildSession::new(true);
+        let mut process = attach_fake_vm(&build, dir.path(), "exit 1");
+        let start = Instant::now();
+
+        let error = wait_until_up(&build, "No answer", || -> Result<()> {
+            drop(process.stdin.take());
+            bail!("connection refused")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "QEMU exited with code 1");
+        let error = wait_until_back(&build, "SSH", || Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "QEMU exited with code 1");
+        // What only knows that its connection broke gets told why
+        build.set_vm_error(build.vm_gone().unwrap());
+        assert_eq!(
+            format!("{:#}", build.explain(anyhow!("broken pipe"))),
+            "QEMU exited with code 1: broken pipe"
+        );
+        assert_eq!(build.explain(anyhow!("other")).to_string(), "other");
+        // Nor is there anything to drive in a held build
+        build.enter_hold("hold!() marker".into(), false);
+        assert!(build.next_request().is_err());
+
+        assert!(start.elapsed() < Duration::from_secs(5));
+        process.wait().unwrap();
     }
 
     #[test]

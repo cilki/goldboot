@@ -316,7 +316,10 @@ impl Builder {
 
             // Becomes `Running` once the element's VM is up
             self.session.set_phase(BuildPhase::Preparing);
-            let output = self.elements[i].0.build(self)?;
+            let output = self.elements[i]
+                .0
+                .build(self)
+                .map_err(|e| self.session.explain(e))?;
             if let (None, Some(mut assets), Some(option)) =
                 (&netboot, output.netboot, self.elements[i].0.os_netboot())
             {

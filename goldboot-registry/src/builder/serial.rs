@@ -55,7 +55,7 @@ impl SerialConnection {
     /// Wait for text matching the given regex to appear on the serial console.
     /// The buffer is consumed through the end of the match so subsequent waits
     /// don't re-match old output. Gives up after `timeout`, after `idle` with
-    /// no new output, or as soon as the build is aborted.
+    /// no new output, or as soon as the build is aborted or its VM is gone.
     pub fn wait_for_match(
         &self,
         pattern: &str,
@@ -72,7 +72,8 @@ impl SerialConnection {
         let mut total_count = 0u64;
 
         loop {
-            session.check_aborted()?;
+            // Checked first, so what a VM wrote before it went still counts
+            let vm = session.check_vm();
             {
                 let mut buffer = self.buffer.lock().unwrap();
                 if let Some(m) = re.find(buffer.as_str()) {
@@ -81,6 +82,7 @@ impl SerialConnection {
                     buffer.drain(..end);
                     break;
                 }
+                vm?;
 
                 if buffer.len() != running_len {
                     running_len = buffer.len();

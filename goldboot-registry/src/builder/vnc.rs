@@ -394,9 +394,10 @@ impl VncConnection {
         Ok(())
     }
 
-    /// Fail if a wait has outlived its deadline or the build was aborted.
+    /// Fail if a wait has outlived its deadline, the build was aborted, or
+    /// the VM is gone.
     fn check_wait(&self, deadline: Instant, what: &str) -> Result<()> {
-        self.session.check_aborted()?;
+        self.session.check_vm()?;
         if Instant::now() >= deadline {
             bail!(
                 "timed out after {} sec waiting for {what}",
@@ -432,7 +433,8 @@ impl VncConnection {
     /// Run the given sequence of VNC commands.
     ///
     /// When the build allows holds, a `hold!()` marker or a failing command
-    /// pauses here with the VM alive until the build is told to continue.
+    /// pauses here until the build is told to continue, as long as the VM is
+    /// alive.
     pub fn run(&mut self, commands: Vec<VncCmd>) -> Result<()> {
         info!("Running VNC commands");
 
@@ -444,7 +446,7 @@ impl VncConnection {
                     Err(error) => error,
                 };
 
-                if !self.session.hold_enabled || self.session.is_aborted() {
+                if !self.session.hold_enabled || self.session.vm_gone().is_some() {
                     self.save_last_screen();
                     return Err(error.context(format!("VNC command {number} failed")));
                 }

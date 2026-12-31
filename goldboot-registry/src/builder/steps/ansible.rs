@@ -34,7 +34,8 @@ pub enum Connection<'a> {
 
 /// Run `ansible-playbook` from `cwd` (the context directory), so
 /// playbook and vars-file paths in the config resolve relative to the
-/// context dir. The playbook is stopped when `build` is aborted.
+/// context dir. The playbook is stopped when `build` is aborted or its VM is
+/// gone.
 pub fn run_playbook(
     cwd: &Path,
     playbook: &str,
@@ -53,7 +54,8 @@ pub fn run_playbook(
 }
 
 /// Run a command on the registry host with its output in the build's log,
-/// failing if it exits with a nonzero code or the build is aborted.
+/// failing if it exits with a nonzero code, or once the build is aborted or
+/// its VM is gone.
 fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
     let program = cmd.get_program().to_string_lossy().into_owned();
 
@@ -77,10 +79,10 @@ fn run_logged(mut cmd: Command, build: &BuildSession) -> Result<()> {
     let mut log = LineLog::default();
     let mut buf = [0u8; 4096];
     loop {
-        if let Err(aborted) = build.check_aborted() {
+        if let Err(error) = build.check_vm() {
             log.flush();
             stop(&mut child)?;
-            return Err(aborted);
+            return Err(error);
         }
         if !readable(&output, 250u8.into())? {
             continue;

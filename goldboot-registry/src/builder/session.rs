@@ -6,8 +6,8 @@
 //! [`HoldRequest`]s sent by API handlers, executing them against the same VNC
 //! connection the script uses.
 
-use crate::builder::vnc::VncScreenshot;
-use anyhow::{Result, bail};
+use crate::builder::{qemu::qemu_exit, vnc::VncScreenshot};
+use anyhow::{Error, Result, bail};
 use goldboot::registry::protocol::{BuildPhase, BuildState, HistoryEntry, HoldInfo, VmStep};
 use nix::{
     sys::signal::{Signal, kill},
@@ -31,6 +31,8 @@ pub struct VmHandle {
     pub ssh_port: u16,
     pub ssh_private_key: PathBuf,
     pub qmp_socket: PathBuf,
+    /// What QEMU wrote
+    pub log: PathBuf,
 }
 
 /// Something an API handler asks a held build to do.
@@ -68,6 +70,8 @@ struct Inner {
     hold: Option<HoldInfo>,
     error: Option<String>,
     vm: Option<VmHandle>,
+    /// Why the last VM was gone before the build was done with it
+    vm_error: Option<String>,
     past_cpu_time: Option<Duration>,
     history: Vec<HistoryEntry>,
     /// The last screen seen before the VM went away
@@ -107,6 +111,7 @@ impl BuildSession {
                 hold: None,
                 error: None,
                 vm: None,
+                vm_error: None,
                 past_cpu_time: None,
                 history: Vec::new(),
                 last_screen: None,
@@ -212,11 +217,11 @@ impl BuildSession {
     }
 
     /// Block until an API handler sends a request. Fails once the build has
-    /// been aborted.
+    /// been aborted, or its VM is gone.
     pub fn next_request(&self) -> Result<HoldRequest> {
         let requests = self.requests_rx.lock().unwrap();
         loop {
-            self.check_aborted()?;
+            self.check_vm()?;
             match requests.recv_timeout(Duration::from_millis(250)) {
                 Ok(request) => return Ok(request),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -232,11 +237,53 @@ impl BuildSession {
         Ok(())
     }
 
-    /// Sleep for the given time, failing as soon as the build is aborted.
+    /// Fail if the build was aborted or its VM is gone, so that nothing waits
+    /// for a guest that will never answer.
+    pub fn check_vm(&self) -> Result<()> {
+        self.check_aborted()?;
+        match self.vm().and_then(|vm| qemu_exit(vm.pid, &vm.log)) {
+            None => Ok(()),
+            Some(Ok(())) => bail!("the VM turned itself off"),
+            Some(Err(error)) => Err(error),
+        }
+    }
+
+    /// The error of [`Self::check_vm`] when something that used the VM failed.
+    /// QEMU closes its connections a moment before it's gone.
+    pub fn vm_gone(&self) -> Option<Error> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.vm().is_some() {
+            if let Err(gone) = self.check_vm() {
+                return Some(gone);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// Keep why the VM is gone, for [`Self::explain`].
+    pub fn set_vm_error(&self, gone: Error) {
+        self.inner.lock().unwrap().vm_error = Some(format!("{gone:#}"));
+    }
+
+    /// Say that a build failed because its VM is gone, if it did: whatever
+    /// noticed only knows that a connection broke.
+    pub fn explain(&self, error: Error) -> Error {
+        match self.inner.lock().unwrap().vm_error.take() {
+            Some(gone) if !format!("{error:#}").contains(&gone) => error.context(gone),
+            _ => error,
+        }
+    }
+
+    /// Sleep for the given time, failing as soon as the build is aborted or
+    /// its VM is gone.
     pub fn sleep(&self, duration: Duration) -> Result<()> {
         let end = Instant::now() + duration;
         loop {
-            self.check_aborted()?;
+            self.check_vm()?;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -416,6 +463,7 @@ mod tests {
             ssh_port: 2222,
             ssh_private_key: PathBuf::new(),
             qmp_socket: PathBuf::new(),
+            log: PathBuf::new(),
         };
         assert_eq!(session.snapshot().past_cpu_time, None);
 
