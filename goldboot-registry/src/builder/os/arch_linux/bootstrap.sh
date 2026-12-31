@@ -35,6 +35,13 @@ archinstall --debug --silent --config /tmp/config.json --creds /tmp/creds.json
 # It also exits with 0 when it gave up before installing anything
 mountpoint /mnt
 
+# mkinitcpio only looks for the build VM's hardware in the hooks that follow
+# autodetect, so move it behind the ones for keyboards and disks. The graphics
+# drivers stay behind it: they're large, and can wait for the root filesystem.
+sed -i '/^HOOKS=/{s/ autodetect//;s/ kms//;s/ block/ block autodetect kms/}' /mnt/etc/mkinitcpio.conf
+grep '^HOOKS=.* block autodetect ' /mnt/etc/mkinitcpio.conf
+arch-chroot /mnt mkinitcpio -P
+
 # archinstall generates fstab with `genfstab -f /mnt`, whose filter drops swap
 # partitions (they have no mountpoint), so add the ones it activated
 swapon --show=NAME --noheadings | grep '^/dev/vd' | while read -r dev; do
