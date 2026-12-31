@@ -85,8 +85,14 @@ pub fn media_icon(media_type: &block_utils::MediaType) -> &'static str {
     }
 }
 
-fn cpu(cpu_usage: Option<f32>) -> Option<String> {
-    cpu_usage.map(|cpu| format!("CPU {cpu:.0}%"))
+/// What a VM is doing, followed by the CPU it uses if that's known.
+fn with_cpu(detail: String, cpu_usage: Option<f32>) -> String {
+    let cpu = cpu_usage.map(|cpu| format!("CPU {cpu:.0}%"));
+    [detail, cpu.unwrap_or_default()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// What a build is doing, or why it stopped.
@@ -97,12 +103,7 @@ pub fn build_detail(build: &BuildStatus) -> String {
         (None, None) if build.state.is_active() => build.activity(),
         _ => String::new(),
     };
-    [Some(detail), cpu(build.cpu_usage)]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    with_cpu(detail, build.cpu_usage)
 }
 
 pub fn build_state(build: &BuildStatus) -> &'static str {
@@ -135,12 +136,7 @@ pub fn vm_detail(vm: &TestVmStatus) -> String {
         (None, TestVmState::Stopped, _) => "Stopped; its changes were discarded".into(),
         _ => String::new(),
     };
-    [Some(detail), cpu(vm.cpu_usage)]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    with_cpu(detail, vm.cpu_usage)
 }
 
 #[cfg(test)]

@@ -249,11 +249,7 @@ pub(crate) fn collect_ip_addresses() -> Vec<String> {
         }
     }
     // IPv4 first, then alphabetically by interface name for stable output.
-    entries.sort_by(|a, b| {
-        let a_is_v4 = matches!(a.1, IpAddr::V4(_));
-        let b_is_v4 = matches!(b.1, IpAddr::V4(_));
-        b_is_v4.cmp(&a_is_v4).then_with(|| a.0.cmp(&b.0))
-    });
+    entries.sort_by_key(|(iface, addr)| (addr.is_ipv6(), iface.clone()));
     entries
         .into_iter()
         .map(|(iface, addr)| format!("{iface}: {addr}"))
@@ -459,11 +455,13 @@ impl AppState {
     /// Only supported for local image files; registry-streamed images
     /// rely on the per-block hash check already done during write.
     pub fn start_verify(&mut self, verify_only: bool) -> Result<(), String> {
-        let image_id = self.selected_local_id()?;
+        let Some(SelectedImage::Local(image_id)) = &self.selected_image else {
+            return Err("Only images on this machine can be verified".to_string());
+        };
         let device_path = self.selected_device_path()?;
         let manifest = match &self.written_image {
             Some(manifest) if !verify_only => manifest.clone(),
-            _ => Arc::new(self.load_local_image(&image_id)?.1),
+            _ => Arc::new(self.load_local_image(image_id)?.1),
         };
         let progress = self.new_progress(manifest.geometry());
         if let Ok(mut p) = progress.lock() {
@@ -474,17 +472,6 @@ impl AppState {
             manifest.verify(&device_path, record)
         });
         Ok(())
-    }
-
-    /// The id of the selected image, which must be a local file to be verified.
-    fn selected_local_id(&self) -> Result<String, String> {
-        match self.selected_image.clone().ok_or("No image selected")? {
-            SelectedImage::Local(id) => Ok(id),
-            SelectedImage::Registry { .. } => {
-                Err("Verify is not supported for registry images".to_string())
-            }
-            SelectedImage::Build { .. } => Err("The image is still being built".to_string()),
-        }
     }
 
     /// The selected device's path.

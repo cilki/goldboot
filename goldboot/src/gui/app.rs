@@ -72,6 +72,13 @@ fn with(f: impl FnOnce(&mut Controller) + 'static) {
     });
 }
 
+/// Like [`with`], with the console on show.
+fn with_console(f: impl FnOnce(&mut console::Session) + 'static) {
+    with(|c| {
+        c.console.as_mut().map(f);
+    })
+}
+
 /// Like [`with`], for callbacks that must answer right away.
 fn ask<R>(default: R, f: impl FnOnce(&mut Controller) -> R) -> R {
     CONTROLLER.with(|cell| match cell.try_borrow_mut() {
@@ -100,10 +107,9 @@ enum Event {
         result: Result<Snapshot, String>,
     },
     /// Something done in the background, and why it failed if it did
-    Done(Result<(), String>),
-    /// The registry was asked to remove what a row stands for
-    Removed {
-        row: Row,
+    Done {
+        /// The row hidden meanwhile
+        hidden: Option<Row>,
         result: Result<(), String>,
     },
     VmStarted(TestVmStatus),
@@ -131,22 +137,25 @@ struct Snapshot {
     images: Vec<RegistryImageEntry>,
     builds: Vec<BuildStatus>,
     vms: Vec<TestVmStatus>,
-    build_screens: HashMap<String, SharedPixelBuffer<Rgba8Pixel>>,
-    vm_screens: HashMap<String, SharedPixelBuffer<Rgba8Pixel>>,
+    build_screens: Screens,
+    vm_screens: Screens,
+}
+
+/// The screens of builds or VMs, by id
+type Screens = HashMap<String, SharedPixelBuffer<Rgba8Pixel>>;
+
+fn images(screens: Screens) -> HashMap<String, Image> {
+    screens
+        .into_iter()
+        .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
+        .collect()
 }
 
 /// What a row of a list stands for. Selections are kept as rows rather than
 /// indices so they stay put when the registry's lists change.
 #[derive(Debug, Clone, PartialEq)]
 enum Row {
-    /// A `.gb` file on this machine, by id
-    Local(String),
-    Registry {
-        name: String,
-        tag: String,
-    },
-    /// A build in progress, by id
-    Build(String),
+    Image(SelectedImage),
     Deploy,
     Test,
     /// A test VM, by id
@@ -283,32 +292,17 @@ fn item(title: impl Into<SharedString>) -> ListItem {
     }
 }
 
-enum AddressValidity {
-    Empty,
-    Valid { secure: bool },
-    BadScheme,
-    MissingHost,
-    ParseError,
-}
-
-fn validate_address(address: &str) -> AddressValidity {
-    if address.is_empty() {
-        return AddressValidity::Empty;
-    }
-    let Ok(url) = url::Url::parse(address) else {
-        return AddressValidity::ParseError;
-    };
-    match url.scheme() {
-        "https" | "http" => {
-            if url.host_str().map(|h| h.is_empty()).unwrap_or(true) {
-                AddressValidity::MissingHost
-            } else {
-                AddressValidity::Valid {
-                    secure: url.scheme() == "https",
-                }
-            }
+/// Whether a registry's address is HTTPS, or what's wrong with it.
+fn check_address(address: &str) -> Result<bool, &'static str> {
+    match url::Url::parse(address) {
+        _ if address.is_empty() => Err(""),
+        Ok(url) if url.scheme() == "https" => Ok(true),
+        Ok(url) if url.scheme() == "http" => Ok(false),
+        Ok(_) => Err("✗ Must start with https:// or http://"),
+        Err(url::ParseError::EmptyHost) => {
+            Err("✗ Missing host (e.g. https://registry.example.com)")
         }
-        _ => AddressValidity::BadScheme,
+        Err(_) => Err("✗ Invalid URL"),
     }
 }
 
@@ -373,7 +367,7 @@ pub fn reboot() -> Result<(), String> {
 }
 
 struct Controller {
-    app: slint::Weak<App>,
+    app: App,
     models: Models,
     state: AppState,
     page: Page,
@@ -423,8 +417,6 @@ struct Controller {
     last_progress: Option<Instant>,
 
     console: Option<console::Session>,
-    console_title: String,
-    console_status: String,
     /// Open the console of this VM once it's running
     pending_console: Option<String>,
 
@@ -502,37 +494,18 @@ fn connect_callbacks(app: &App) {
 
     app.on_console_key(|text, down| {
         with(move |c| {
-            let leave = c
-                .console
-                .as_mut()
-                .map(|console| console.key(&text, down))
-                .unwrap_or(false);
-            if leave {
-                c.close_console();
+            if c.console.as_mut().is_some_and(|c| c.key(&text, down)) {
+                c.action("console-back");
             }
         })
     });
     app.on_console_pointer(|x, y, width, height, kind, button| {
-        with(move |c| {
-            if let Some(console) = c.console.as_mut() {
-                console.pointer(x, y, width, height, kind, button);
-            }
-        })
+        with_console(move |c| c.pointer(x, y, width, height, kind, button))
     });
     app.on_console_scroll(|x, y, width, height, delta| {
-        with(move |c| {
-            if let Some(console) = c.console.as_mut() {
-                console.scroll(x, y, width, height, delta);
-            }
-        })
+        with_console(move |c| c.scroll(x, y, width, height, delta))
     });
-    app.on_console_blur(|| {
-        with(|c| {
-            if let Some(console) = c.console.as_mut() {
-                console.release_keys();
-            }
-        })
-    });
+    app.on_console_blur(|| with_console(|c| c.release_keys()));
 
     #[cfg(feature = "debug-shell")]
     {
@@ -562,8 +535,7 @@ fn connect_callbacks(app: &App) {
         });
         app.on_terminal_resized(|width, height| {
             with(move |c| {
-                let Some(app) = c.app.upgrade() else { return };
-                let scale = app.window().scale_factor();
+                let scale = c.app.window().scale_factor();
                 if let Some(terminal) = c.terminal.as_mut() {
                     terminal.resize((width * scale) as u32, (height * scale) as u32);
                     c.redraw_terminal();
@@ -571,6 +543,11 @@ fn connect_callbacks(app: &App) {
             })
         });
     }
+}
+
+/// Whether something last done at `last` is to be done again.
+fn due(last: Option<Instant>, interval: Duration) -> bool {
+    last.is_none_or(|last| last.elapsed() >= interval)
 }
 
 impl Controller {
@@ -605,7 +582,7 @@ impl Controller {
         let selections = HashMap::new();
 
         Self {
-            app: app.as_weak(),
+            app: app.clone_strong(),
             models,
             #[cfg(feature = "uki")]
             countdown: default_target.map(|_| Instant::now() + BOOT_COUNTDOWN),
@@ -635,8 +612,6 @@ impl Controller {
             boot: BootSetup::default(),
             last_progress: None,
             console: None,
-            console_title: String::new(),
-            console_status: String::new(),
             pending_console: None,
             #[cfg(feature = "debug-shell")]
             terminal: None,
@@ -651,12 +626,6 @@ impl Controller {
 
     fn vm(&self, id: &str) -> Option<&TestVmStatus> {
         self.vms.iter().find(|vm| vm.id == id)
-    }
-
-    fn focus_main(&self) {
-        if let Some(app) = self.app.upgrade() {
-            app.invoke_focus_main();
-        }
     }
 
     fn show_error(&mut self, error: impl Into<String>) {
@@ -681,11 +650,7 @@ impl Controller {
 
         // DHCP runs in the background, so the addresses can come after the UI
         #[cfg(feature = "uki")]
-        if self.page == Page::Images
-            && self
-                .last_addresses
-                .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
-        {
+        if self.page == Page::Images && due(self.last_addresses, REFRESH_INTERVAL) {
             self.last_addresses = Some(Instant::now());
             let addresses = super::state::collect_ip_addresses();
             if addresses != self.state.ip_addresses {
@@ -694,20 +659,14 @@ impl Controller {
             }
         }
 
-        if self.page == Page::Apply
-            && self
-                .last_progress
-                .is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
-        {
+        if self.page == Page::Apply && due(self.last_progress, PROGRESS_INTERVAL) {
             self.sync_apply();
             changed = true;
         }
 
         if matches!(self.page, Page::Images | Page::Image)
             && !self.refreshing
-            && self
-                .last_refresh
-                .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
+            && due(self.last_refresh, REFRESH_INTERVAL)
         {
             self.refresh();
         }
@@ -749,10 +708,8 @@ impl Controller {
                         self.refreshing = false;
                         self.registry_error = None;
                         self.login = Login::default();
-                        if let Some(app) = self.app.upgrade() {
-                            app.set_login_password("".into());
-                        }
-                        self.focus_main();
+                        self.app.set_login_password("".into());
+                        self.app.invoke_focus_main();
                         self.refresh();
                     }
                     Err(e) if asked => self.login.error = e,
@@ -773,7 +730,7 @@ impl Controller {
                     Ok(snapshot) => {
                         self.registry_error = None;
                         self.hidden.retain(|row| match row {
-                            Row::Registry { name, tag } => snapshot
+                            Row::Image(SelectedImage::Registry { name, tag }) => snapshot
                                 .images
                                 .iter()
                                 .any(|image| &image.name == name && &image.tag == tag),
@@ -786,11 +743,7 @@ impl Controller {
                         self.state.registry_images = snapshot.images;
                         self.builds = snapshot.builds;
                         self.vms = snapshot.vms;
-                        let mut build_screens: HashMap<_, _> = snapshot
-                            .build_screens
-                            .into_iter()
-                            .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
-                            .collect();
+                        let mut build_screens = images(snapshot.build_screens);
                         // Keep showing the last screen of the build on show
                         // after its VM shuts down
                         if let Some(SelectedImage::Build { id, .. }) = &self.state.selected_image
@@ -800,26 +753,16 @@ impl Controller {
                             build_screens.insert(id.clone(), screen);
                         }
                         self.build_screens = build_screens;
-                        self.vm_screens = snapshot
-                            .vm_screens
-                            .into_iter()
-                            .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
-                            .collect();
+                        self.vm_screens = images(snapshot.vm_screens);
                         self.follow_build();
                         self.open_pending_console();
                     }
                     Err(e) => self.registry_error = Some(e),
                 }
             }
-            Event::Done(result) => {
+            Event::Done { hidden, result } => {
                 if let Err(e) = result {
-                    self.show_error(e);
-                }
-                self.refresh();
-            }
-            Event::Removed { row, result } => {
-                if let Err(e) = result {
-                    self.hidden.retain(|r| r != &row);
+                    self.hidden.retain(|row| Some(row) != hidden.as_ref());
                     self.show_error(e);
                 }
                 self.refresh();
@@ -839,18 +782,15 @@ impl Controller {
                 let Some(console) = self.console.as_mut().filter(|c| c.id == id) else {
                     return;
                 };
-                let Some(app) = self.app.upgrade() else {
-                    return;
-                };
                 match update {
                     console::Update::Frame(pixels) => {
                         console.screen = (pixels.width(), pixels.height());
-                        app.set_console_screen(Image::from_rgba8(pixels));
-                        // Frames come often, and change nothing else
-                        return;
+                        self.app.set_console_screen(Image::from_rgba8(pixels));
                     }
-                    console::Update::Status(status) => self.console_status = status,
+                    console::Update::Status(status) => self.app.set_console_status(status.into()),
                 }
+                // Frames come often, and nothing else changed
+                return;
             }
             Event::BootInstalled { choice, result } => {
                 self.boot.busy = false;
@@ -935,34 +875,30 @@ impl Controller {
                 // Registries from before test VMs have none
                 let vms = client.list_vms().unwrap_or_default();
 
-                let mut build_screens = HashMap::new();
-                for build in builds.iter().filter(|b| {
-                    b.state.is_active()
-                        && (show_builds
-                            || matches!(&shown, Some(SelectedImage::Build { id, .. }) if *id == b.id))
-                }) {
-                    if let Some(pixels) = client
-                        .screenshot(&build.id, None)
-                        .ok()
-                        .and_then(|s| display::decode_screenshot(&s.png))
-                    {
-                        build_screens.insert(build.id.clone(), pixels);
-                    }
-                }
-                let mut vm_screens = HashMap::new();
-                if let Some(SelectedImage::Registry { name, tag }) = shown {
-                    for vm in vms.iter().filter(|vm| {
-                        vm.state == TestVmState::Running && vm.name == name && vm.tag == tag
-                    }) {
-                        if let Some(pixels) = client
-                            .vm_screenshot(&vm.id)
-                            .ok()
-                            .and_then(|png| display::decode_screenshot(&png))
-                        {
-                            vm_screens.insert(vm.id.clone(), pixels);
-                        }
-                    }
-                }
+                let build_screens = builds
+                    .iter()
+                    .filter(|b| b.state.is_active())
+                    .filter(|b| {
+                        show_builds
+                            || matches!(&shown, Some(SelectedImage::Build { id, .. }) if *id == b.id)
+                    })
+                    .filter_map(|b| {
+                        let screen = client.screenshot(&b.id, None).ok()?;
+                        Some((b.id.clone(), display::decode_screenshot(&screen.png)?))
+                    })
+                    .collect();
+                let vm_screens = vms
+                    .iter()
+                    .filter(|vm| vm.state == TestVmState::Running)
+                    .filter(|vm| {
+                        matches!(&shown, Some(SelectedImage::Registry { name, tag })
+                            if *name == vm.name && *tag == vm.tag)
+                    })
+                    .filter_map(|vm| {
+                        let png = client.vm_screenshot(&vm.id).ok()?;
+                        Some((vm.id.clone(), display::decode_screenshot(&png)?))
+                    })
+                    .collect();
                 Ok(Snapshot {
                     images,
                     builds,
@@ -976,11 +912,18 @@ impl Controller {
         });
     }
 
-    /// Do something with the registry in the background.
-    fn in_background(&self, work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static) {
+    /// Do something with the registry in the background. When that removes
+    /// what a row stands for, the row is `hidden` meanwhile.
+    fn in_background(
+        &mut self,
+        hidden: Option<Row>,
+        work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static,
+    ) {
         let Some(client) = self.client() else { return };
+        self.hidden.extend(hidden.clone());
         std::thread::spawn(move || {
-            post(Event::Done(work(&client).map_err(|e| format!("{e:#}"))));
+            let result = work(&client).map_err(|e| format!("{e:#}"));
+            post(Event::Done { hidden, result });
         });
     }
 
@@ -992,22 +935,10 @@ impl Controller {
         };
         std::thread::spawn(move || match client.start_vm(&name, &tag) {
             Ok(vm) => post(Event::VmStarted(vm)),
-            Err(e) => post(Event::Done(Err(format!("{e:#}")))),
-        });
-    }
-
-    /// Have the registry remove what a row stands for, in the background,
-    /// hiding the row meanwhile.
-    fn remove(
-        &mut self,
-        row: Row,
-        work: impl FnOnce(&Client) -> anyhow::Result<()> + Send + 'static,
-    ) {
-        let Some(client) = self.client() else { return };
-        self.hidden.push(row.clone());
-        std::thread::spawn(move || {
-            let result = work(&client).map_err(|e| format!("{e:#}"));
-            post(Event::Removed { row, result });
+            Err(e) => post(Event::Done {
+                hidden: None,
+                result: Err(format!("{e:#}")),
+            }),
         });
     }
 
@@ -1015,15 +946,15 @@ impl Controller {
         if self.pending_console.as_ref() == Some(&id) {
             self.pending_console = None;
         }
-        self.remove(Row::Vm(id.clone()), move |client| client.stop_vm(&id));
+        self.in_background(Some(Row::Vm(id.clone())), move |client| client.stop_vm(&id));
     }
 
     fn delete_image(&mut self, name: String, tag: String) {
-        let row = Row::Registry {
+        let row = Row::Image(SelectedImage::Registry {
             name: name.clone(),
             tag: tag.clone(),
-        };
-        self.remove(row, move |client| client.delete_image(&name, &tag));
+        });
+        self.in_background(Some(row), move |client| client.delete_image(&name, &tag));
     }
 
     // ── Test VM consoles ────────────────────────────────────────────────
@@ -1048,11 +979,10 @@ impl Controller {
     fn open_console(&mut self, id: String) {
         let Some(client) = self.client() else { return };
         let Some(vm) = self.vm(&id) else { return };
-        self.console_title = format!("{}:{}", vm.name, vm.tag);
-        self.console_status = "Connecting".into();
-        if let Some(app) = self.app.upgrade() {
-            app.set_console_screen(Image::default());
-        }
+        self.app
+            .set_console_title(format!("{}:{}", vm.name, vm.tag).into());
+        self.app.set_console_status("Connecting".into());
+        self.app.set_console_screen(Image::default());
         let vm = id.clone();
         self.console = Some(console::Session::open(client, id, move |update| {
             post(Event::Console {
@@ -1066,7 +996,7 @@ impl Controller {
     fn close_console(&mut self) {
         self.console = None;
         self.page = Page::Image;
-        self.focus_main();
+        self.app.invoke_focus_main();
         self.refresh();
     }
 
@@ -1077,10 +1007,7 @@ impl Controller {
         if self.terminal.is_some() {
             return;
         }
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-        match super::terminal::Terminal::spawn(app.window().scale_factor(), |notice| {
+        match super::terminal::Terminal::spawn(self.app.window().scale_factor(), |notice| {
             post(Event::Terminal(notice))
         }) {
             Ok(terminal) => self.terminal = Some(terminal),
@@ -1091,7 +1018,7 @@ impl Controller {
     #[cfg(feature = "debug-shell")]
     fn close_shell(&mut self) {
         if self.terminal.take().is_some() {
-            self.focus_main();
+            self.app.invoke_focus_main();
         }
         self.sync();
     }
@@ -1106,10 +1033,10 @@ impl Controller {
         Timer::single_shot(Duration::from_millis(16), || {
             with(|c| {
                 c.terminal_redraw = false;
-                let (Some(app), Some(terminal)) = (c.app.upgrade(), c.terminal.as_mut()) else {
-                    return;
-                };
-                app.set_terminal_screen(Image::from_rgba8(terminal.render()));
+                if let Some(terminal) = c.terminal.as_mut() {
+                    c.app
+                        .set_terminal_screen(Image::from_rgba8(terminal.render()));
+                }
             })
         });
     }
@@ -1206,12 +1133,13 @@ impl Controller {
             }
             "reboot" => self.question = Some(Question::Reboot),
             "delete-image" => {
-                if let Some(Row::Registry { name, tag }) = self.selected_row() {
+                if let Some(Row::Image(SelectedImage::Registry { name, tag })) = self.selected_row()
+                {
                     self.question = Some(Question::Delete { name, tag });
                 }
             }
             "yes" => {
-                self.focus_main();
+                self.app.invoke_focus_main();
                 match self.question.take() {
                     Some(Question::Sudo) => match crate::sudo::reinvoke() {
                         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
@@ -1230,7 +1158,7 @@ impl Controller {
                 }
             }
             "no" => {
-                self.focus_main();
+                self.app.invoke_focus_main();
                 // Carry on without root
                 if let Some(Question::Sudo) = self.question.take() {
                     self.show_devices();
@@ -1246,10 +1174,8 @@ impl Controller {
                     self.connecting = None;
                     self.connect_attempt += 1;
                 }
-                if let Some(app) = self.app.upgrade() {
-                    app.set_login_password("".into());
-                }
-                self.focus_main();
+                self.app.set_login_password("".into());
+                self.app.invoke_focus_main();
             }
             "select" => self.activate(),
             "back" => self.back(),
@@ -1315,7 +1241,7 @@ impl Controller {
                     } else {
                         PowerAction::Powerdown
                     };
-                    self.in_background(move |client| client.vm_power(&id, action));
+                    self.in_background(None, move |client| client.vm_power(&id, action));
                 }
             }
             "console-stop" => {
@@ -1326,7 +1252,7 @@ impl Controller {
             }
             "error-close" => {
                 self.error = None;
-                self.focus_main();
+                self.app.invoke_focus_main();
             }
             _ => warn!(name, "Unknown action"),
         }
@@ -1392,17 +1318,7 @@ impl Controller {
             return;
         };
         match row {
-            Row::Local(id) => self.show_image(SelectedImage::Local(id)),
-            Row::Registry { name, tag } => self.show_image(SelectedImage::Registry { name, tag }),
-            Row::Build(id) => {
-                if let Some(build) = self.builds.iter().find(|b| b.id == id) {
-                    self.show_image(SelectedImage::Build {
-                        id,
-                        name: build.name.clone(),
-                        tag: build.tag.clone(),
-                    });
-                }
-            }
+            Row::Image(image) => self.show_image(image),
             Row::Deploy => {
                 if cfg!(feature = "uki") || self.is_root {
                     self.show_devices();
@@ -1462,27 +1378,23 @@ impl Controller {
 
     /// Show the image a selected build made once it's in the library.
     fn follow_build(&mut self) {
-        let Some(SelectedImage::Build { id, name, tag }) = self.state.selected_image.clone() else {
+        let Some(build) = self.selected_build() else {
             return;
         };
-        let succeeded = self.selected_build().map(|b| b.state) == Some(BuildState::Succeeded);
+        let (name, tag) = (build.name.clone(), build.tag.clone());
         let stored = self.state.registry_image(&name, &tag).is_some();
-        if !succeeded || !stored {
+        if build.state != BuildState::Succeeded || !stored {
             return;
         }
-        info!(build = %id, image = %format!("{name}:{tag}"), "Build finished; showing its image");
-        let row = Row::Registry {
-            name: name.clone(),
-            tag: tag.clone(),
-        };
-        if self.selections.get(&Page::Images) == Some(&Row::Build(id)) {
-            self.selections.insert(Page::Images, row);
-        }
+        info!(build = %build.id, image = %format!("{name}:{tag}"), "Build finished; showing its image");
         let image = SelectedImage::Registry { name, tag };
+        let built = self.state.selected_image.replace(image.clone());
+        if self.selections.get(&Page::Images) == built.map(Row::Image).as_ref() {
+            self.selections
+                .insert(Page::Images, Row::Image(image.clone()));
+        }
         if self.page == Page::Image {
             self.show_image(image);
-        } else {
-            self.state.selected_image = Some(image);
         }
     }
 
@@ -1681,30 +1593,21 @@ impl Controller {
     }
 
     fn open_login(&mut self) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
         self.login.open = true;
         self.login.deferred = false;
-        app.set_login_address(self.address.clone().into());
+        self.app.set_login_address(self.address.clone().into());
         let (username, password) = self.auth.clone().unwrap_or_default();
-        app.set_login_username(username.into());
-        app.set_login_password(password.into());
+        self.app.set_login_username(username.into());
+        self.app.set_login_password(password.into());
     }
 
     fn login_connect(&mut self) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-        if self.login.busy {
+        let address = self.app.get_login_address().trim().to_string();
+        if self.login.busy || check_address(&address).is_err() {
             return;
         }
-        let address = app.get_login_address().trim().to_string();
-        if !matches!(validate_address(&address), AddressValidity::Valid { .. }) {
-            return;
-        }
-        let username = app.get_login_username().to_string();
-        let password = app.get_login_password().to_string();
+        let username = self.app.get_login_username().to_string();
+        let password = self.app.get_login_password().to_string();
         let auth = (!username.is_empty() || !password.is_empty()).then_some((username, password));
         self.connect(address, auth, true);
         self.sync();
@@ -1730,7 +1633,11 @@ impl Controller {
                         _ => None,
                     };
                     rows.push((
-                        Row::Build(build.id.clone()),
+                        Row::Image(SelectedImage::Build {
+                            id: build.id.clone(),
+                            name: build.name.clone(),
+                            tag: build.tag.clone(),
+                        }),
                         ListItem {
                             tag: format::build_state(build).into(),
                             subtitle: format::build_detail(build).into(),
@@ -1744,7 +1651,7 @@ impl Controller {
                 for image in &self.state.images {
                     let header = &image.primary_header;
                     rows.push((
-                        Row::Local(image.id.clone()),
+                        Row::Image(SelectedImage::Local(image.id.clone())),
                         ListItem {
                             thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&header.arch).into(),
@@ -1767,10 +1674,10 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|n| !n.conflicts.is_empty());
                     rows.push((
-                        Row::Registry {
+                        Row::Image(SelectedImage::Registry {
                             name: image.name.clone(),
                             tag: image.tag.clone(),
-                        },
+                        }),
                         ListItem {
                             thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&image.arch).into(),
@@ -1919,7 +1826,10 @@ impl Controller {
                     hotkey("F5", "Registry Login", "login"),
                     hotkey("Enter", "Select Image", "select"),
                 ];
-                if matches!(self.selected_row(), Some(Row::Registry { .. })) {
+                if matches!(
+                    self.selected_row(),
+                    Some(Row::Image(SelectedImage::Registry { .. }))
+                ) {
                     hotkeys.push(hotkey("Del", "Delete Image", "delete-image"));
                 }
                 // UKI mode reboots on Esc
@@ -2135,10 +2045,10 @@ impl Controller {
     /// blocks. [`Self::sync`] shows the rest of the page.
     fn sync_apply(&mut self) {
         self.last_progress = Some(Instant::now());
-        let (Some(app), Some(progress)) = (self.app.upgrade(), self.state.write_progress.clone())
-        else {
+        let Some(progress) = self.state.write_progress.clone() else {
             return;
         };
+        let app = &self.app;
         let finished = {
             let Ok(p) = progress.lock() else { return };
 
@@ -2214,10 +2124,6 @@ impl Controller {
 
     /// Bring everything the UI shows up to date.
     fn sync(&mut self) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-
         if self.page == Page::Images && self.login.deferred && !self.login.open {
             self.open_login();
         }
@@ -2225,6 +2131,7 @@ impl Controller {
             self.load_screenshots();
         }
 
+        let app = &self.app;
         app.set_page(self.page);
         let rows = self.rows();
         let current = self.selected(&rows);
@@ -2284,9 +2191,6 @@ impl Controller {
                     .unwrap_or(-1),
             );
         }
-        app.set_console_title(self.console_title.clone().into());
-        app.set_console_status(self.console_status.clone().into());
-
         app.set_error(self.error.clone().unwrap_or_default().into());
         let (title, text) = self
             .question
@@ -2314,40 +2218,23 @@ impl Controller {
     }
 
     /// Check the address typed into the login dialog.
-    fn sync_login(&mut self) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-        let address = app.get_login_address();
+    fn sync_login(&self) {
+        let app = &self.app;
         let has_credentials =
             !app.get_login_username().is_empty() || !app.get_login_password().is_empty();
-        let green = slint::Color::from_rgb_u8(0x4c, 0xaf, 0x50);
-        let orange = slint::Color::from_rgb_u8(0xff, 0xa5, 0x00);
-        let red = slint::Color::from_rgb_u8(0xff, 0x4d, 0x4d);
-        let (hint, color, valid) = match validate_address(address.trim()) {
-            AddressValidity::Empty => (String::new(), green, false),
-            AddressValidity::Valid { secure: true } => ("✓ Valid".into(), green, true),
-            AddressValidity::Valid { secure: false } if has_credentials => (
-                "⚠ HTTP: the credentials will travel unencrypted".into(),
-                red,
-                true,
+        let checked = check_address(app.get_login_address().trim());
+        let (hint, (r, g, b)) = match checked {
+            Ok(true) => ("✓ Valid", (0x4c, 0xaf, 0x50)),
+            Ok(false) if has_credentials => (
+                "⚠ HTTP: the credentials will travel unencrypted",
+                (0xff, 0x4d, 0x4d),
             ),
-            AddressValidity::Valid { secure: false } => {
-                ("⚠ HTTP: the connection is unencrypted".into(), orange, true)
-            }
-            AddressValidity::BadScheme => {
-                ("✗ Must start with https:// or http://".into(), red, false)
-            }
-            AddressValidity::MissingHost => (
-                "✗ Missing host (e.g. https://registry.example.com)".into(),
-                red,
-                false,
-            ),
-            AddressValidity::ParseError => ("✗ Invalid URL".into(), red, false),
+            Ok(false) => ("⚠ HTTP: the connection is unencrypted", (0xff, 0xa5, 0x00)),
+            Err(problem) => (problem, (0xff, 0x4d, 0x4d)),
         };
         app.set_login_hint(hint.into());
-        app.set_login_hint_color(color);
-        app.set_login_can_connect(valid);
+        app.set_login_hint_color(slint::Color::from_rgb_u8(r, g, b));
+        app.set_login_can_connect(checked.is_ok());
     }
 }
 
@@ -2357,23 +2244,18 @@ mod tests {
 
     #[test]
     fn addresses_are_checked() {
-        assert!(matches!(validate_address(""), AddressValidity::Empty));
-        assert!(matches!(
-            validate_address("https://registry.example.com"),
-            AddressValidity::Valid { secure: true }
-        ));
-        assert!(matches!(
-            validate_address("http://127.0.0.1:3000"),
-            AddressValidity::Valid { secure: false }
-        ));
-        assert!(matches!(
-            validate_address("ftp://x"),
-            AddressValidity::BadScheme
-        ));
-        assert!(matches!(
-            validate_address("registry"),
-            AddressValidity::ParseError
-        ));
+        assert_eq!(check_address("https://registry.example.com"), Ok(true));
+        assert_eq!(check_address("http://127.0.0.1:3000"), Ok(false));
+        // There's nothing to say about an empty one, but it can't be used
+        assert_eq!(check_address(""), Err(""));
+        for (address, problem) in [
+            ("ftp://x", "Must start with"),
+            ("registry", "Invalid URL"),
+            ("https://", "Missing host"),
+        ] {
+            let error = check_address(address).unwrap_err();
+            assert!(error.contains(problem), "{address}: {error}");
+        }
     }
 
     #[test]
@@ -2530,6 +2412,28 @@ mod tests {
         // What was selected for one image isn't for the next one
         with(|c| c.action("select"));
         assert_eq!(app.get_current(), 0);
+    }
+
+    /// Without waiting for the registry, which may not answer.
+    #[test]
+    fn tapping_right_ctrl_closes_the_console() {
+        let app = connected_ui();
+        with(|c| {
+            c.vms = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "vm", "name": "one", "tag": "latest", "state": "running",
+                    "error": null, "created": 0, "finished": null
+                }))
+                .unwrap(),
+            ];
+            c.open_console("vm".into());
+            c.sync();
+        });
+        assert_eq!(app.get_page(), Page::Console);
+        assert_eq!(app.get_console_title(), "one:latest");
+        app.invoke_console_key("\u{16}".into(), true);
+        app.invoke_console_key("\u{16}".into(), false);
+        assert_eq!(app.get_page(), Page::Image);
     }
 
     /// The dialog's text fields have the keyboard while it's open.
