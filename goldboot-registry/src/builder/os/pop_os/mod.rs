@@ -17,7 +17,7 @@ use crate::{
         qemu::{OsCategory, QemuBuilder},
         sources::http_get,
     },
-    enter, key, wait, wait_text_ocr,
+    enter, input, key, wait_text_ocr,
 };
 
 use super::{BuildImage, BuildOutput, install_from_live_system};
@@ -131,16 +131,30 @@ impl BuildImage for PopOs {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_iso(&self.iso()?)?
+            // The ISO's GRUB sets a video mode on QEMU's standard VGA card
+            // that it doesn't tell the kernel about, which garbles the screen
+            .vga("virtio")
             .prepare_agent()?
             .start()?;
 
-        // The live session logs in to its desktop by itself. Once it's up
-        // (so it no longer takes over the screen), switch to a text console
-        // and log in as the live user, who needs no password for sudo.
         #[rustfmt::skip]
         qemu.vnc.run(vec![
-            wait!(90),
-            key!("ctrl+alt+f3"),
+            // The boot menu starts its only entry after ten seconds. OCR takes
+            // the O in the entry's `Pop_OS` for a zero.
+            wait_text_ocr!("Install Pop"),
+            // Start the live system without its desktop, which can take minutes
+            // to come up without a GPU and then takes over the screen. The
+            // `linux` command is the fourth line, after `setparams`, a blank
+            // line, and `set gfxpayload`.
+            input!("e"),
+            wait_text_ocr!("(?i)setpar"),
+            key!("down"),
+            key!("down"),
+            key!("down"),
+            key!("end"),
+            input!(" systemd.unit=multi-user.target"),
+            key!("ctrl+x"),
+            // Neither the login nor sudo asks the live user for a password
             wait_text_ocr!("login:"),
             enter!("pop-os"),
             wait_text_ocr!("pop-os@pop-os"),

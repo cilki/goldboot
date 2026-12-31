@@ -7,14 +7,15 @@ set -eux
 
 # The ESP holds the kernels, so it's as large as the installer makes it.
 # distinst installs systemd-boot to the removable-media path as well. The
-# password is a placeholder until chpasswd sets them all.
+# password is a placeholder until chpasswd sets them all. The time zone is set
+# below, because distinst only takes ones like Region/City: not UTC, nor
+# America/Indiana/Knox.
 distinst \
 	-s /cdrom/casper/filesystem.squashfs \
 	-r /cdrom/casper/filesystem.manifest-remove \
 	-h "$GB_HOSTNAME" \
 	-k "$GB_KEYBOARD" \
 	-l "$GB_LANG" \
-	--tz "$GB_TIMEZONE" \
 	-b "$DISK" \
 	-t "$DISK:gpt" \
 	-n "$DISK:primary:start:1024M:fat32:mount=/boot/efi:flags=esp" \
@@ -30,16 +31,12 @@ mount "$ESP" "$TARGET/boot/efi"
 test -f "$TARGET/boot/efi/EFI/BOOT/BOOTX64.EFI"
 # /run for the live system's resolver, which the installed resolv.conf points
 # to
-for d in dev dev/pts proc sys run; do
-	mount --bind "/$d" "$TARGET/$d"
-done
+mount_live dev proc sys run
 
 in_target() {
 	chroot "$TARGET" env DEBIAN_FRONTEND=noninteractive "$@"
 }
 
-# distinst writes the zone's data to /etc/timezone and leaves /etc/localtime
-# at UTC
 set_timezone
 printf '%s\n' "$GB_TIMEZONE" >"$TARGET/etc/timezone"
 
@@ -58,11 +55,8 @@ if [ -n "$GB_PACKAGES" ]; then
 fi
 
 if [ "$GB_NTP" != true ]; then
-	in_target systemctl mask systemd-timesyncd.service
+	# Pop!_OS has both, and chrony is the one that runs
+	in_target systemctl mask chrony.service systemd-timesyncd.service
 fi
 
-for d in run sys proc dev/pts dev boot/efi; do
-	umount "$TARGET/$d"
-done
-umount "$TARGET"
-sync
+finish
