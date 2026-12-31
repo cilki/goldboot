@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use crate::registry::{ImageRef, host_without_scheme};
+use crate::registry::ImageRef;
 use anyhow::{Context, Result};
 use indicatif::BinaryBytes;
 
@@ -33,8 +33,6 @@ fn list(registry: &RegistryArgs) -> Result<()> {
         .and_then(|c| c.list_images())
         .context("Failed to list registry images")?;
 
-    let host_display = host_without_scheme(&registry.registry);
-
     println!(
         "{:50} {:12} {:12} {:31} {:12}",
         "Image", "Minimum Size", "Disk Size", "Build Date", "Content ID"
@@ -42,7 +40,7 @@ fn list(registry: &RegistryArgs) -> Result<()> {
     for entry in &images {
         println!(
             "{:50} {:12} {:12} {:31} {}",
-            render_ref(Some(host_display), &entry.name, &entry.tag),
+            render_ref(Some(registry.host()), &entry.name, &entry.tag),
             BinaryBytes(entry.size).to_string(),
             BinaryBytes(entry.file_size).to_string(),
             chrono::DateTime::from_timestamp(entry.timestamp as i64, 0)

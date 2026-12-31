@@ -6,7 +6,7 @@ use std::{
 };
 use tracing::info;
 
-use crate::registry::{Client, DEFAULT_REGISTRY, ImageRef};
+use crate::registry::{Client, DEFAULT_REGISTRY, ImageRef, host_without_scheme};
 
 /// How to reach the registry. Every command that involves images needs one;
 /// an image reference that names a host overrides `--registry`.
@@ -63,12 +63,19 @@ impl RegistryArgs {
         Client::new(&self.registry, self.auth()?)
     }
 
+    /// The configured registry as the host of an image reference, which is
+    /// how `goldboot image list` shows it.
+    pub fn host(&self) -> &str {
+        host_without_scheme(self.registry.trim()).trim_end_matches('/')
+    }
+
     /// A client for the registry holding the given image: the reference's own
-    /// host if it names one, the configured registry otherwise.
+    /// host if it names one, the configured registry otherwise. That's also the
+    /// one meant by its own host without a scheme, which may not be HTTPS.
     pub fn client_for(&self, r: &ImageRef) -> Result<Client> {
         match &r.host {
-            Some(host) => Client::new(host, self.auth()?),
-            None => self.client(),
+            Some(host) if host != self.host() => Client::new(host, self.auth()?),
+            _ => self.client(),
         }
     }
 }
@@ -185,6 +192,36 @@ pub fn push(file: &Path, registry: &RegistryArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_reach_the_registry_they_name() -> Result<()> {
+        let args = |registry: &str| RegistryArgs {
+            registry: registry.to_string(),
+            username: None,
+            password: None,
+        };
+        let address = |registry: &str, reference: &str| -> Result<String> {
+            let client = args(registry).client_for(&ImageRef::parse(reference)?)?;
+            Ok(client.address())
+        };
+
+        // As `goldboot image list` shows them
+        for registry in ["http://lan:3000", "https://lan", "http://lan/goldboot"] {
+            let typed = format!("{registry}/");
+            let listed = ImageRef::new("image").with_host(args(&typed).host());
+            assert_eq!(address(&typed, &listed.to_string())?, registry);
+            assert_eq!(address(&typed, "image")?, registry);
+        }
+
+        // Another registry, and another scheme than the configured one's
+        let registry = "http://lan:3000";
+        assert_eq!(address(registry, "lan/image")?, "https://lan");
+        assert_eq!(
+            address(registry, "https://lan:3000/image")?,
+            "https://lan:3000"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_file_is_only_replaced_once_written() -> Result<()> {

@@ -158,7 +158,7 @@ impl ImageRef {
     ///   `/` (in which case the `:` is part of a `host:port` and there's
     ///   no tag).
     /// - If a `/` remains after stripping the tag, everything before the
-    ///   first `/` is the host.
+    ///   last `/` is the host, which can be followed by a path.
     pub fn parse(reference: &str) -> Result<Self> {
         let (scheme_prefix, rest) = if let Some(rest) = reference.strip_prefix("http://") {
             ("http://", rest)
@@ -181,7 +181,7 @@ impl ImageRef {
         };
 
         // Split off the host (if any).
-        let (host, name) = if let Some(slash) = ref_no_tag.find('/') {
+        let (host, name) = if let Some(slash) = ref_no_tag.rfind('/') {
             let host_part = &ref_no_tag[..slash];
             let name_part = &ref_no_tag[slash + 1..];
             (Some(format!("{scheme_prefix}{host_part}")), name_part)
@@ -2234,6 +2234,15 @@ mod tests {
         assert_eq!(r.host.as_deref(), Some("localhost:8080"));
         assert_eq!(r.name, "archlinux");
         assert_eq!(r.tag, None);
+    }
+
+    /// A registry can be on a path of its host.
+    #[test]
+    fn image_ref_parse_host_with_path() {
+        let r = ImageRef::parse("reg.example.com/goldboot/archlinux:v1").unwrap();
+        assert_eq!(r.host.as_deref(), Some("reg.example.com/goldboot"));
+        assert_eq!(r.name, "archlinux");
+        assert_eq!(r.tag.as_deref(), Some("v1"));
     }
 
     #[test]
