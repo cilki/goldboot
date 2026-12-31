@@ -2762,7 +2762,6 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "binrw",
- "flate2 1.2.0",
  "hex",
  "rand 0.10.5",
  "serde",

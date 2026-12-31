@@ -1311,38 +1311,30 @@ impl ImageHandle {
     ) -> Result<()> {
         info!(qcow = ?source, "Converting qcow image to goldboot image");
 
+        let size = source.header.size;
         let cluster_size = source.header.cluster_size();
+        let clusters = source.clusters()?;
         let mut writer = ImageWriter::create(
             dest.as_ref(),
             config,
-            source.header.size,
+            size,
             cluster_size as u32,
-            source.count_clusters()? as u32,
+            clusters.len() as u32,
         )?;
         let mut source_file = File::open(&source.path)?;
 
         // Write each allocated qcow cluster as a block of the image
-        let mut block_offset: u64 = 0;
-        for l1_entry in &source.l1_table {
-            let Some(l2_table) = l1_entry.read_l2(&mut source_file, source.header.cluster_bits)
-            else {
-                let skipped = cluster_size * source.header.l2_entries_per_cluster();
-                block_offset += skipped;
-                progress(skipped, source.header.size)?;
-                continue;
-            };
-            for l2_entry in l2_table {
-                if let Some(contents) = l2_entry.read_contents(
-                    &mut source_file,
-                    cluster_size,
-                    source.header.compression_type,
-                )? {
-                    writer.push(block_offset, contents)?;
-                }
-                block_offset += cluster_size;
-                progress(cluster_size, source.header.size)?;
-            }
+        let mut done = 0;
+        for (block_offset, cluster) in clusters {
+            writer.push(
+                block_offset,
+                cluster.read_contents(&mut source_file, cluster_size)?,
+            )?;
+            let end = size.min(block_offset + cluster_size);
+            progress(end - done, size)?;
+            done = end;
         }
+        progress(size - done, size)?;
 
         writer.finish()
     }

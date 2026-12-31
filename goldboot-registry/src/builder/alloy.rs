@@ -56,7 +56,7 @@ pub fn merge_qcows(
     let mut readers = sources
         .iter()
         .map(|qcow| qcow.reader())
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     let efi_bytes = std::fs::read(goldboot_efi)
         .with_context(|| format!("failed to read {}", goldboot_efi.display()))?;

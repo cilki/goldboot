@@ -3,7 +3,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-use super::Qcow3;
+use super::{Qcow3, levels::L2Entry};
 
 /// A streaming reader over the virtual disk contents of a [`Qcow3`] image.
 ///
@@ -11,6 +11,8 @@ use super::Qcow3;
 pub struct Qcow3Reader<'a> {
     pub(super) qcow: &'a Qcow3,
     pub(super) file: File,
+    /// The allocated clusters, by their offset
+    pub(super) clusters: Vec<(u64, L2Entry)>,
     pub(super) pos: u64,
 }
 
@@ -21,38 +23,25 @@ impl Read for Qcow3Reader<'_> {
         }
 
         let cluster_size = self.qcow.header.cluster_size();
-        let l2_entries = cluster_size / 8;
-
-        let cluster_idx = self.pos / cluster_size;
         let offset_in_cluster = (self.pos % cluster_size) as usize;
-
-        let l1_idx = (cluster_idx / l2_entries) as usize;
-        let l2_idx = (cluster_idx % l2_entries) as usize;
+        let cluster_start = self.pos - offset_in_cluster as u64;
 
         // How many bytes remain in the current cluster (capped to virtual disk size and buf)
         let available = (cluster_size as usize - offset_in_cluster)
             .min((self.qcow.header.size - self.pos) as usize)
             .min(buf.len());
 
-        let contents = self
-            .qcow
-            .l1_table
-            .get(l1_idx)
-            .and_then(|l1| l1.read_l2(&mut self.file, self.qcow.header.cluster_bits))
-            .and_then(|l2| l2.into_iter().nth(l2_idx))
-            .and_then(|l2e| {
-                l2e.read_contents(
-                    &mut self.file,
-                    cluster_size,
-                    self.qcow.header.compression_type,
-                )
-                .ok()
-                .flatten()
-            });
-
-        match contents {
-            Some(data) => buf[..available].copy_from_slice(&data[offset_in_cluster..][..available]),
-            None => buf[..available].fill(0),
+        let cluster = self
+            .clusters
+            .binary_search_by_key(&cluster_start, |&(offset, _)| offset);
+        match cluster {
+            Ok(i) => {
+                let data = self.clusters[i]
+                    .1
+                    .read_contents(&mut self.file, cluster_size)?;
+                buf[..available].copy_from_slice(&data[offset_in_cluster..][..available]);
+            }
+            Err(_) => buf[..available].fill(0),
         }
 
         self.pos += available as u64;

@@ -70,36 +70,6 @@ pub struct QcowHeader {
     /// (i.e. refcount_bits = 16).
     /// This value may not exceed 6 (i.e. refcount_bits = 64).
     _refcount_order: u32,
-
-    /// Total length of the header.
-    pub header_len: u32,
-
-    /// Defines the compression method used for compressed clusters.
-    ///
-    /// All compressed clusters in an image use the same compression
-    /// type.
-    ///
-    /// If the incompatible bit "Compression type" is set: the field
-    /// must be present and non-zero (which means non-zlib
-    /// compression type). Otherwise, this field must not be present
-    /// or must be zero (which means zlib).
-    #[br(if(header_len > 104))]
-    pub compression_type: CompressionType,
-
-    /// Marks the end of the extensions
-    _end: u32,
-}
-
-/// Compression type used for compressed clusters.
-#[derive(BinRead, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[br(repr(u8))]
-pub enum CompressionType {
-    /// Uses flate/zlib compression for any clusters which are compressed
-    #[default]
-    Zlib = 0,
-
-    /// Uses zstandard compression for any clusters which are compressed
-    Zstd = 1,
 }
 
 impl QcowHeader {
@@ -108,15 +78,10 @@ impl QcowHeader {
         1 << self.cluster_bits
     }
 
-    /// Get the number of entries in an L2 table.
-    pub fn l2_entries_per_cluster(&self) -> u64 {
-        self.cluster_size() / 8
-    }
-
     /// Get the number of entries in the active L1 table that map the disk.
     pub fn disk_l1_size(&self) -> u64 {
         self.size
-            .div_ceil(self.cluster_size() * self.l2_entries_per_cluster())
+            .div_ceil(self.cluster_size() * self.cluster_size() / 8)
             .min(self.l1_size.into())
     }
 }

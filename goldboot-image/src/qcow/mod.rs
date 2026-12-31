@@ -7,7 +7,7 @@ mod header;
 pub use header::*;
 
 pub mod levels;
-use levels::*;
+use levels::{L2Entry, read_clusters};
 
 pub mod snapshot;
 use snapshot::Snapshot;
@@ -44,7 +44,7 @@ pub struct Qcow3 {
     /// The part of the "active" L1 table that maps the disk. QEMU maps the VM
     /// state of snapshots with entries that follow it.
     #[br(seek_before = SeekFrom::Start(header.l1_table_offset), count = header.disk_l1_size())]
-    pub l1_table: Vec<L1Entry>,
+    pub l1_table: Vec<u64>,
 
     /// The file path
     #[br(ignore)]
@@ -89,28 +89,20 @@ impl Qcow3 {
         Qcow3::open(path)
     }
 
-    /// Count the number of allocated clusters.
-    pub fn count_clusters(&self) -> Result<u64> {
-        let mut count = 0;
+    /// Find the clusters of the disk that are allocated, by their offset on it
+    /// and in increasing order of it.
+    pub fn clusters(&self) -> Result<Vec<(u64, L2Entry)>> {
         let mut file = File::open(&self.path)?;
-
-        for l1_entry in &self.l1_table {
-            if let Some(l2_table) = l1_entry.read_l2(&mut file, self.header.cluster_bits) {
-                for l2_entry in l2_table {
-                    if l2_entry.is_allocated() {
-                        count += 1;
-                    }
-                }
-            }
-        }
-        Ok(count)
+        read_clusters(&self.l1_table, &mut file, self.header.cluster_bits)
+            .with_context(|| format!("failed to read the cluster tables of {}", self.path))
     }
 
     /// Open a streaming reader over the virtual disk contents.
-    pub fn reader(&self) -> std::io::Result<Qcow3Reader<'_>> {
+    pub fn reader(&self) -> Result<Qcow3Reader<'_>> {
         Ok(Qcow3Reader {
             qcow: self,
             file: File::open(&self.path)?,
+            clusters: self.clusters()?,
             pos: 0,
         })
     }
@@ -146,6 +138,7 @@ impl Qcow3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn test_open() -> Result<()> {
@@ -156,36 +149,69 @@ mod tests {
         Ok(())
     }
 
+    /// The disks of all kinds of qcows have the clusters they should, and read
+    /// the same as what QEMU makes of them.
     #[test]
-    fn count_clusters_empty() -> Result<()> {
-        // An image with no allocated clusters (all blocks are zero)
-        let qcow = Qcow3::open("test/empty.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 0);
+    fn disks_match_qemu_img() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("disk.raw");
+        for (name, clusters) in [
+            ("empty", 0),
+            ("small", 2),
+            // Cluster 1 is unallocated, between two that aren't
+            ("sparse", 2),
+            // 2 GiB with one cluster at 1 GiB, so the first L1 entries are empty
+            ("l1_refcount", 1),
+            ("snapshot", 1),
+        ] {
+            let qcow = Qcow3::open(format!("test/{name}.qcow2"))?;
+            assert_eq!(qcow.clusters()?.len(), clusters, "{name}");
+
+            qemu_img(&[&"convert", &"-O", &"raw", &qcow.path, &raw])?;
+            let (mut ours, mut theirs) = (qcow.reader()?, File::open(&raw)?);
+            assert_eq!(theirs.metadata()?.len(), qcow.header.size, "{name}");
+            let (mut a, mut b) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+            for offset in (0..qcow.header.size).step_by(1 << 16) {
+                ours.read_exact(&mut a)?;
+                theirs.read_exact(&mut b)?;
+                assert!(a == b, "{name} at {offset}");
+            }
+            assert_eq!(ours.read(&mut a)?, 0, "{name}");
+        }
         Ok(())
     }
 
     #[test]
-    fn count_clusters_uncompressed() -> Result<()> {
-        // small.qcow2 has 2 allocated standard clusters
-        let qcow = Qcow3::open("test/small.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 2);
+    fn snapshot_clusters_are_found() -> Result<()> {
+        let qcow = Qcow3::open("test/snapshot.qcow2")?;
+        let mut file = File::open(&qcow.path)?;
+        let [snapshot] = &qcow.snapshots[..] else {
+            panic!("{:?}", qcow.snapshots);
+        };
+        let clusters = snapshot.read_clusters(&mut file, qcow.header.cluster_bits)?;
+        assert_eq!(clusters, qcow.clusters()?);
         Ok(())
     }
 
+    /// Clusters that can't be read must not pass for zeros.
     #[test]
-    fn count_clusters_sparse() -> Result<()> {
-        // sparse.qcow2: cluster 0 and cluster 2 allocated, cluster 1 unallocated
+    fn unreadable_clusters_are_errors() -> Result<()> {
+        let error = Qcow3::open("test/compressed_zstd.qcow2")?
+            .clusters()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("compressed"), "{error:#}");
+
+        // A file that ends within the L2 table
         let qcow = Qcow3::open("test/sparse.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 2);
-        Ok(())
-    }
-
-    #[test]
-    fn count_clusters_l1_sparse() -> Result<()> {
-        // l1_refcount.qcow2: 2 GiB virtual, one cluster at 1 GiB (l1[2]),
-        // l1[0] and l1[1] are empty — exercises multi-L1-entry traversal
-        let qcow = Qcow3::open("test/l1_refcount.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 1);
+        let l2_offset = qcow.l1_table[0] & 0x00ff_ffff_ffff_fe00;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cut.qcow2");
+        std::fs::copy(&qcow.path, &path)?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_len(l2_offset + 100)?;
+        assert!(Qcow3::open(&path)?.reader().is_err());
         Ok(())
     }
 
@@ -204,91 +230,7 @@ mod tests {
 
         let qcow = Qcow3::open(&path)?;
         assert!(u64::from(qcow.header.l1_size) > qcow.header.disk_l1_size());
-        assert_eq!(qcow.count_clusters()?, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn read_l1_sparse_matches_qemu_img_dd() -> Result<()> {
-        let qcow = Qcow3::open("test/l1_refcount.qcow2")?;
-
-        let mut rust_output = Vec::new();
-        std::io::Read::read_to_end(&mut qcow.reader()?, &mut rust_output)?;
-
-        let tmp = tempfile::NamedTempFile::new()?;
-        let status = Command::new("qemu-img")
-            .args([
-                "dd",
-                "if=test/l1_refcount.qcow2",
-                &format!("of={}", tmp.path().display()),
-            ])
-            .status()?;
-        assert!(status.success(), "qemu-img dd failed");
-        let qemu_output = std::fs::read(tmp.path())?;
-
-        assert_eq!(rust_output, qemu_output);
-        Ok(())
-    }
-
-    #[test]
-    fn read_matches_qemu_img_dd() -> Result<()> {
-        let qcow = Qcow3::open("test/small.qcow2")?;
-
-        let mut rust_output = Vec::new();
-        std::io::Read::read_to_end(&mut qcow.reader()?, &mut rust_output)?;
-
-        let tmp = tempfile::NamedTempFile::new()?;
-        let status = Command::new("qemu-img")
-            .args([
-                "dd",
-                "if=test/small.qcow2",
-                &format!("of={}", tmp.path().display()),
-            ])
-            .status()?;
-        assert!(status.success(), "qemu-img dd failed");
-        let qemu_output = std::fs::read(tmp.path())?;
-
-        assert_eq!(rust_output, qemu_output);
-        Ok(())
-    }
-
-    #[test]
-    fn read_sparse_matches_qemu_img_dd() -> Result<()> {
-        // sparse.qcow2 has clusters 0 and 2 allocated; cluster 1 is unallocated
-        // and must be read back as zeros.
-        let qcow = Qcow3::open("test/sparse.qcow2")?;
-
-        let mut rust_output = Vec::new();
-        std::io::Read::read_to_end(&mut qcow.reader()?, &mut rust_output)?;
-
-        let tmp = tempfile::NamedTempFile::new()?;
-        let status = Command::new("qemu-img")
-            .args([
-                "dd",
-                "if=test/sparse.qcow2",
-                &format!("of={}", tmp.path().display()),
-            ])
-            .status()?;
-        assert!(status.success(), "qemu-img dd failed");
-        let qemu_output = std::fs::read(tmp.path())?;
-
-        assert_eq!(rust_output, qemu_output);
-        Ok(())
-    }
-
-    #[test]
-    fn count_clusters_zlib_compressed() -> Result<()> {
-        // compressed_zlib.qcow2 has 64 allocated compressed clusters (full 4 MiB)
-        let qcow = Qcow3::open("test/compressed_zlib.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 64);
-        Ok(())
-    }
-
-    #[test]
-    fn count_clusters_zstd_compressed() -> Result<()> {
-        // compressed_zstd.qcow2 has 1 allocated compressed cluster (64 KiB)
-        let qcow = Qcow3::open("test/compressed_zstd.qcow2")?;
-        assert_eq!(qcow.count_clusters()?, 1);
+        assert_eq!(qcow.clusters()?.len(), 1);
         Ok(())
     }
 }

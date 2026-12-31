@@ -1,6 +1,6 @@
-use super::levels::{L1Entry, L2Entry};
-use binrw::{BinRead, binread, io::SeekFrom};
-use std::io::{Read, Seek};
+use super::levels::{self, L2Entry};
+use binrw::{BinRead, Endian, binread, helpers::count};
+use std::io::{Read, Seek, SeekFrom};
 
 /// An entry in the snapshot table representing the system state at a moment in
 /// time
@@ -95,29 +95,13 @@ pub struct SnapshotTime {
 }
 
 impl Snapshot {
-    fn read_l1(&self, reader: &mut (impl Read + Seek)) -> Option<Vec<L1Entry>> {
-        use binrw::BinReaderExt;
-        reader.seek(SeekFrom::Start(self.l1_table_offset)).ok()?;
-        (0..self.l1_entry_count)
-            .map(|_| reader.read_be::<L1Entry>().ok())
-            .collect()
-    }
-
     /// Count the number of allocated clusters in this snapshot.
-    pub fn count_clusters(&self, reader: &mut (impl Read + Seek), cluster_bits: u32) -> u64 {
-        let mut count = 0;
-        if let Some(l1_table) = self.read_l1(reader) {
-            for l1_entry in &l1_table {
-                if let Some(l2_table) = l1_entry.read_l2(reader, cluster_bits) {
-                    for l2_entry in l2_table {
-                        if l2_entry.is_allocated() {
-                            count += 1;
-                        }
-                    }
-                }
-            }
-        }
-        count
+    pub fn count_clusters(
+        &self,
+        reader: &mut (impl Read + Seek),
+        cluster_bits: u32,
+    ) -> anyhow::Result<u64> {
+        Ok(self.read_clusters(reader, cluster_bits)?.len() as u64)
     }
 
     /// Return all allocated clusters in this snapshot in virtual-disk order.
@@ -128,26 +112,9 @@ impl Snapshot {
         &self,
         reader: &mut (impl Read + Seek),
         cluster_bits: u32,
-    ) -> Vec<(u64, L2Entry)> {
-        let cluster_size = 1u64 << cluster_bits;
-        let l2_entries_per_cluster = cluster_size / 8;
-        let mut result = Vec::new();
-
-        if let Some(l1_table) = self.read_l1(reader) {
-            for (l1_index, l1_entry) in l1_table.iter().enumerate() {
-                if let Some(l2_table) = l1_entry.read_l2(reader, cluster_bits) {
-                    for (l2_index, l2_entry) in l2_table.into_iter().enumerate() {
-                        if l2_entry.is_allocated() {
-                            let block_offset = (l1_index as u64 * l2_entries_per_cluster
-                                + l2_index as u64)
-                                * cluster_size;
-                            result.push((block_offset, l2_entry));
-                        }
-                    }
-                }
-            }
-        }
-
-        result
+    ) -> anyhow::Result<Vec<(u64, L2Entry)>> {
+        reader.seek(SeekFrom::Start(self.l1_table_offset))?;
+        let l1_table: Vec<u64> = count(self.l1_entry_count as usize)(reader, Endian::Big, ())?;
+        Ok(levels::read_clusters(&l1_table, reader, cluster_bits)?)
     }
 }
