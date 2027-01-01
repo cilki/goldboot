@@ -17,6 +17,7 @@ use crate::{
             unix_users::UnixUsers,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        serial::INSTALL_FAILED,
     },
     enter, input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -149,6 +150,16 @@ impl Ubuntu {
                     "chmod 700 /target/root/.ssh",
                     "chmod 600 /target/root/.ssh/authorized_keys",
                     format!("echo '{INSTALL_DONE}' > {}", serial_tty(self.arch.0)),
+                ],
+                // The installer shows a command before it runs it, so the
+                // message that ends the build's wait is the last one's
+                "error-commands": [
+                    // What apt said only goes to the journal
+                    format!(
+                        "journalctl -b -o cat | grep '^ *E: ' | tail -n 5 > {}",
+                        serial_tty(self.arch.0)
+                    ),
+                    format!("echo '{INSTALL_FAILED}' > {}", serial_tty(self.arch.0)),
                 ],
                 "shutdown": "reboot",
             },

@@ -57,6 +57,20 @@ fn console_arg(arch: ImageArch) -> &'static str {
     }
 }
 
+/// The installer's log
+const SYSLOG: &str = "/var/log/syslog";
+
+/// Shell commands that wait for a step of the installer to fail, which leaves it
+/// at a question nobody answers. Then they print the end of its log and
+/// [`INSTALL_FAILED`](super::serial::INSTALL_FAILED). The log can have these
+/// commands in it too, so neither their pattern nor the build may match them.
+fn report_failure(log: &str) -> String {
+    format!(
+        "until grep -q \"Menu item '[a-z0-9-]*' failed\" {log}; do sleep 2; done; \
+         grep -v ' kernel: ' {log} | tail -n 12; echo 'goldboot: install' failed"
+    )
+}
+
 impl PreseedInstall {
     /// What the installer writes to the serial console once it's done, right
     /// before it reboots into the installed system.
@@ -79,7 +93,7 @@ impl PreseedInstall {
             r#"#_preseed_V1
 # Shows that the install is getting somewhere: the installer itself only uses
 # the serial console on machines without a screen of their own
-d-i preseed/early_command string tail -f /var/log/syslog </dev/null >{tty} 2>/dev/null &
+d-i preseed/early_command string tail -f {SYSLOG} </dev/null >{tty} 2>/dev/null & ({report_failure}) </dev/null >{tty} 2>/dev/null &
 
 ### Localization
 d-i debian-installer/locale string {language}.{encoding}
@@ -145,6 +159,7 @@ d-i finish-install/reboot_in_progress note
 d-i preseed/late_command string {late_command}
 "#,
             tty = serial_tty(self.system.arch),
+            report_failure = report_failure(SYSLOG),
             answers = self.answers,
             task = self.task,
             language = self.system.locale.language,
@@ -292,6 +307,7 @@ mod tests {
     use crate::builder::{
         options::arch::Arch,
         os::{UnixOs, debian::Debian},
+        serial::INSTALL_FAILED,
     };
 
     #[test]
@@ -323,6 +339,39 @@ mod tests {
             // pass for the message that the install is done
             assert!(preseed.contains(&format!("installed > {tty}")), "{preseed}");
             assert!(!preseed.contains(&install.install_done()), "{preseed}");
+            assert!(!preseed.contains(INSTALL_FAILED), "{preseed}");
         }
+    }
+
+    #[test]
+    fn a_failed_step_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("syslog");
+        let script = report_failure(log.to_str().unwrap());
+        // What the log of Debian 13's installer has, after the script itself
+        std::fs::write(&log, format!("preseed: running {script}\n")).unwrap();
+        let mut report = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(report.try_wait().unwrap().is_none(), "nothing failed yet");
+
+        std::fs::write(
+            &log,
+            "Jan  1 09:38:43 in-target: E: Unable to locate package htopp\n\
+             Jan  1 09:38:43 kernel: [  214.872021] ISO 9660 Extensions: RRIP_1991A\n\
+             Jan  1 09:38:43 main-menu[335]: WARNING **: Configuring 'pkgsel' failed with error code 100\n\
+             Jan  1 09:38:43 main-menu[335]: WARNING **: Menu item 'pkgsel' failed.\n",
+        )
+        .unwrap();
+        let output = String::from_utf8(report.wait_with_output().unwrap().stdout).unwrap();
+        assert!(
+            output.contains("Unable to locate package htopp"),
+            "{output}"
+        );
+        assert!(!output.contains("ISO 9660"), "{output}");
+        assert!(output.ends_with(&format!("{INSTALL_FAILED}\n")), "{output}");
     }
 }

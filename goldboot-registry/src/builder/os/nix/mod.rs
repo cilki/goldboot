@@ -21,6 +21,7 @@ use crate::{
             partition_layout::PartitionLayout,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        serial::INSTALL_FAILED,
         sources::http_get,
         steps::{PostStep, PreStep},
     },
@@ -279,15 +280,17 @@ impl BuildImage for NixOs {
                 "chmod 600 /mnt/root/.ssh/authorized_keys".into(),
             ]);
         }
-        install.extend(["umount /goldboot".into(), format!("echo '{INSTALL_DONE}'")]);
+        install.push(format!(
+            "umount /goldboot && echo '{INSTALL_DONE}' || echo '{INSTALL_FAILED}'"
+        ));
 
         qemu.vnc.run(vec![
             wait!(15),
             wait_text_ocr!("nixos login: nixos .automatic login."),
             enter!("sudo su -"),
-            // Run the install as one chain so it stops at the first failure,
-            // and mirror its output to the serial port so we can wait for it
-            // without OCR (and see why it failed).
+            // Run the install as one chain so it stops and says so at the
+            // first failure, and mirror its output to the serial port so we
+            // can wait for it without OCR (and see why it failed).
             enter!(format!(
                 "{{ {}; }} 2>&1 | tee {}",
                 install.join(" && "),

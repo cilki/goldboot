@@ -17,6 +17,7 @@ use crate::{
         },
         netboot,
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
+        serial::INSTALL_FAILED,
         sources::http_get,
         ssh::SshConnection,
     },
@@ -305,7 +306,7 @@ iface eth0 inet dhcp
 			// erase-disk confirmation). The password is a placeholder until
 			// the users' are set over SSH. Mirror the installer output to the
 			// serial port so we can wait for it without OCR.
-			enter!(format!("echo -e 'goldboot\ngoldboot\nno\ny' | setup-alpine 2>&1 | tee {}", serial_tty(self.arch.0))),
+			enter!(format!("{{ echo -e 'goldboot\ngoldboot\nno\ny' | setup-alpine || echo '{INSTALL_FAILED}'; }} 2>&1 | tee {}", serial_tty(self.arch.0))),
 			wait_text_serial!("Installation is complete"),
 			// Authorize the goldboot key on the installed system
 			enter!("mount -t ext4 /dev/vda3 /mnt"),

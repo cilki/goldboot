@@ -118,6 +118,10 @@ a secret alone doesn't discard checkpoints.
    the serial console (e.g. by piping installer output through
    `tee`, to the device `qemu::serial_tty(arch)` names); fall back to
    `wait_text_ocr!`, which OCRs the screen and is much more compute intensive.
+   Have an unattended installer write `serial::INSTALL_FAILED` to the console
+   when it fails (see `nix` and `builder/kickstart.rs`): that ends the wait with
+   its last output as the reason. Without it, the build goes on waiting until
+   the console has been silent for 10 minutes.
    Either way, use `run(...)`, which fails the build on a nonzero exit;
    `exec(...)` only returns the exit code. An OS installed by an `install.sh`
    run in its live system (e.g. `tiny_core`) ends its `build()` with

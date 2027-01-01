@@ -7,6 +7,7 @@ use crate::{
         options::iso::Iso,
         os::{BuildOutput, SystemOptions, UnixOs},
         qemu::{OsCategory, QemuBuilder, serial_tty},
+        serial::INSTALL_FAILED,
     },
     screenshot, wait_text_serial,
 };
@@ -75,7 +76,8 @@ impl KickstartInstall {
         };
 
         format!(
-            r#"text
+            r#"# Without questions: one that the kickstart has no answer to fails the install
+cmdline
 {sources}
 lang {language}.{encoding}
 keyboard --vckeymap={keyboard} --xlayouts={keyboard}
@@ -123,6 +125,12 @@ chvt 8 && chroot /mnt/sysimage agetty --show-issue </dev/tty8 >/dev/tty8 || true
 # Leaves the downloaded packages out of the image
 fstrim -v /mnt/sysimage
 echo '{install_done}' >{tty}
+%end
+
+# Once the log that says why is on the serial console too
+%onerror
+sleep 2
+echo '{INSTALL_FAILED}' >{tty}
 %end
 "#,
             sources = self.sources,
