@@ -12,7 +12,7 @@ use crate::{
     },
     enter, input, key, screenshot, wait_text_ocr, wait_text_serial,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use goldboot_image::ImageArch;
 
 /// The boot loader of the install media, in whose menu the build gives the
@@ -267,6 +267,12 @@ d-i preseed/late_command string {late_command}
         let mut ssh = qemu.ssh("root")?;
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
+
+        // The installer takes UTC for a time zone it doesn't know. Debian has the
+        // tz database's older names (`US/Eastern`) in a package of their own.
+        let timezone = &self.system.timezone.0;
+        ssh.run(&format!("test -f /usr/share/zoneinfo/{timezone}"))
+            .with_context(|| format!("{} has no time zone '{timezone}'", self.os))?;
 
         self.system.users.set_passwords(&mut ssh)?;
 

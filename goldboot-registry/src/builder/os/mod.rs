@@ -162,6 +162,7 @@ fn validate_common(
     architectures: &[ImageArch],
     minimum_size: &MinimumSize,
     hostname: Option<&Hostname>,
+    timezone: Option<&Timezone>,
 ) -> Result<()> {
     let arch = os.os_arch();
     if !architectures.contains(&arch) {
@@ -175,6 +176,9 @@ fn validate_common(
     minimum_size.validate()?;
     if let Some(hostname) = hostname {
         hostname.validate()?;
+    }
+    if let Some(timezone) = timezone {
+        timezone.validate()?;
     }
     if let Some(netboot) = os.os_netboot() {
         netboot.patterns()?;
@@ -377,7 +381,7 @@ mod tests {
         for os in ["AlpineLinux", "RockyLinux"] {
             for good in [
                 "",
-                r#"arch: Arm64, minimum_size: "20 GiB", hostname: "web""#,
+                r#"arch: Arm64, minimum_size: "20 GiB", hostname: "web", timezone: "Asia/Tokyo""#,
             ] {
                 validate(os, good).unwrap();
             }
@@ -385,6 +389,7 @@ mod tests {
                 ("arch: S390x", "only for"),
                 (r#"minimum_size: "5 bananas""#, "'5 bananas'"),
                 (r#"hostname: "my host""#, "'my host'"),
+                (r#"timezone: "Europe/Berln""#, "'Europe/Berln'"),
                 ("cpus: 0", "at least one CPU"),
                 (r#"memory: "lots""#, "'lots'"),
             ] {

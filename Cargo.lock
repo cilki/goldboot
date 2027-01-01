@@ -2785,6 +2785,7 @@ dependencies = [
  "goldboot-macros",
  "hex",
  "inventory",
+ "jiff-tzdb",
  "nix 0.32.0",
  "object 0.41.1",
  "ocrs",
@@ -3900,6 +3901,12 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "888d6a9739e031c3a0e4ee8626f186744a8dde82dd0d4904fe8a7cf748ddf40f"
 
 [[package]]
 name = "jni"

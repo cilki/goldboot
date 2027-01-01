@@ -89,7 +89,8 @@ struct OsArgs {
 /// The struct must have the fields `name: ImageName`, `minimum_size:
 /// MinimumSize`, `cpus: Cpus` and `memory: Memory`. They're checked before a
 /// build starts, as are `arch: Arch`, `hostname: Hostname` and `netboot:
-/// Option<Netboot>` if it has them.
+/// Option<Netboot>` if it has them. `timezone: Timezone` is too if its `users`
+/// are `UnixUsers`: other OSes don't use the names of the tz database.
 ///
 /// Generates:
 /// - `impl OsTrait for StructName { ... }`
@@ -134,6 +135,12 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let hostname = if has_field("hostname") {
         quote! { Some(&self.hostname) }
+    } else {
+        quote! { None }
+    };
+
+    let timezone = if has_field("timezone") && !unix_users_fields.is_empty() {
+        quote! { Some(&self.timezone) }
     } else {
         quote! { None }
     };
@@ -262,6 +269,7 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
                     &[#(#architectures),*],
                     &self.minimum_size,
                     #hostname,
+                    #timezone,
                 )?;
                 validator::Validate::validate(self)
                     .map_err(|errors| anyhow::anyhow!("{errors}"))
