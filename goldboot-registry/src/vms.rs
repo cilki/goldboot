@@ -231,10 +231,13 @@ impl BaseCache {
             )?;
             let manifest = image.load(None)?;
             let (total, _) = manifest.geometry();
+            // Blocks are finished in another order than they have on the disk
+            let finished = Cell::new(0);
             let last = Cell::new(None);
-            manifest.write_from(&image.path, &partial, |cluster, written| {
+            manifest.write_from(&image.path, &partial, |_, written| {
                 if written.is_some() {
-                    let percent = ((cluster + 1) * 100 / total).min(100) as u8;
+                    finished.update(|blocks| blocks + 1);
+                    let percent = (finished.get() * 100 / total) as u8;
                     if last.replace(Some(percent)) != Some(percent) {
                         progress(percent);
                     }
@@ -552,7 +555,9 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());
 
-        let blocks = vec![vec![0x42u8; 4096], vec![0u8; 4096], vec![0x17u8; 4096]];
+        // Finished in another order: the zeros are there from the start, and the
+        // last block is written along with the first
+        let blocks = [0x42u8, 0x17, 0, 0x42].map(|byte| vec![byte; 4096]);
         std::fs::create_dir_all(data_dir.path().join("img")).unwrap();
         let image_path = data_dir.path().join("img/v1.gb");
         build_synthetic_image(&image_path, &blocks, 4096, None, None).unwrap();
@@ -564,7 +569,7 @@ mod tests {
             .acquire(&image, "img", "v1", |p| progress.lock().unwrap().push(p))
             .unwrap();
         assert_eq!(std::fs::read(&lease.path).unwrap(), blocks.concat());
-        assert_eq!(progress.lock().unwrap().last(), Some(&100));
+        assert_eq!(*progress.lock().unwrap(), [25, 50, 75, 100]);
         assert!(
             std::fs::metadata(&lease.path)
                 .unwrap()
