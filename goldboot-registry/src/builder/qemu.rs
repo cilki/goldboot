@@ -640,15 +640,21 @@ pub fn save_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
     goldboot_image::validate_ref_segment(name)?;
     // savevm via human-monitor-command (simpler than the QMP savevm which
     // requires refcount table space to be pre-allocated)
-    human_monitor_command(qmp_socket, &format!("savevm {name}"))?;
-    Ok(())
+    human_monitor_command(qmp_socket, &format!("savevm {name}"))
 }
 
 /// Roll the VM behind the given QMP socket back to a snapshot.
 pub fn load_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
     goldboot_image::validate_ref_segment(name)?;
-    human_monitor_command(qmp_socket, &format!("loadvm {name}"))?;
-    Ok(())
+    let loaded = human_monitor_command(qmp_socket, &format!("loadvm {name}"));
+    // QEMU pauses the VM before it looks for the snapshot, and leaves it
+    // paused when there is none
+    if let Err(error) = &loaded
+        && error.to_string().contains("does not exist")
+    {
+        human_monitor_command(qmp_socket, "cont")?;
+    }
+    loaded
 }
 
 impl QemuProcess {
@@ -1726,9 +1732,9 @@ mod tests {
         process.wait().unwrap();
     }
 
-    /// Answer QMP commands like a QEMU in the given state, whose drive has had
-    /// `failed_writes`.
-    fn serve_qmp(socket: &Path, status: &'static str, failed_writes: u64) {
+    /// A stand-in for the QMP server of QEMU, where `answer` returns the result
+    /// of each command.
+    fn serve_qmp(socket: &Path, answer: impl Fn(&Value) -> Value + Send + 'static) {
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1738,15 +1744,7 @@ mod tests {
                 for command in commands {
                     let command: Value = serde_json::from_str(&command.unwrap()).unwrap();
                     writeln!(stream, "{}", json!({ "event": "STOP" })).unwrap();
-                    let result = match command["execute"].as_str().unwrap() {
-                        "query-status" => json!({ "status": status }),
-                        "query-blockstats" => json!([
-                            { "stats": { "failed_wr_operations": 0 } },
-                            { "stats": { "failed_wr_operations": failed_writes } },
-                        ]),
-                        _ => json!({}),
-                    };
-                    writeln!(stream, "{}", json!({ "return": result })).unwrap();
+                    writeln!(stream, "{}", json!({ "return": answer(&command) })).unwrap();
                 }
             }
         });
@@ -1769,9 +1767,43 @@ mod tests {
             let socket = dir.path().join(format!("{i}.sock"));
             // QEMU isn't up yet
             check_disk(&socket).unwrap();
-            serve_qmp(&socket, status, failed_writes);
+            serve_qmp(&socket, move |command| {
+                match command["execute"].as_str().unwrap() {
+                    "query-status" => json!({ "status": status }),
+                    "query-blockstats" => json!([
+                        { "stats": { "failed_wr_operations": 0 } },
+                        { "stats": { "failed_wr_operations": failed_writes } },
+                    ]),
+                    _ => json!({}),
+                }
+            });
             assert_eq!(check_disk(&socket).is_ok(), writable, "{status}");
         }
+    }
+
+    #[test]
+    fn restoring_a_missing_checkpoint_leaves_the_vm_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("qmp.sock");
+        let (ran_tx, ran) = std::sync::mpsc::channel();
+        serve_qmp(&socket, move |command| {
+            let Some(line) = command["arguments"]["command-line"].as_str() else {
+                return json!({});
+            };
+            ran_tx.send(line.to_string()).unwrap();
+            match line {
+                "loadvm nope" => {
+                    json!("Error: Snapshot 'nope' does not exist in one or more devices\r\n")
+                }
+                _ => json!(""),
+            }
+        });
+
+        load_checkpoint(&socket, "install").unwrap();
+        let error = load_checkpoint(&socket, "nope").unwrap_err().to_string();
+        assert!(error.contains("'nope' does not exist"), "{error}");
+        let ran: Vec<String> = ran.try_iter().collect();
+        assert_eq!(ran, ["loadvm install", "loadvm nope", "cont"]);
     }
 
     #[test]
