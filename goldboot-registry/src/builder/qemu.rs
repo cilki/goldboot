@@ -901,6 +901,15 @@ impl QemuArgs {
         }
     }
 
+    /// Forward a port of the host to one of the guest. Only programs on the
+    /// host can reach it, because whoever can connect to goldboot-agent is root
+    /// in the guest.
+    fn forward_port(&mut self, host: u16, guest: u16) {
+        self.netdev = vec![format!(
+            "user,id=user.0,hostfwd=tcp:127.0.0.1:{host}-:{guest}"
+        )];
+    }
+
     /// Add a USB tablet, which puts the guest's pointer where a VNC client
     /// points rather than moving it relative to where it was.
     pub fn add_tablet(&mut self) {
@@ -1288,10 +1297,7 @@ impl QemuBuilder {
     /// the guest runs its own SSH daemon (e.g. an installed system whose sshd
     /// listens on port 22) rather than goldboot-agent.
     pub fn forward_ssh(mut self, guest_port: u16) -> Self {
-        self.args.netdev = vec![format!(
-            "user,id=user.0,hostfwd=tcp::{}-:{}",
-            self.ssh_port, guest_port
-        )];
+        self.args.forward_port(self.ssh_port, guest_port);
         self
     }
 
@@ -1351,10 +1357,7 @@ impl QemuBuilder {
             }
         }
 
-        self.args.netdev = vec![format!(
-            "user,id=user.0,hostfwd=tcp::{}-:{AGENT_PORT}",
-            self.ssh_port
-        )];
+        self.args.forward_port(self.ssh_port, AGENT_PORT);
         Ok(self)
     }
 
@@ -1707,6 +1710,19 @@ mod tests {
             qmp_socket: Path::new("/qmp.sock"),
             resources: VmResources::default_for(OsCategory::Linux),
         })
+    }
+
+    #[test]
+    fn guests_are_only_reachable_from_the_host() {
+        let mut args = qemu_args(ImageArch::Amd64);
+        args.forward_port(10022, AGENT_PORT);
+        let args: Vec<String> = args.into();
+        assert_eq!(
+            flag(&args, "-netdev"),
+            ["user,id=user.0,hostfwd=tcp:127.0.0.1:10022-:2222"]
+        );
+        // Like their screens
+        assert_eq!(flag(&args, "-vnc"), ["127.0.0.1:1"]);
     }
 
     #[test]
