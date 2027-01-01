@@ -334,6 +334,8 @@ pub enum VmCommands {
     },
 
     /// Wait for text matching a regex to appear on screen (`wait_text_ocr!`)
+    ///
+    /// A space in the regex also matches where OCR sees none, or several.
     WaitOcr {
         #[clap(index = 1)]
         pattern: String,

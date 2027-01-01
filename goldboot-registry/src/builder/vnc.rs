@@ -7,6 +7,7 @@ use crate::builder::session::{BuildSession, HoldRequest};
 use anyhow::{Context, Result, bail};
 pub use goldboot::registry::protocol::VmStep;
 use rand::RngExt;
+use regex::Regex;
 use sha1::{Digest, Sha1};
 use std::{
     net::TcpStream,
@@ -251,6 +252,13 @@ enum HoldOutcome {
     Continue,
     /// Run the command that failed again
     Retry,
+}
+
+/// Compile a pattern for text that OCR read. A space in it stands for any
+/// number of them, because OCR runs words together ("boundto") on one screen and
+/// not on the next, depending on what else is on it.
+fn ocr_regex(pattern: &str) -> Result<Regex> {
+    Ok(Regex::new(&pattern.replace(' ', " *"))?)
 }
 
 /// Represents a VNC session to a running VM.
@@ -580,7 +588,7 @@ impl VncConnection {
                 })?;
             }
             VmStep::WaitTextOcr(pattern) => {
-                let re = regex::Regex::new(pattern)?;
+                let re = ocr_regex(pattern)?;
                 debug!("Waiting for text matching: {}", pattern);
                 let what = format!("on-screen text matching '{pattern}'");
                 self.wait_for_screen(deadline, &what, |screen| {
@@ -698,7 +706,8 @@ pub mod macros {
         };
     }
 
-    /// Wait for text matching the given regex to appear on screen via OCR.
+    /// Wait for text matching the given regex to appear on screen via OCR. A
+    /// space in it also matches where OCR sees none, or several.
     /// Prefer `wait_text_serial!` when the guest can direct output to the
     /// serial console, since OCR is much more compute intensive.
     #[macro_export]
@@ -814,9 +823,8 @@ mod tests {
         assert_eq!(&png[1..4], b"PNG");
     }
 
-    #[test]
-    fn ocr_reads_console_text() {
-        let png = include_bytes!("../../tests/fixtures/console.png");
+    /// A screen as `screenshot` captures it, from a PNG of one.
+    fn screen(png: &[u8]) -> VncScreenshot {
         let mut reader = png::Decoder::new(std::io::Cursor::new(png))
             .read_info()
             .unwrap();
@@ -824,16 +832,29 @@ mod tests {
         let info = reader.next_frame(&mut rgb).unwrap();
         assert_eq!(info.color_type, png::ColorType::Rgb);
 
-        let screenshot = VncScreenshot {
+        VncScreenshot {
             data: rgb
                 .chunks_exact(3)
                 .flat_map(|p| [p[2], p[1], p[0], 0])
                 .collect(),
             width: info.width as u16,
             height: info.height as u16,
-        };
+        }
+    }
 
-        let text = screenshot.ocr_text().unwrap();
+    #[test]
+    fn ocr_reads_console_text() {
+        let screen = screen(include_bytes!("../../tests/fixtures/console.png"));
+        let text = screen.ocr_text().unwrap();
         assert!(text.contains("Installation complete"), "{text}");
+    }
+
+    /// A FreeBSD build waited for "bound to" on this screen until it timed out.
+    #[test]
+    fn ocr_patterns_match_words_run_together() {
+        let screen = screen(include_bytes!("../../tests/fixtures/dhclient.png"));
+        let text = screen.ocr_text().unwrap();
+        assert!(ocr_regex("bound to").unwrap().is_match(&text), "{text}");
+        assert!(!ocr_regex("bound by").unwrap().is_match(&text), "{text}");
     }
 }
