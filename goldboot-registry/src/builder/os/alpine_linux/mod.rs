@@ -204,6 +204,42 @@ fn netboot_payload(ssh: &mut SshConnection) -> Result<NetbootAssets> {
     Ok(assets)
 }
 
+/// Set the keymap of the installed system's console.
+fn set_keymap(ssh: &mut SshConnection, keymap: &str) -> Result<()> {
+    ssh.run("apk add --quiet --virtual .keymaps kbd-bkeymaps")?;
+    let files = ssh.exec_capture("cd /usr/share/bkeymaps && ls */*.bmap.gz")?;
+    // Given a keymap it doesn't find, setup-keymap asks for another forever
+    let layout = keymap_layout(&files, keymap)?;
+    ssh.run(&format!("setup-keymap {layout} {keymap}"))?;
+    ssh.run("apk del --quiet .keymaps")
+}
+
+/// The layout that a keymap belongs to, which is the directory it's in.
+/// `files` lists all of them, as `<layout>/<keymap>.bmap.gz`.
+fn keymap_layout<'a>(files: &'a str, keymap: &str) -> Result<&'a str> {
+    let keymaps = || {
+        files
+            .lines()
+            .filter_map(|file| file.strip_suffix(".bmap.gz")?.split_once('/'))
+    };
+    if let Some((layout, _)) = keymaps().find(|(_, name)| *name == keymap) {
+        return Ok(layout);
+    }
+    let similar: Vec<&str> = keymaps()
+        .filter(|(layout, _)| keymap.split('-').next() == Some(*layout))
+        .map(|(_, name)| name)
+        .collect();
+    if similar.is_empty() {
+        bail!(
+            "Alpine has no keymap '{keymap}' (see /usr/share/bkeymaps in its kbd-bkeymaps package)"
+        );
+    }
+    bail!(
+        "Alpine has no keymap '{keymap}', only {}",
+        similar.join(", ")
+    );
+}
+
 impl BuildImage for AlpineLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
         // An encrypted root needs the passphrase fed to setup-disk, typed at
@@ -242,7 +278,9 @@ impl BuildImage for AlpineLinux {
 			// Root login
 			enter!("root"),
 			// Configure install
-			enter!(format!("export KEYMAPOPTS='{} {}'", self.locale.keyboard, self.locale.keyboard)),
+			// The keymap is set after the install, because setup-alpine would
+			// load it here too, and what's typed below is for a US keyboard
+			enter!("export KEYMAPOPTS='none'"),
 			enter!(format!("export HOSTNAMEOPTS='-n {}'", self.hostname.0)),
 			enter!(format!("export INTERFACESOPTS='
 auto lo
@@ -309,6 +347,8 @@ grub-mkimage -O "$GRUB_TARGET" -p '' -c /tmp/load.cfg -o "$ESP/EFI/alpine/grub$E
         // setup-alpine only puts the drivers of the build VM's kind of disk in
         // the initramfs, next to those for SATA, SCSI and USB
         ssh.run("sed -i 's/^features=\"/&nvme mmc /' /etc/mkinitfs/mkinitfs.conf && mkinitfs")?;
+
+        set_keymap(&mut ssh, &self.locale.keyboard)?;
 
         // Install extra packages
         if let Some(packages) = &self.packages {
@@ -413,6 +453,23 @@ mod tests {
         // Not an ISO
         assert_eq!(find_release_file(RELEASES, "alpine-minirootfs"), None);
         assert_eq!(find_release_file(RELEASES, "alpine-extended"), None);
+    }
+
+    #[test]
+    fn keymap_is_found_in_its_layout() {
+        let files = "de/de-nodeadkeys.bmap.gz\nde/de.bmap.gz\nfi/fi-classic.bmap.gz\nus/us.bmap.gz";
+        for (keymap, layout) in [("us", "us"), ("de", "de"), ("de-nodeadkeys", "de")] {
+            assert_eq!(keymap_layout(files, keymap).unwrap(), layout);
+        }
+        for (keymap, message) in [
+            ("de-latin1", "only de-nodeadkeys, de"),
+            ("fi", "only fi-classic"),
+            ("german", "kbd-bkeymaps"),
+            ("", "kbd-bkeymaps"),
+        ] {
+            let e = keymap_layout(files, keymap).unwrap_err();
+            assert!(e.to_string().contains(message), "{keymap}: {e:#}");
+        }
     }
 
     #[test]

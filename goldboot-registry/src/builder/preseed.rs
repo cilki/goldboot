@@ -46,6 +46,17 @@ pub struct PreseedInstall {
     pub system: SystemOptions,
 }
 
+/// The kernel argument that has the installer run on the VM's screen. On arm64
+/// it otherwise runs on the serial port, which the kernel prefers there, and on
+/// a serial port it has no languages but English: it stops to ask for another
+/// one than the preseed's. It doesn't recognize `tty0`.
+fn console_arg(arch: ImageArch) -> &'static str {
+    match arch {
+        ImageArch::Arm64 => "console=tty1 ",
+        _ => "",
+    }
+}
+
 impl PreseedInstall {
     /// What the installer writes to the serial console once it's done, right
     /// before it reboots into the installed system.
@@ -240,10 +251,11 @@ d-i preseed/late_command string {late_command}
         // netcfg/hostname overrides. Arguments after `---` go to the installed
         // system too, so ours go before it.
         let args = format!(
-            "auto=true priority=critical url=http://{}:{}/preseed.cfg netcfg/hostname={} domain= {} --- quiet",
+            "auto=true priority=critical url=http://{}:{}/preseed.cfg netcfg/hostname={} domain= {}{} --- quiet",
             HttpServer::ADDRESS,
             http.port,
             self.system.hostname.0,
+            console_arg(self.system.arch),
             self.kernel_args
         );
         let mut steps = self.menu_steps(&args);
