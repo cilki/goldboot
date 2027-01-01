@@ -2,7 +2,7 @@ use crate::cli::build_view::BuildView;
 use crate::config::{CONFIG_FILE_NAME, ConfigPath};
 use crate::registry::{
     Client,
-    protocol::{BuildState, BuildStatus},
+    protocol::{BuildRequest, BuildState, BuildStatus},
 };
 use anyhow::{Context, Result, bail};
 use console::style;
@@ -24,15 +24,12 @@ use std::{
 use tracing::debug;
 use walkdir::WalkDir;
 
-// One argument per command-line option
-#[allow(clippy::too_many_arguments)]
+/// Build from the context directory `path`. `request` is complete but for the
+/// path of the config, which is `file`.
 pub fn run(
     path: &str,
     file: Option<&str>,
-    name: Option<String>,
-    tag: Option<&str>,
-    hold: bool,
-    clean: bool,
+    mut request: BuildRequest,
     detach: bool,
     passphrase: &super::PassphraseArgs,
     registry: &super::RegistryArgs,
@@ -49,7 +46,7 @@ pub fn run(
     // The registry is told where the config is in the context it's sent
     let config_name = config_in_context(Path::new(path), config_path.path())?;
 
-    if let Some(name) = &name {
+    if let Some(name) = &request.name {
         goldboot_image::validate_ref_segment(name)
             .map_err(|e| anyhow::anyhow!("Invalid image name '{name}': {e}"))?;
     }
@@ -72,17 +69,12 @@ pub fn run(
         decrypted.as_ref().map(|decrypted| decrypted.as_bytes()),
     )
     .context("Failed to archive the context directory")?;
+    // Left out where it's the default, which every registry knows
+    request.config = Some(config_name).filter(|config| config != CONFIG_FILE_NAME);
+
     let client = registry.client().context("Bad registry address")?;
     let builds = client
-        .start_build(
-            name.as_deref(),
-            tag,
-            hold,
-            clean,
-            // Left out where it's the default, which every registry knows
-            Some(config_name.as_str()).filter(|config| *config != CONFIG_FILE_NAME),
-            context,
-        )
+        .start_build(&request, context)
         .context("Failed to start build")?;
     for build in &builds {
         println!("Started build {} ({}:{})", build.id, build.name, build.tag);

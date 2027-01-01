@@ -1,3 +1,4 @@
+use crate::registry::protocol::BuildRequest;
 use std::{path::PathBuf, process::ExitCode};
 
 pub mod build;
@@ -31,10 +32,13 @@ pub fn run(command: Commands, registry: &RegistryArgs) -> ExitCode {
         } => build::run(
             &path,
             file.as_deref(),
-            name,
-            tag.as_deref(),
-            hold,
-            clean,
+            BuildRequest {
+                name,
+                tag,
+                hold,
+                clean,
+                config: None,
+            },
             detach,
             &passphrase,
             registry,

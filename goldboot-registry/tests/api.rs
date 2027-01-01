@@ -7,8 +7,9 @@ use anyhow::Result;
 use goldboot::registry::{
     Client,
     protocol::{
-        BuildState, ErrorResponse, InputRequest, IsoRef, OsConfigRequest, OsConfigResponse,
-        PromptAnswer, PromptQuestion, StartTestVmRequest, TestVmListResponse, VmStep,
+        BuildRequest, BuildState, ErrorResponse, InputRequest, IsoRef, OsConfigRequest,
+        OsConfigResponse, PromptAnswer, PromptQuestion, StartTestVmRequest, TestVmListResponse,
+        VmStep,
     },
 };
 use goldboot_image::{
@@ -153,7 +154,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
 
     // A context without a config is refused, with the reason
     let error = client
-        .start_build(None, None, false, false, None, context("README", "hi")?)
+        .start_build(&BuildRequest::default(), context("README", "hi")?)
         .unwrap_err()
         .to_string();
     assert!(error.contains("goldboot.ron"), "{error}");
@@ -162,11 +163,10 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     assert!(
         client
             .start_build(
-                Some("image"),
-                None,
-                false,
-                false,
-                None,
+                &BuildRequest {
+                    name: Some("image".into()),
+                    ..Default::default()
+                },
                 b"not a tar".to_vec()
             )
             .is_err()
@@ -178,11 +178,7 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     let image = alpine("image", unreachable);
     let error = client
         .start_build(
-            None,
-            None,
-            false,
-            false,
-            None,
+            &BuildRequest::default(),
             context("image.goldboot.ron", &image)?,
         )
         .unwrap_err()
@@ -193,11 +189,10 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     let config = format!("[{image}, {}]", alpine("other", unreachable));
     let error = client
         .start_build(
-            Some("missing"),
-            None,
-            false,
-            false,
-            None,
+            &BuildRequest {
+                name: Some("missing".into()),
+                ..Default::default()
+            },
             context("goldboot.ron", &config)?,
         )
         .unwrap_err()
@@ -208,11 +203,12 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     // These builds fail before they get as far as a VM: the ISO is
     // unreachable. Only the image asked for is built.
     let builds = client.start_build(
-        Some("image"),
-        Some("v1"),
-        true,
-        false,
-        None,
+        &BuildRequest {
+            name: Some("image".into()),
+            tag: Some("v1".into()),
+            hold: true,
+            ..Default::default()
+        },
         context("goldboot.ron", &config)?,
     )?;
     let [build] = builds.as_slice() else {
@@ -263,11 +259,10 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
 
     // Without a name, every image of the config gets a build
     let builds = client.start_build(
-        None,
-        Some("v2"),
-        false,
-        false,
-        None,
+        &BuildRequest {
+            tag: Some("v2".into()),
+            ..Default::default()
+        },
         context("goldboot.ron", &config)?,
     )?;
     let names: Vec<&str> = builds.iter().map(|b| b.name.as_str()).collect();
@@ -286,16 +281,16 @@ fn builds_are_started_and_observed_over_http() -> Result<()> {
     // which
     let nested = context("hosts/one/image.ron", &image)?;
     let error = client
-        .start_build(None, None, false, false, None, nested.clone())
+        .start_build(&BuildRequest::default(), nested.clone())
         .unwrap_err()
         .to_string();
     assert!(error.contains("no goldboot.ron"), "{error}");
     let builds = client.start_build(
-        None,
-        Some("v3"),
-        false,
-        false,
-        Some("hosts/one/image.ron"),
+        &BuildRequest {
+            tag: Some("v3".into()),
+            config: Some("hosts/one/image.ron".into()),
+            ..Default::default()
+        },
         nested,
     )?;
     assert_eq!(builds.len(), 1);
@@ -466,11 +461,10 @@ fn builds_look_up_registry_isos() -> Result<()> {
 
     // A missing ISO fails the build with a hint on how to provide it
     let builds = client.start_build(
-        None,
-        Some("v1"),
-        false,
-        false,
-        None,
+        &BuildRequest {
+            tag: Some("v1".into()),
+            ..Default::default()
+        },
         context(
             "goldboot.ron",
             &alpine(
@@ -488,11 +482,10 @@ fn builds_look_up_registry_isos() -> Result<()> {
     let iso = IsoRef::parse("alpine:v1")?;
     client.push_iso(&iso, std::io::Cursor::new(b"media".to_vec()), 5, false)?;
     let builds = client.start_build(
-        None,
-        Some("v2"),
-        false,
-        false,
-        None,
+        &BuildRequest {
+            tag: Some("v2".into()),
+            ..Default::default()
+        },
         context(
             "goldboot.ron",
             &alpine(

@@ -14,12 +14,12 @@
 //! disables certificate verification.
 
 use crate::registry::protocol::{
-    BuildListResponse, BuildLogResponse, BuildStatus, CheckpointRequest, ClustersRequest,
-    ContinueRequest, ErrorResponse, HistoryEntry, HistoryResponse, ImageListResponse, InputRequest,
-    IsoEntry, IsoListResponse, IsoRef, MANIFEST_CONTENT_TYPE, OsConfigRequest, OsConfigResponse,
-    OsEntry, OsListResponse, PowerAction, PowerRequest, RegistryImageEntry, SCREEN_HASH_HEADER,
-    SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER, SerialResponse, StartTestVmRequest,
-    TestVmListResponse, TestVmStatus, TextResponse,
+    BuildListResponse, BuildLogResponse, BuildRequest, BuildStatus, CheckpointRequest,
+    ClustersRequest, ContinueRequest, ErrorResponse, HistoryEntry, HistoryResponse,
+    ImageListResponse, InputRequest, IsoEntry, IsoListResponse, IsoRef, MANIFEST_CONTENT_TYPE,
+    OsConfigRequest, OsConfigResponse, OsEntry, OsListResponse, PowerAction, PowerRequest,
+    RegistryImageEntry, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER, SCREEN_WIDTH_HEADER,
+    SerialResponse, StartTestVmRequest, TestVmListResponse, TestVmStatus, TextResponse,
 };
 use anyhow::{Context, Result, bail};
 use goldboot_image::{ImageHandle, Manifest, ManifestBlob, parse_manifest};
@@ -354,36 +354,15 @@ impl Client {
     // ── Builds ──────────────────────────────────────────────────────────
 
     /// Start building the images of a config from a tar archive of its
-    /// context directory: the one with the given name, or else all of them.
-    /// `config` is the path of the config in the archive, where that isn't
-    /// `goldboot.ron`. Returns a build for each.
+    /// context directory. Returns a build for each.
     pub fn start_build(
         &self,
-        name: Option<&str>,
-        tag: Option<&str>,
-        hold: bool,
-        clean: bool,
-        config: Option<&str>,
+        request: &BuildRequest,
         context: Vec<u8>,
     ) -> Result<Vec<BuildStatus>> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        if let Some(name) = name {
-            query.append_pair("name", name);
-        }
-        if let Some(tag) = tag {
-            query.append_pair("tag", tag);
-        }
-        if hold {
-            query.append_pair("hold", "true");
-        }
-        if clean {
-            query.append_pair("clean", "true");
-        }
-        if let Some(config) = config {
-            query.append_pair("config", config);
-        }
         let resp = self
-            .request(Method::POST, &format!("builds?{}", query.finish()))?
+            .request(Method::POST, "builds")?
+            .query(request)
             .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
             .body(context)
             .timeout(UPLOAD_TIMEOUT)
@@ -670,7 +649,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"builds\":[]}")
                 .unwrap();
         })?;
-        let builds = client.start_build(None, None, false, false, None, context)?;
+        let builds = client.start_build(&BuildRequest::default(), context)?;
         assert!(builds.is_empty());
         Ok(())
     }

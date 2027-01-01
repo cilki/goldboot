@@ -405,6 +405,25 @@ impl BuildStatus {
     }
 }
 
+/// Query of `POST /v1/builds`, whose body is a tar archive of the context
+/// directory.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
+pub struct BuildRequest {
+    /// Build only the image with this name, rather than every image the
+    /// config defines.
+    pub name: Option<String>,
+    /// Image tag; defaults to a UTC timestamp.
+    pub tag: Option<String>,
+    /// Pause at `hold!()` markers and failed commands.
+    pub hold: bool,
+    /// Discard cached build state for this image first.
+    pub clean: bool,
+    /// Path of the config in the context; defaults to `goldboot.ron` at the
+    /// top of it.
+    pub config: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct BuildListResponse {
     pub builds: Vec<BuildStatus>,

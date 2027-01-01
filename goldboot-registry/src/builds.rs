@@ -20,7 +20,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use goldboot::{
     config::{CONFIG_FILE_NAME, ConfigPath},
-    registry::protocol::{BuildPhase, BuildState, BuildStatus, VmInfo},
+    registry::protocol::{BuildPhase, BuildRequest, BuildState, BuildStatus, VmInfo},
 };
 use goldboot_image::validate_ref_segment;
 use std::{
@@ -35,27 +35,6 @@ use walkdir::WalkDir;
 
 /// How many finished builds stay inspectable before the oldest are forgotten.
 const MAX_FINISHED_BUILDS: usize = 10;
-
-/// What a client asked for when starting a build.
-#[derive(Clone, Debug, Default)]
-pub struct BuildRequest {
-    /// Build only the image with this name, rather than every image the
-    /// config defines
-    pub name: Option<String>,
-
-    /// Image tag; defaults to a UTC timestamp
-    pub tag: Option<String>,
-
-    /// Pause at `hold!()` markers and failed commands
-    pub hold: bool,
-
-    /// Discard cached build state for this image first
-    pub clean: bool,
-
-    /// Path of the config in the context; defaults to `goldboot.ron` at the
-    /// top of it
-    pub config: Option<String>,
-}
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()

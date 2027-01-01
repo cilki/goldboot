@@ -4,7 +4,7 @@
 use super::{ApiError, Upload, blocking};
 use crate::{
     builder::{qemu, session::HoldRequest},
-    builds::{Build, BuildManager, BuildRequest},
+    builds::{Build, BuildManager},
 };
 use axum::{
     Json, Router,
@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use goldboot::registry::protocol::{
-    BuildListResponse, BuildLogResponse, BuildState, BuildStatus, CheckpointRequest,
+    BuildListResponse, BuildLogResponse, BuildRequest, BuildState, BuildStatus, CheckpointRequest,
     ContinueRequest, HistoryResponse, InputRequest, SCREEN_HASH_HEADER, SCREEN_HEIGHT_HEADER,
     SCREEN_WIDTH_HEADER, SerialResponse, TextResponse,
 };
@@ -53,24 +53,12 @@ fn find(manager: &BuildManager, id: &str) -> Result<Arc<Build>, ApiError> {
         .ok_or_else(|| ApiError::not_found(format!("no build with ID '{id}'")))
 }
 
-#[derive(Deserialize)]
-pub struct CreateParams {
-    name: Option<String>,
-    tag: Option<String>,
-    #[serde(default)]
-    hold: bool,
-    #[serde(default)]
-    clean: bool,
-    config: Option<String>,
-}
-
 /// `POST /v1/builds` — the body is a tar archive of the context directory.
-/// Starts a build of each image its config defines, or only of the one called
-/// `name`. The config is `goldboot.ron` at the top of the archive, or else
-/// the file at the path `config`.
+/// Starts a build of each image its config defines, or only of the one the
+/// request names.
 pub async fn create(
     Extension(manager): Extension<Arc<BuildManager>>,
-    Query(params): Query<CreateParams>,
+    Query(request): Query<BuildRequest>,
     Upload(body): Upload,
 ) -> Result<(StatusCode, Json<BuildListResponse>), ApiError> {
     let builds = blocking(move || {
@@ -87,16 +75,7 @@ pub async fn create(
             )));
         }
 
-        manager.start(
-            id,
-            BuildRequest {
-                name: params.name,
-                tag: params.tag,
-                hold: params.hold,
-                clean: params.clean,
-                config: params.config,
-            },
-        )
+        manager.start(id, request)
     })
     .await?;
 

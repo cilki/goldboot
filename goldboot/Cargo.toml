@@ -50,6 +50,7 @@ reqwest = { workspace = true, features = [
   "stream",
   "blocking",
   "json",
+  "query",
   "rustls",
 ] }
 webpki-roots = "1.0"
