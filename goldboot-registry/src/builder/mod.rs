@@ -182,6 +182,33 @@ impl Builder {
 
     /// Run the image build process and write the image to `options.output`.
     pub fn run(&mut self, options: BuildOptions) -> Result<()> {
+        // Each element builds into its own working qcow2, which its VM
+        // attaches as the primary drive.
+        let states: Vec<ElementState> = (0..self.elements.len())
+            .map(|i| ElementState::new(&self.work_dir, &self.name, i))
+            .collect();
+        let alloy_path = alloy_qcow_path(&self.work_dir, &self.name);
+
+        let result = self.build_image(options, &states, &alloy_path);
+
+        // Only a checkpoint gives the next build a use for the working disks.
+        // Those of a failed build may be what filled up the registry's disk.
+        let discarded = states
+            .iter()
+            .try_for_each(ElementState::discard_unless_checkpointed)
+            .and_then(|_| remove_if_exists(&alloy_path));
+        if let Err(e) = discarded {
+            warn!("Failed to delete the build's working disks: {e:#}");
+        }
+        result
+    }
+
+    fn build_image(
+        &mut self,
+        options: BuildOptions,
+        states: &[ElementState],
+        alloy_path: &Path,
+    ) -> Result<()> {
         let start_time = Instant::now();
         validate_ref_segment(&options.tag)?;
 
@@ -204,21 +231,15 @@ impl Builder {
             .as_ref()
             .and_then(|firmware| firmware.vars_template.as_ref());
 
-        // Each element builds into its own working qcow2, which its VM
-        // attaches as the primary drive.
-        let states: Vec<ElementState> = (0..self.elements.len())
-            .map(|i| ElementState::new(&self.work_dir, &self.name, i))
-            .collect();
-        let alloy_path = alloy_qcow_path(&self.work_dir, &self.name);
         if let Some(parent) = alloy_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
         if options.clean {
-            for state in &states {
+            for state in states {
                 state.discard()?;
             }
-            remove_if_exists(&alloy_path)?;
+            remove_if_exists(alloy_path)?;
         }
 
         // Multiboot images embed goldboot.efi as the default
@@ -335,8 +356,8 @@ impl Builder {
                 .iter()
                 .map(|state| Qcow3::open(&state.qcow))
                 .collect::<Result<Vec<_>>>()?;
-            alloy::merge_qcows(&sources, &alloy_path, &goldboot_efi_path, arch)?;
-            Qcow3::open(&alloy_path)?
+            alloy::merge_qcows(&sources, alloy_path, &goldboot_efi_path, arch)?;
+            Qcow3::open(alloy_path)?
         } else {
             Qcow3::open(&states[0].qcow)?
         };
@@ -400,16 +421,6 @@ impl Builder {
         )?;
         if let Some(reorganized) = reorganized {
             reorganized.log_unchanged(&options.output)?;
-        }
-
-        // The image has everything now, and only a checkpoint gives the next
-        // build a use for the working disks
-        let discarded = states
-            .iter()
-            .try_for_each(ElementState::discard_unless_checkpointed)
-            .and_then(|_| remove_if_exists(&alloy_path));
-        if let Err(e) = discarded {
-            warn!("Failed to delete the build's working disks: {e:#}");
         }
 
         info!(duration = ?start_time.elapsed(), "Build completed");
@@ -489,10 +500,10 @@ impl ElementState {
 
     /// Delete the element's state unless it has a checkpoint to resume from.
     fn discard_unless_checkpointed(&self) -> Result<()> {
-        if Qcow3::open(&self.qcow)?.snapshots.is_empty() {
-            self.discard()?;
+        match Qcow3::open(&self.qcow) {
+            Ok(qcow) if !qcow.snapshots.is_empty() => Ok(()),
+            _ => self.discard(),
         }
-        Ok(())
     }
 
     /// Delete the element's state so it's built from scratch.
@@ -599,6 +610,11 @@ mod tests {
         create()?;
         state.discard_unless_checkpointed()?;
         assert!(!state.qcow.exists() && !state.config.exists());
+
+        // A build can fail before it has a disk
+        std::fs::write(&state.config, "config")?;
+        state.discard_unless_checkpointed()?;
+        assert!(!state.config.exists());
         Ok(())
     }
 }

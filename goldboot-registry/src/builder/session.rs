@@ -7,7 +7,7 @@
 //! connection the script uses.
 
 use crate::builder::{qemu::qemu_exit, vnc::VncScreenshot};
-use anyhow::{Error, Result, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use goldboot::registry::protocol::{BuildPhase, BuildState, HistoryEntry, HoldInfo, VmStep};
 use nix::{
     sys::signal::{Signal, kill},
@@ -70,6 +70,8 @@ struct Inner {
     hold: Option<HoldInfo>,
     error: Option<String>,
     vm: Option<VmHandle>,
+    /// Why the registry stopped the VM, if it did
+    vm_stopped: Option<String>,
     /// Why the last VM was gone before the build was done with it
     vm_error: Option<String>,
     past_cpu_time: Option<Duration>,
@@ -111,6 +113,7 @@ impl BuildSession {
                 hold: None,
                 error: None,
                 vm: None,
+                vm_stopped: None,
                 vm_error: None,
                 past_cpu_time: None,
                 history: Vec::new(),
@@ -241,10 +244,31 @@ impl BuildSession {
     /// for a guest that will never answer.
     pub fn check_vm(&self) -> Result<()> {
         self.check_aborted()?;
-        match self.vm().and_then(|vm| qemu_exit(vm.pid, &vm.log)) {
+        match self.vm_exit() {
             None => Ok(()),
             Some(Ok(())) => bail!("the VM turned itself off"),
             Some(Err(error)) => Err(error),
+        }
+    }
+
+    /// How the VM ended, once it has: see [`qemu_exit`], and [`Self::stop_vm`]
+    /// for one that the registry stopped.
+    pub fn vm_exit(&self) -> Option<Result<()>> {
+        let inner = self.inner.lock().unwrap();
+        let vm = inner.vm.as_ref()?;
+        match &inner.vm_stopped {
+            Some(reason) => Some(Err(anyhow!("{reason}"))),
+            None => qemu_exit(vm.pid, &vm.log),
+        }
+    }
+
+    /// Kill the VM because it can't go on, so that anything blocked on it fails
+    /// promptly, for the given reason.
+    pub fn stop_vm(&self, reason: Error) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(vm) = &inner.vm {
+            let _ = kill(Pid::from_raw(vm.pid as i32), Signal::SIGKILL);
+            inner.vm_stopped = Some(format!("{reason:#}"));
         }
     }
 

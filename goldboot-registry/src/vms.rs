@@ -35,7 +35,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{error, info, warn};
 
@@ -523,12 +523,20 @@ impl VmManager {
         vm.set_running(RunningVm {
             pid: child.id(),
             vnc_port,
-            qmp_socket,
+            qmp_socket: qmp_socket.clone(),
         });
 
+        let mut disk_checked = Instant::now();
         let exit = loop {
             if let Some(exit) = qemu::qemu_exit(child.id(), &log_path) {
                 break exit;
+            }
+            if disk_checked.elapsed() >= qemu::DISK_CHECK_INTERVAL {
+                disk_checked = Instant::now();
+                if let Err(error) = qemu::check_disk(&qmp_socket) {
+                    child.kill().unwrap_or_default();
+                    break Err(error);
+                }
             }
             if vm.stop_requested() {
                 child.kill().unwrap_or_default();

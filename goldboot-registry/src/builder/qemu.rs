@@ -27,6 +27,7 @@ use nix::{
     },
     unistd::Pid,
 };
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -435,12 +436,12 @@ pub struct QemuProcess {
     /// What QEMU wrote
     log: PathBuf,
     agent_starts_itself: bool,
-    cpu_logger_stop: Arc<AtomicBool>,
+    watcher_stop: Arc<AtomicBool>,
 }
 
 impl Drop for QemuProcess {
     fn drop(&mut self) {
-        self.cpu_logger_stop.store(true, Ordering::Relaxed);
+        self.watcher_stop.store(true, Ordering::Relaxed);
         let cpu_time = cpu::cpu_time(self.process.id()).unwrap_or_default();
 
         // The build is ending early, unless `shutdown_wait` is what drops
@@ -513,48 +514,81 @@ pub(super) fn die_with_parent(command: &mut Command, signal: Signal) {
     }
 }
 
-/// Run a human monitor command (e.g. `savevm`) on the QEMU instance behind
-/// the given QMP socket and return its response.
-pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String> {
-    let mut stream = UnixStream::connect(qmp_socket)?;
+/// Run a QMP command on the QEMU instance behind the given socket and return
+/// its result.
+fn qmp(socket: &Path, command: &str, arguments: Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket)?;
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    // Read the QMP greeting banner
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    debug!(banner = %line.trim(), "QMP greeting");
+    // Skips asynchronous events (e.g. the STOP and RESUME around savevm) that
+    // arrive ahead of what's read
+    let mut read = || -> Result<Value> {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                bail!("QMP connection closed before replying to '{command}'");
+            }
+            trace!(line = %line.trim(), "QMP");
+            let mut reply: Value = serde_json::from_str(&line)?;
+            if let Some(error) = reply.get("error") {
+                bail!("QMP command '{command}' failed: {}", error["desc"]);
+            }
+            if reply.get("event").is_none() {
+                return Ok(reply["return"].take());
+            }
+        }
+    };
 
-    // Enter capabilities negotiation mode
+    // QEMU greets first, and takes commands once the capabilities are settled
+    read()?;
     stream.write_all(b"{\"execute\": \"qmp_capabilities\"}\n")?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    debug!(response = %line.trim(), "QMP capabilities");
-
-    let request = serde_json::json!({
-        "execute": "human-monitor-command",
-        "arguments": { "command-line": command },
-    });
+    read()?;
+    let request = json!({ "execute": command, "arguments": arguments });
     stream.write_all(format!("{request}\n").as_bytes())?;
+    read()
+}
 
-    // Skip asynchronous events (e.g. the STOP and RESUME around savevm) that
-    // arrive ahead of the command's reply
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            bail!("QMP connection closed before replying to '{command}'");
-        }
-        if !line.contains("\"event\"") {
-            break;
-        }
-        debug!(event = %line.trim(), "QMP event");
+/// Run a human monitor command (e.g. `savevm`) on the QEMU instance behind
+/// the given QMP socket.
+pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<()> {
+    let response = qmp(
+        qmp_socket,
+        "human-monitor-command",
+        json!({ "command-line": command }),
+    )?;
+    let response = response.as_str().unwrap_or_default().trim();
+    debug!(command, response, "QEMU monitor response");
+
+    if response.contains("Error") || response.contains("error") {
+        bail!("QEMU monitor command '{command}' failed: {response}");
     }
-    debug!(command, response = %line.trim(), "QMP response");
+    Ok(())
+}
 
-    if line.contains("Error") || line.contains("error") {
-        bail!("QMP command '{command}' failed: {}", line.trim());
+/// How often to check whether QEMU can still write to a VM's disk.
+pub const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Fail if QEMU couldn't write something to the disk of the VM behind the given
+/// QMP socket, which ends well for no VM. QEMU doesn't exit when the registry's
+/// disk is full: it pauses the VM until someone resumes it, or, for an NVMe disk,
+/// leaves the guest to cope with the error.
+pub fn check_disk(qmp_socket: &Path) -> Result<()> {
+    // Nothing can be told from a QEMU that's starting or on its way out
+    let Ok(status) = qmp(qmp_socket, "query-status", json!({})) else {
+        return Ok(());
+    };
+    let Ok(stats) = qmp(qmp_socket, "query-blockstats", json!({})) else {
+        return Ok(());
+    };
+    let failed_write = stats
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|drive| drive["stats"]["failed_wr_operations"].as_u64() > Some(0));
+    if status["status"] == "io-error" || failed_write {
+        bail!("QEMU couldn't write to the VM's disk (is the registry's disk full?)");
     }
-
-    Ok(line)
+    Ok(())
 }
 
 /// `sh` script that mounts the agent's drive at `/tmp/goldboot` on a Linux
@@ -707,7 +741,7 @@ impl QemuProcess {
         // Wait for QEMU to exit. What it used is only known until it's reaped.
         let pid = self.process.id();
         cpu::wait_without_reaping(pid)?;
-        let exit = qemu_exit(pid, &self.log);
+        let exit = self.vnc.session.vm_exit();
         self.vnc
             .session
             .detach_vm(cpu::cpu_time(pid).unwrap_or_default());
@@ -1440,17 +1474,28 @@ impl QemuBuilder {
             .spawn()
             .context("failed to start QEMU")?;
 
-        // Log QEMU CPU usage every 30 seconds from /proc/{pid}/stat
-        let cpu_logger_stop = Arc::new(AtomicBool::new(false));
+        // Stop the VM once its disk can't be written to, because nothing that
+        // waits for the guest would notice, and log QEMU's CPU usage every 30
+        // seconds from /proc/{pid}/stat
+        let watcher_stop = Arc::new(AtomicBool::new(false));
         {
             let pid = process.id();
-            let stop = cpu_logger_stop.clone();
+            let stop = watcher_stop.clone();
+            let session = self.session.clone();
+            let qmp_socket = self.qmp_socket.clone();
             std::thread::spawn(move || {
                 let mut sampler = CpuSampler::default();
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(30));
+                for check in 1u32.. {
+                    std::thread::sleep(DISK_CHECK_INTERVAL);
                     if stop.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if let Err(error) = check_disk(&qmp_socket) {
+                        session.stop_vm(error);
+                        break;
+                    }
+                    if check % 6 != 0 {
+                        continue;
                     }
                     match sampler.sample(pid) {
                         Ok(cpu_pct) => {
@@ -1535,7 +1580,7 @@ impl QemuBuilder {
             qmp_socket: self.qmp_socket,
             log,
             agent_starts_itself: self.agent_starts_itself,
-            cpu_logger_stop,
+            watcher_stop,
         })
     }
 }
@@ -1678,6 +1723,68 @@ mod tests {
         assert!(build.next_request().is_err());
 
         assert!(start.elapsed() < Duration::from_secs(5));
+        process.wait().unwrap();
+    }
+
+    /// Answer QMP commands like a QEMU in the given state, whose drive has had
+    /// `failed_writes`.
+    fn serve_qmp(socket: &Path, status: &'static str, failed_writes: u64) {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let commands = BufReader::new(stream.try_clone().unwrap()).lines();
+                writeln!(stream, "{}", json!({ "QMP": {} })).unwrap();
+                for command in commands {
+                    let command: Value = serde_json::from_str(&command.unwrap()).unwrap();
+                    writeln!(stream, "{}", json!({ "event": "STOP" })).unwrap();
+                    let result = match command["execute"].as_str().unwrap() {
+                        "query-status" => json!({ "status": status }),
+                        "query-blockstats" => json!([
+                            { "stats": { "failed_wr_operations": 0 } },
+                            { "stats": { "failed_wr_operations": failed_writes } },
+                        ]),
+                        _ => json!({}),
+                    };
+                    writeln!(stream, "{}", json!({ "return": result })).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_written_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (status, failed_writes, writable)) in [
+            ("running", 0, true),
+            ("save-vm", 0, true),
+            // What QEMU does when a virtio or IDE disk has no room
+            ("io-error", 0, false),
+            // And an NVMe one
+            ("running", 3, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let socket = dir.path().join(format!("{i}.sock"));
+            // QEMU isn't up yet
+            check_disk(&socket).unwrap();
+            serve_qmp(&socket, status, failed_writes);
+            assert_eq!(check_disk(&socket).is_ok(), writable, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_vm_the_registry_stops_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = BuildSession::new(false);
+        let mut process = attach_fake_vm(&build, dir.path(), "exit 0");
+        build.check_vm().unwrap();
+
+        build.stop_vm(anyhow!("the disk is full"));
+        cpu::wait_without_reaping(process.id()).unwrap();
+        let error = build.check_vm().unwrap_err();
+        assert_eq!(error.to_string(), "the disk is full");
         process.wait().unwrap();
     }
 
