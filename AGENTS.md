@@ -10,6 +10,8 @@ the registry over HTTP and never launches it.
   mode (LinuxKMS, drawn straight to the display); `goldboot/src/gui/` drives
   it. The registry has no UI of its own: this one browses its library and
   builds, deploys images, and opens consoles of test VMs.
+- `goldboot/flake.nix` — builds the UKI (`goldboot/uki/`) from the working tree;
+  `nix run .#run-uki` in `goldboot/` boots it in QEMU
 - `goldboot-registry/` — the daemon: HTTP API (`src/api/`), build manager
   (`src/builds.rs`), test VMs booted from library images (`src/vms.rs`, with
   the VNC-to-WebSocket display bridge in `src/display.rs`), image storage, PXE
