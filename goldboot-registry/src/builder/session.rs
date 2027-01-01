@@ -6,7 +6,10 @@
 //! [`HoldRequest`]s sent by API handlers, executing them against the same VNC
 //! connection the script uses.
 
-use crate::builder::{qemu::qemu_exit, vnc::VncScreenshot};
+use crate::{
+    builder::{qemu::qemu_exit, vnc::VncScreenshot},
+    builds::unix_now,
+};
 use anyhow::{Error, Result, anyhow, bail};
 use goldboot::registry::protocol::{BuildPhase, BuildState, HistoryEntry, HoldInfo, VmStep};
 use nix::{
@@ -17,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -51,56 +54,47 @@ pub enum HoldRequest {
     },
 }
 
-/// A point-in-time copy of a build's observable state.
+/// How a build is going.
 #[derive(Clone)]
-pub struct SessionSnapshot {
+pub struct SessionState {
     pub state: BuildState,
+    /// Number of the VNC command being run (1-based across the whole build)
     pub command: usize,
     pub hold: Option<HoldInfo>,
     pub error: Option<String>,
-    pub vm: Option<VmHandle>,
-    /// CPU time used by the VMs the build no longer has, if there were any
-    pub past_cpu_time: Option<Duration>,
+    /// When the build finished (Unix seconds)
+    pub finished: Option<u64>,
     pub phase: BuildPhase,
+    /// Percent of the disk converted so far, while converting it into an image
     pub phase_progress: Option<u8>,
-}
-
-struct Inner {
-    state: BuildState,
-    hold: Option<HoldInfo>,
-    error: Option<String>,
-    vm: Option<VmHandle>,
+    /// Bytes of the disk converted so far
+    converted: u64,
+    pub vm: Option<VmHandle>,
     /// Why the registry stopped the VM, if it did
     vm_stopped: Option<String>,
     /// Why the last VM was gone before the build was done with it
     vm_error: Option<String>,
-    past_cpu_time: Option<Duration>,
+    /// CPU time used by the VMs the build no longer has, if there were any
+    pub past_cpu_time: Option<Duration>,
     history: Vec<HistoryEntry>,
     /// The last screen seen before the VM went away
     last_screen: Option<Arc<VncScreenshot>>,
     /// The screen just before the VM was told to shut down, which goes into
     /// the image
     final_screen: Option<Arc<VncScreenshot>>,
-    phase: BuildPhase,
 }
 
 pub struct BuildSession {
     /// Whether the build pauses at `hold!()` markers and failed commands
     /// instead of failing.
     pub hold_enabled: bool,
-    inner: Mutex<Inner>,
-    /// Number of the VNC command being run (1-based across the whole build)
-    command: AtomicUsize,
+    inner: Mutex<SessionState>,
     aborted: AtomicBool,
     requests_tx: Mutex<mpsc::Sender<HoldRequest>>,
     requests_rx: Mutex<mpsc::Receiver<HoldRequest>>,
     /// Everything the VM has written to its serial console
     serial: Mutex<String>,
     log: Mutex<Vec<String>>,
-    /// Bytes of the disk converted so far, and the disk's size, while
-    /// converting it into an image
-    converted: AtomicU64,
-    convert_total: AtomicU64,
 }
 
 impl BuildSession {
@@ -108,10 +102,15 @@ impl BuildSession {
         let (requests_tx, requests_rx) = mpsc::channel();
         Arc::new(Self {
             hold_enabled,
-            inner: Mutex::new(Inner {
+            inner: Mutex::new(SessionState {
                 state: BuildState::Running,
+                command: 0,
                 hold: None,
                 error: None,
+                finished: None,
+                phase: BuildPhase::Preparing,
+                phase_progress: None,
+                converted: 0,
                 vm: None,
                 vm_stopped: None,
                 vm_error: None,
@@ -119,43 +118,18 @@ impl BuildSession {
                 history: Vec::new(),
                 last_screen: None,
                 final_screen: None,
-                phase: BuildPhase::Preparing,
             }),
-            command: AtomicUsize::new(0),
             aborted: AtomicBool::new(false),
             requests_tx: Mutex::new(requests_tx),
             requests_rx: Mutex::new(requests_rx),
             serial: Mutex::new(String::new()),
             log: Mutex::new(Vec::new()),
-            converted: AtomicU64::new(0),
-            convert_total: AtomicU64::new(0),
         })
     }
 
-    pub fn snapshot(&self) -> SessionSnapshot {
-        let inner = self.inner.lock().unwrap();
-        SessionSnapshot {
-            state: inner.state,
-            command: self.command.load(Ordering::Relaxed),
-            hold: inner.hold.clone(),
-            error: inner.error.clone(),
-            vm: inner.vm.clone(),
-            past_cpu_time: inner.past_cpu_time,
-            phase: inner.phase,
-            phase_progress: match inner.phase {
-                BuildPhase::Converting => self.convert_progress(),
-                _ => None,
-            },
-        }
-    }
-
-    /// Percent of the disk converted into an image, once its size is known.
-    fn convert_progress(&self) -> Option<u8> {
-        let total = self.convert_total.load(Ordering::Relaxed);
-        (total > 0).then(|| {
-            let done = self.converted.load(Ordering::Relaxed).min(total);
-            (done as u128 * 100 / total as u128) as u8
-        })
+    /// A copy of how the build is going right now.
+    pub fn snapshot(&self) -> SessionState {
+        self.inner.lock().unwrap().clone()
     }
 
     pub fn state(&self) -> BuildState {
@@ -166,11 +140,9 @@ impl BuildSession {
 
     /// Advance to the next VNC command and return its number.
     pub fn next_command(&self) -> usize {
-        self.command.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    pub fn command(&self) -> usize {
-        self.command.load(Ordering::Relaxed)
+        let mut inner = self.inner.lock().unwrap();
+        inner.command += 1;
+        inner.command
     }
 
     pub fn attach_vm(&self, vm: VmHandle) {
@@ -189,13 +161,17 @@ impl BuildSession {
     }
 
     pub fn set_phase(&self, phase: BuildPhase) {
-        self.inner.lock().unwrap().phase = phase;
+        let mut inner = self.inner.lock().unwrap();
+        inner.phase = phase;
+        inner.phase_progress = None;
     }
 
     /// Count `bytes` more of a disk of `total` bytes as converted.
     pub fn add_converted(&self, bytes: u64, total: u64) {
-        self.convert_total.store(total, Ordering::Relaxed);
-        self.converted.fetch_add(bytes, Ordering::Relaxed);
+        let mut inner = self.inner.lock().unwrap();
+        inner.converted += bytes;
+        let percent = inner.converted as u128 * 100 / total.max(1) as u128;
+        inner.phase_progress = Some(percent.min(100) as u8);
     }
 
     pub fn vm(&self) -> Option<VmHandle> {
@@ -322,10 +298,9 @@ impl BuildSession {
 
     /// Record an interactive step that ran successfully while held.
     pub fn push_history(&self, step: VmStep) {
-        self.inner.lock().unwrap().history.push(HistoryEntry {
-            command: self.command(),
-            step,
-        });
+        let mut inner = self.inner.lock().unwrap();
+        let command = inner.command;
+        inner.history.push(HistoryEntry { command, step });
     }
 
     pub fn set_last_screen(&self, screen: VncScreenshot) {
@@ -356,6 +331,7 @@ impl BuildSession {
     /// Record the outcome of the build.
     pub fn finish(&self, result: &Result<()>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.finished = Some(unix_now());
         inner.hold = None;
         inner.vm = None;
         match result {

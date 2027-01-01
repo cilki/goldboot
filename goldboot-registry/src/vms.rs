@@ -54,11 +54,10 @@ pub struct RunningVm {
 }
 
 struct Inner {
-    state: TestVmState,
-    progress: Option<u8>,
-    error: Option<String>,
-    finished: Option<u64>,
+    /// What clients are told, except for the CPU usage
+    status: TestVmStatus,
     running: Option<RunningVm>,
+    cpu: CpuSampler,
 }
 
 /// A VM booted from an image in the library.
@@ -66,53 +65,46 @@ pub struct TestVm {
     pub id: String,
     pub name: String,
     pub tag: String,
-    /// Creation time (Unix seconds)
-    pub created: u64,
     inner: Mutex<Inner>,
     stop: AtomicBool,
-    cpu: Mutex<CpuSampler>,
 }
 
 impl TestVm {
     fn new(id: String, name: String, tag: String) -> Self {
         Self {
+            inner: Mutex::new(Inner {
+                status: TestVmStatus {
+                    id: id.clone(),
+                    name: name.clone(),
+                    tag: tag.clone(),
+                    state: TestVmState::Preparing,
+                    progress: None,
+                    error: None,
+                    cpu_usage: None,
+                    created: unix_now(),
+                    finished: None,
+                },
+                running: None,
+                cpu: CpuSampler::default(),
+            }),
+            stop: AtomicBool::new(false),
             id,
             name,
             tag,
-            created: unix_now(),
-            inner: Mutex::new(Inner {
-                state: TestVmState::Preparing,
-                progress: None,
-                error: None,
-                finished: None,
-                running: None,
-            }),
-            stop: AtomicBool::new(false),
-            cpu: Mutex::new(CpuSampler::default()),
         }
     }
 
     pub fn status(&self) -> TestVmStatus {
-        let inner = self.inner.lock().unwrap();
-        let cpu_usage = inner
-            .running
-            .as_ref()
-            .and_then(|vm| self.cpu.lock().unwrap().sample(vm.pid).ok());
+        let mut inner = self.inner.lock().unwrap();
+        let pid = inner.running.as_ref().map(|vm| vm.pid);
         TestVmStatus {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            tag: self.tag.clone(),
-            state: inner.state,
-            progress: inner.progress,
-            error: inner.error.clone(),
-            cpu_usage,
-            created: self.created,
-            finished: inner.finished,
+            cpu_usage: pid.and_then(|pid| inner.cpu.sample(pid).ok()),
+            ..inner.status.clone()
         }
     }
 
     pub fn state(&self) -> TestVmState {
-        self.inner.lock().unwrap().state
+        self.inner.lock().unwrap().status.state
     }
 
     /// The VM's QEMU process, while it has one.
@@ -152,26 +144,26 @@ impl TestVm {
     }
 
     fn set_progress(&self, percent: u8) {
-        self.inner.lock().unwrap().progress = Some(percent);
+        self.inner.lock().unwrap().status.progress = Some(percent);
     }
 
     fn set_running(&self, vm: RunningVm) {
         let mut inner = self.inner.lock().unwrap();
-        inner.state = TestVmState::Running;
-        inner.progress = None;
+        inner.status.state = TestVmState::Running;
+        inner.status.progress = None;
         inner.running = Some(vm);
     }
 
     fn finish(&self, result: &Result<()>) {
         let mut inner = self.inner.lock().unwrap();
         inner.running = None;
-        inner.progress = None;
-        inner.finished = Some(unix_now());
+        inner.status.progress = None;
+        inner.status.finished = Some(unix_now());
         match result {
-            Ok(()) => inner.state = TestVmState::Stopped,
+            Ok(()) => inner.status.state = TestVmState::Stopped,
             Err(e) => {
-                inner.state = TestVmState::Failed;
-                inner.error = Some(format!("{e:#}"));
+                inner.status.state = TestVmState::Failed;
+                inner.status.error = Some(format!("{e:#}"));
             }
         }
     }
@@ -419,18 +411,18 @@ impl VmManager {
         let thread_vm = vm.clone();
         std::thread::Builder::new()
             .name(format!("vm-{}", vm.id))
-            .spawn(move || manager.run(thread_vm, path, firmware))?;
+            .spawn(move || manager.run(thread_vm, image, os, firmware))?;
         Ok(vm)
     }
 
     /// The body of a VM's thread.
-    fn run(&self, vm: Arc<TestVm>, image_path: PathBuf, firmware: Option<Firmware>) {
-        let image = format!("{}:{}", vm.name, vm.tag);
-        info!(vm = %vm.id, image = %image, "Starting test VM");
+    fn run(&self, vm: Arc<TestVm>, image: ImageHandle, os: String, firmware: Option<Firmware>) {
+        let name = format!("{}:{}", vm.name, vm.tag);
+        info!(vm = %vm.id, image = %name, "Starting test VM");
 
         let dir = self.run_dir.join(&vm.id);
         let result = catch_panic("the VM", || {
-            self.boot(&vm, &image_path, firmware.as_ref(), &dir)
+            self.boot(&vm, &image, &os, firmware.as_ref(), &dir)
         });
 
         // Everything the guest wrote goes with the overlay
@@ -440,8 +432,8 @@ impl VmManager {
             }
         }
         match &result {
-            Ok(()) => info!(vm = %vm.id, image = %image, "Test VM stopped"),
-            Err(e) => error!(vm = %vm.id, image = %image, "Test VM failed: {e:#}"),
+            Ok(()) => info!(vm = %vm.id, image = %name, "Test VM stopped"),
+            Err(e) => error!(vm = %vm.id, image = %name, "Test VM failed: {e:#}"),
         }
         vm.finish(&result);
 
@@ -452,25 +444,17 @@ impl VmManager {
     fn boot(
         &self,
         vm: &TestVm,
-        image_path: &Path,
+        image: &ImageHandle,
+        os: &str,
         firmware: Option<&Firmware>,
         dir: &Path,
     ) -> Result<()> {
-        let image = ImageHandle::open(image_path)?;
         let arch = image.primary_header.arch;
+        let os_category = OsCategory::from_os_name(os);
 
-        // The same hardware the image was built on, so it boots the same way
-        let os = image
-            .primary_header
-            .elements
-            .first()
-            .map(|element| element.os())
-            .unwrap_or_default();
-        let os_category = OsCategory::from_os_name(&os);
-
-        let base = self.bases.acquire(&image, &vm.name, &vm.tag, |percent| {
-            vm.set_progress(percent)
-        })?;
+        let base = self
+            .bases
+            .acquire(image, &vm.name, &vm.tag, |percent| vm.set_progress(percent))?;
         if vm.stop_requested() {
             return Ok(());
         }
@@ -493,6 +477,7 @@ impl VmManager {
         let reserved_port = ReservedPort::new(VNC_PORTS)?;
         let vnc_port = reserved_port.get();
         let qmp_socket = dir.join("qmp.sock");
+        // The same hardware the image was built on, so it boots the same way
         let mut args = QemuArgs::new(Hardware {
             arch,
             accel: qemu::select_accel(arch, self.config.no_accel),
@@ -500,7 +485,7 @@ impl VmManager {
             firmware,
             vars_path: vars_path.as_deref(),
             disk: &overlay,
-            disk_bus: DiskBus::for_os(&os),
+            disk_bus: DiskBus::for_os(os),
             vnc_port,
             qmp_socket: &qmp_socket,
             // Images don't record the CPUs and memory they were built with

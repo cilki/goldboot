@@ -27,7 +27,7 @@ use std::{
     cell::RefCell,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tracing::{Event, Level, Subscriber, error, field::Visit, info, warn};
 use tracing_subscriber::{Layer, layer::Context as LayerContext};
@@ -85,7 +85,6 @@ pub struct Build {
     pub tag: String,
     /// Creation time (Unix seconds)
     pub created: u64,
-    finished: Mutex<Option<u64>>,
     /// How many seconds the last successful build of the image took
     expected_duration: Option<u64>,
     pub session: Arc<BuildSession>,
@@ -103,12 +102,12 @@ impl Build {
             .vm
             .as_ref()
             .and_then(|vm| cpu::cpu_time(vm.pid).ok());
-        let cpu_time = match (snapshot.past_cpu_time, vm_cpu_time) {
-            (None, None) => None,
-            (past, vm) => Some(past.unwrap_or(Duration::ZERO) + vm.unwrap_or(Duration::ZERO)),
-        };
-        let finished = *self.finished.lock().unwrap();
-        let elapsed = finished
+        let cpu_time = [snapshot.past_cpu_time, vm_cpu_time]
+            .into_iter()
+            .flatten()
+            .reduce(|past, vm| past + vm);
+        let elapsed = snapshot
+            .finished
             .unwrap_or_else(unix_now)
             .saturating_sub(self.created);
         BuildStatus {
@@ -135,7 +134,7 @@ impl Build {
             phase: snapshot.phase,
             phase_progress: snapshot.phase_progress,
             created: self.created,
-            finished,
+            finished: snapshot.finished,
         }
     }
 
@@ -325,7 +324,6 @@ impl BuildManager {
                 name: image.name,
                 tag: tag.clone(),
                 created: unix_now(),
-                finished: Mutex::new(None),
                 expected_duration,
                 session: BuildSession::new(request.hold),
                 cpu: Mutex::new(CpuSampler::default()),
@@ -375,7 +373,6 @@ impl BuildManager {
                 // reported as a build that failed
                 if let Err(e) = spawned {
                     let _ = std::fs::remove_dir_all(&context_dir);
-                    *build.finished.lock().unwrap() = Some(unix_now());
                     build
                         .session
                         .finish(&Err(anyhow!("failed to start the build's thread: {e}")));
@@ -449,7 +446,6 @@ impl BuildManager {
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(&context_dir);
 
-        *build.finished.lock().unwrap() = Some(unix_now());
         build.session.finish(&result);
     }
 }
@@ -551,7 +547,7 @@ impl<S: Subscriber> Layer<S> for BuildLogLayer {
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use tracing_subscriber::layer::SubscriberExt;
 
     fn manager(data_dir: &Path) -> Arc<BuildManager> {
