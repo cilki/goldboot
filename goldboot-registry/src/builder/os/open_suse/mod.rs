@@ -24,7 +24,7 @@ use crate::{
     enter, key, wait, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 
 /// openSUSE is a community distribution sponsored by SUSE: Tumbleweed is its
 /// rolling release, and Leap its regular one, made from SUSE Linux Enterprise.
@@ -128,10 +128,7 @@ impl BuildImage for OpenSuse {
         install_from_live_system(
             qemu,
             concat!(include_str!("../live.sh"), include_str!("install.sh")),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            Some((&self.locale, &self.timezone, &self.ntp)),
+            self.system(),
             &[("GB_RELEASE", &self.release.to_string())],
         )
     }

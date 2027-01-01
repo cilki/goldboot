@@ -93,6 +93,8 @@ struct OsArgs {
 ///
 /// Generates:
 /// - `impl OsTrait for StructName { ... }`
+/// - `impl UnixOs for StructName { ... }` if its `users` are `UnixUsers`, which
+///   takes `hostname` and `packages` too
 /// - `inventory::submit! { OsDescriptor { ... } }`
 #[allow(non_snake_case)]
 #[proc_macro_attribute]
@@ -210,8 +212,36 @@ pub fn Os(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     };
 
+    let unix_os_impl = if unix_users_fields.is_empty() {
+        quote! {}
+    } else {
+        let settings = ["timezone", "locale", "ntp"].map(|setting| {
+            let field = quote::format_ident!("{setting}");
+            if has_field(setting) {
+                quote! { #field: self.#field.clone() }
+            } else {
+                quote! { #field: Default::default() }
+            }
+        });
+        quote! {
+            impl crate::builder::os::UnixOs for #name {
+                fn system(&self) -> crate::builder::os::SystemOptions {
+                    crate::builder::os::SystemOptions {
+                        arch: crate::builder::os::OsTrait::os_arch(self),
+                        hostname: self.hostname.clone(),
+                        users: self.users.clone(),
+                        packages: self.packages.iter().flat_map(|p| p.0.clone()).collect(),
+                        #(#settings,)*
+                    }
+                }
+            }
+        }
+    };
+
     let expanded = quote! {
         #input
+
+        #unix_os_impl
 
         impl crate::builder::os::OsTrait for #name {
             fn os_name(&self) -> &'static str {

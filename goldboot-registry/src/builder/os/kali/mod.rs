@@ -21,7 +21,7 @@ use crate::builder::{
     preseed::{BootMenu, PreseedInstall},
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// Kali Linux is a rolling distribution for penetration testing, based on
 /// Debian and maintained by OffSec.
@@ -109,24 +109,18 @@ impl Kali {
         )
     }
 
-    fn install(&self) -> PreseedInstall<'_> {
+    fn install(&self) -> PreseedInstall {
         PreseedInstall {
             os: "kali",
-            arch: self.arch.0,
             menu: BootMenu::Grub,
             // What Kali has, which turns off predictable interface names
             kernel_args: "net.ifnames=0",
-            answers: MIRROR,
+            answers: MIRROR.to_string(),
             task: "standard",
             // Kali doesn't start the network services that packages install
             late_commands: &["in-target systemctl enable ssh"],
             final_commands: FINAL_COMMANDS,
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: self.packages.as_ref(),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            system: self.system(),
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::builder::{
     sources::http_get,
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// Oracle Linux is a distribution compatible with Red Hat Enterprise Linux,
 /// which Oracle gives away with its own kernel as well.
@@ -101,7 +101,7 @@ fn validate_options(os: &OracleLinux) -> std::result::Result<(), ValidationError
         return Err(ValidationError::new("kernel")
             .with_message("Oracle Linux for arm64 only comes with the Uek kernel".into()));
     }
-    validate_values(os.packages.as_ref(), &os.timezone, &os.locale)
+    validate_values(os)
 }
 
 /// Where Oracle lists the ISOs of every update, which it publishes no
@@ -168,35 +168,23 @@ impl OracleLinux {
         sources
     }
 
-    /// The packages of the configuration, and the kernel when it isn't the
-    /// one the installer picks.
-    fn packages(&self) -> Packages {
-        let mut packages = self.packages.clone().unwrap_or_default();
+    fn install(&self) -> KickstartInstall {
+        let mut system = self.system();
         if self.kernel == OracleLinuxKernel::Uek {
-            packages.0.insert(0, "kernel-uek".to_string());
+            // Not the kernel that the installer picks
+            system.packages.insert(0, "kernel-uek".to_string());
         }
-        packages
-    }
-
-    fn install<'a>(&'a self, sources: &'a str, packages: &'a Packages) -> KickstartInstall<'a> {
         KickstartInstall {
             os: "oracle linux",
-            arch: self.arch.0,
-            sources,
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: Some(packages),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            sources: self.sources(),
+            system,
         }
     }
 }
 
 impl BuildImage for OracleLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        self.install(&self.sources(), &self.packages())
-            .build(worker, &self.iso()?)
+        self.install().build(worker, &self.iso()?)
     }
 }
 
@@ -251,7 +239,7 @@ mod tests {
                 release,
                 ..Default::default()
             };
-            let kickstart = os.install(&os.sources(), &os.packages()).kickstart();
+            let kickstart = os.install().kickstart();
             for repository in repositories {
                 assert!(kickstart.contains(repository), "{kickstart}");
             }
@@ -266,7 +254,7 @@ mod tests {
                 packages: Some(Packages(vec!["htop".to_string()])),
                 ..Default::default()
             };
-            os.install(&os.sources(), &os.packages()).kickstart()
+            os.install().kickstart()
         };
         let uek = kickstart(OracleLinuxKernel::Uek);
         assert!(

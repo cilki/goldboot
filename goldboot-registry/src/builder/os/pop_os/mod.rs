@@ -20,7 +20,7 @@ use crate::{
     enter, input, key, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 use crate::builder::prompt::Prompt;
 
 /// Pop!\_OS is a Linux distribution developed by System76, based on Ubuntu.
@@ -164,10 +164,7 @@ impl BuildImage for PopOs {
         install_from_live_system(
             qemu,
             concat!(include_str!("../live.sh"), include_str!("install.sh")),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            Some((&self.locale, &self.timezone, &self.ntp)),
+            self.system(),
             &[
                 ("GB_USERNAME", &self.user.username),
                 ("GB_PASSWORD", &self.user.password),

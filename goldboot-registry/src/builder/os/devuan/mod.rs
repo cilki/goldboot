@@ -1,5 +1,4 @@
 use anyhow::Result;
-use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::Display;
@@ -22,7 +21,7 @@ use crate::builder::{
     preseed::{BootMenu, PreseedInstall},
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// Devuan is Debian without systemd, with a choice of other init systems.
 ///
@@ -108,13 +107,12 @@ d-i choose-init/select_init select {}",
         )
     }
 
-    fn install<'a>(&'a self, answers: &'a str) -> PreseedInstall<'a> {
+    fn install(&self) -> PreseedInstall {
         PreseedInstall {
             os: "devuan",
-            arch: ImageArch::Amd64,
             menu: BootMenu::Syslinux,
             kernel_args: "",
-            answers,
+            answers: self.answers(),
             task: "minimal",
             late_commands: match self.init {
                 // A package only has runit start its service when runit is
@@ -124,19 +122,14 @@ d-i choose-init/select_init select {}",
                 _ => &[],
             },
             final_commands: &[],
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: self.packages.as_ref(),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            system: self.system(),
         }
     }
 }
 
 impl BuildImage for Devuan {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        self.install(&self.answers()).build(worker, &self.iso()?)
+        self.install().build(worker, &self.iso()?)
     }
 }
 
@@ -180,7 +173,7 @@ mod tests {
                 init,
                 ..Default::default()
             };
-            let preseed = os.install(&os.answers()).preseed("key");
+            let preseed = os.install().preseed("key");
             assert!(preseed.contains(answer), "{preseed}");
         }
     }

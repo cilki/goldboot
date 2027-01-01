@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::Display;
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
 use crate::builder::{
     Builder,
@@ -22,7 +22,7 @@ use crate::builder::{
     },
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// AlmaLinux is a community distribution compatible with Red Hat Enterprise
 /// Linux, governed by the AlmaLinux OS Foundation.
@@ -36,7 +36,7 @@ use super::{BuildImage, BuildOutput};
 #[goldboot_macros::Os(architectures(Amd64, Arm64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
-#[validate(schema(function = "validate_kickstart_values"))]
+#[validate(schema(function = "validate_values::<Self>"))]
 pub struct AlmaLinux {
     /// Name of the image this element is built into. Elements that share a
     /// name become one multiboot image.
@@ -89,10 +89,6 @@ pub struct AlmaLinux {
     pub iso: Option<Iso>,
 }
 
-fn validate_kickstart_values(os: &AlmaLinux) -> std::result::Result<(), ValidationError> {
-    validate_values(os.packages.as_ref(), &os.timezone, &os.locale)
-}
-
 impl AlmaLinux {
     /// The install media: the configured ISO, or else the release's latest,
     /// which is looked up because mirrors only keep that one.
@@ -123,24 +119,18 @@ repo --name=goldboot-appstream --mirrorlist=https://mirrors.almalinux.org/mirror
         )
     }
 
-    fn install<'a>(&'a self, sources: &'a str) -> KickstartInstall<'a> {
+    fn install(&self) -> KickstartInstall {
         KickstartInstall {
             os: "almalinux",
-            arch: self.arch.0,
-            sources,
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: self.packages.as_ref(),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            sources: self.sources(),
+            system: self.system(),
         }
     }
 }
 
 impl BuildImage for AlmaLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        self.install(&self.sources()).build(worker, &self.iso()?)
+        self.install().build(worker, &self.iso()?)
     }
 }
 
@@ -168,7 +158,7 @@ mod tests {
                 release,
                 ..Default::default()
             };
-            let kickstart = os.install(&os.sources()).kickstart();
+            let kickstart = os.install().kickstart();
             for repository in repositories {
                 assert!(kickstart.contains(repository), "{kickstart}");
             }

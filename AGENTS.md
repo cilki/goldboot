@@ -137,7 +137,9 @@ a secret alone doesn't discard checkpoints.
    `builder/preseed.rs` the same way (see `kali`), and say which boot loader
    their install media has (`BootMenu`: Devuan's is Syslinux). Installers can
    leave a copy of their answers in the image, so check that no passwords are
-   in it.
+   in it. All of these take the options that Unix systems have in common
+   (hostname, users, packages, timezone, locale, ntp) as one `SystemOptions`,
+   which `#[Os]` makes of the fields with those names (`self.system()`).
    Put a `screenshot!()` right after the install completes, while the screen
    shows the installed system: it's the picture of the image the UI shows.
    Without one, `qemu.shutdown(...)` takes it just before shutdown, when the

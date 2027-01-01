@@ -18,7 +18,7 @@ use crate::{
     enter, key, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 use crate::builder::prompt::Prompt;
 
 /// Produces [Tiny Core Linux](http://www.tinycorelinux.net) images: a frugal
@@ -124,10 +124,7 @@ impl BuildImage for TinyCore {
         install_from_live_system(
             qemu,
             include_str!("install.sh"),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            None,
+            self.system(),
             &[("GB_GUI", gui)],
         )
     }

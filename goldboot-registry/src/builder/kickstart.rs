@@ -4,48 +4,34 @@
 use crate::{
     builder::{
         Builder,
-        options::{
-            hostname::Hostname, iso::Iso, locale::Locale, ntp::Ntp, packages::Packages,
-            timezone::Timezone, unix_users::UnixUsers,
-        },
-        os::BuildOutput,
+        options::iso::Iso,
+        os::{BuildOutput, SystemOptions, UnixOs},
         qemu::{OsCategory, QemuBuilder, serial_tty},
     },
     screenshot, wait_text_serial,
 };
 use anyhow::Result;
-use goldboot_image::ImageArch;
 use std::collections::HashMap;
 use validator::ValidationError;
 
 /// An unattended install with Anaconda.
-pub struct KickstartInstall<'a> {
+pub struct KickstartInstall {
     /// What the OS is called in the build's log
-    pub os: &'a str,
-    pub arch: ImageArch,
+    pub os: &'static str,
     /// The kickstart commands (`url`, `repo`) for where packages come from
-    pub sources: &'a str,
-    pub hostname: &'a Hostname,
-    pub users: &'a UnixUsers,
-    pub packages: Option<&'a Packages>,
-    pub timezone: &'a Timezone,
-    pub locale: &'a Locale,
-    pub ntp: &'a Ntp,
+    pub sources: String,
+    pub system: SystemOptions,
 }
 
 /// Check the options that end up on lines of the kickstart, where a line break
 /// would start another command.
-pub fn validate_values(
-    packages: Option<&Packages>,
-    timezone: &Timezone,
-    locale: &Locale,
-) -> std::result::Result<(), ValidationError> {
-    let packages = packages.into_iter().flat_map(|packages| &packages.0);
-    for value in packages.chain([
-        &timezone.0,
-        &locale.keyboard,
-        &locale.language,
-        &locale.encoding,
+pub fn validate_values<T: UnixOs>(os: &T) -> std::result::Result<(), ValidationError> {
+    let system = os.system();
+    for value in system.packages.iter().chain([
+        &system.timezone.0,
+        &system.locale.keyboard,
+        &system.locale.language,
+        &system.locale.encoding,
     ]) {
         if value.is_empty() || value.contains(char::is_whitespace) || value.starts_with(['%', '-'])
         {
@@ -57,7 +43,7 @@ pub fn validate_values(
     Ok(())
 }
 
-impl KickstartInstall<'_> {
+impl KickstartInstall {
     /// What the installer writes to the serial console once it's done, right
     /// before it powers off.
     fn install_done(&self) -> String {
@@ -67,8 +53,9 @@ impl KickstartInstall<'_> {
     /// The kickstart, which answers the installer's questions. The installer
     /// leaves a copy of it in the image, so it has no passwords in it.
     pub fn kickstart(&self) -> String {
-        let tty = serial_tty(self.arch);
-        let users: String = self
+        let system = &self.system;
+        let tty = serial_tty(system.arch);
+        let users: String = system
             .users
             .others()
             .map(|user| {
@@ -76,13 +63,12 @@ impl KickstartInstall<'_> {
                 format!("user --name={}{wheel}\n", user.username)
             })
             .collect();
-        let packages: String = self
+        let packages: String = system
             .packages
             .iter()
-            .flat_map(|packages| &packages.0)
             .map(|package| format!("{package}\n"))
             .collect();
-        let ntp = if self.ntp.0 {
+        let ntp = if system.ntp.0 {
             ""
         } else {
             "timesource --ntp-disable\n"
@@ -140,11 +126,11 @@ echo '{install_done}' >{tty}
 %end
 "#,
             sources = self.sources,
-            language = self.locale.language,
-            encoding = self.locale.encoding,
-            keyboard = self.locale.keyboard,
-            timezone = self.timezone.0,
-            hostname = self.hostname.0,
+            language = system.locale.language,
+            encoding = system.locale.encoding,
+            keyboard = system.locale.keyboard,
+            timezone = system.timezone.0,
+            hostname = system.hostname.0,
             install_done = self.install_done(),
         )
     }
@@ -160,7 +146,7 @@ echo '{install_done}' >{tty}
                     ("ks.cfg".to_string(), self.kickstart().into_bytes()),
                     (
                         "passwd".to_string(),
-                        self.users.chpasswd_lines().into_bytes(),
+                        self.system.users.chpasswd_lines().into_bytes(),
                     ),
                 ]),
             )?

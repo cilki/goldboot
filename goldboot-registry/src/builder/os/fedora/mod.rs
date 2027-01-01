@@ -3,7 +3,7 @@ use goldboot_image::ImageArch;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use strum::Display;
-use validator::{Validate, ValidationError};
+use validator::Validate;
 
 use crate::builder::{
     Builder,
@@ -23,7 +23,7 @@ use crate::builder::{
     },
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// Fedora Linux is a distribution developed by the Fedora Project and
 /// sponsored by Red Hat, with new releases about every six months.
@@ -33,7 +33,7 @@ use super::{BuildImage, BuildOutput};
 #[goldboot_macros::Os(architectures(Amd64, Arm64))]
 #[derive(Clone, Serialize, Deserialize, Validate, Debug, SmartDefault, goldboot_macros::Prompt)]
 #[serde(default)]
-#[validate(schema(function = "validate_kickstart_values"))]
+#[validate(schema(function = "validate_values::<Self>"))]
 pub struct Fedora {
     /// Name of the image this element is built into. Elements that share a
     /// name become one multiboot image.
@@ -94,10 +94,6 @@ url --metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releaseve
 repo --name=goldboot-updates --metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch
 ";
 
-fn validate_kickstart_values(os: &Fedora) -> std::result::Result<(), ValidationError> {
-    validate_values(os.packages.as_ref(), &os.timezone, &os.locale)
-}
-
 impl Fedora {
     /// The install media: the configured ISO, or else the release's.
     fn iso(&self) -> Result<Iso> {
@@ -131,17 +127,11 @@ impl Fedora {
         )
     }
 
-    fn install(&self) -> KickstartInstall<'_> {
+    fn install(&self) -> KickstartInstall {
         KickstartInstall {
             os: "fedora",
-            arch: self.arch.0,
-            sources: SOURCES,
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: self.packages.as_ref(),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            sources: SOURCES.to_string(),
+            system: self.system(),
         }
     }
 }

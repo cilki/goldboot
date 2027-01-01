@@ -13,7 +13,7 @@ use crate::builder::{
     qemu::{OsCategory, QemuBuilder},
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 
 fn default_iso() -> Iso {
     Iso::with_sha256(
@@ -95,10 +95,7 @@ impl BuildImage for SteamOs {
         install_from_live_system(
             qemu,
             include_str!("install.sh"),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            None,
+            self.system(),
             &[("GB_AUR", &aur), ("GB_AUR_SCRIPT", Aur::INSTALL_SCRIPT)],
         )
     }

@@ -24,7 +24,7 @@ use crate::{
     enter, wait, wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 
 /// Void Linux is an independent rolling distribution with the runit init
 /// system and the XBPS package manager.
@@ -114,10 +114,7 @@ impl BuildImage for VoidLinux {
         install_from_live_system(
             qemu,
             concat!(include_str!("../live.sh"), include_str!("install.sh")),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            Some((&self.locale, &self.timezone, &self.ntp)),
+            self.system(),
             &[("GB_LIBC", &self.libc.to_string())],
         )
     }

@@ -51,6 +51,24 @@ pub trait BuildImage {
     fn build(&self, builder: &Builder) -> Result<BuildOutput>;
 }
 
+/// The options that Unix systems have in common. Those that an OS doesn't have
+/// are at their defaults.
+pub struct SystemOptions {
+    pub arch: ImageArch,
+    pub hostname: Hostname,
+    pub users: UnixUsers,
+    pub packages: Vec<String>,
+    pub timezone: Timezone,
+    pub locale: Locale,
+    pub ntp: Ntp,
+}
+
+/// An OS with the options that Unix systems have in common. `#[Os]` implements
+/// it.
+pub trait UnixOs {
+    fn system(&self) -> SystemOptions;
+}
+
 /// Finish the build of an OS whose `install.sh` installs it from the live
 /// system: start the agent from the root shell on the screen, run the script,
 /// and shut down. Besides `env`, the script is given:
@@ -60,43 +78,33 @@ pub trait BuildImage {
 /// - `GB_PASSWORDS`: root's and their passwords, as
 ///   [`UnixUsers::chpasswd_lines`] without the last line break
 /// - `GB_PACKAGES`: the packages to install, space separated
-/// - `GB_KEYBOARD`, `GB_LANG`, `GB_TIMEZONE` and `GB_NTP`, for an OS that has
-///   the `settings`
+/// - `GB_KEYBOARD`, `GB_LANG`, `GB_TIMEZONE` and `GB_NTP`
 ///
 /// `live.sh` has steps that the scripts for Linux distributions share.
 fn install_from_live_system(
     mut qemu: QemuProcess,
     script: &str,
-    hostname: &Hostname,
-    users: &UnixUsers,
-    packages: &[String],
-    settings: Option<(&Locale, &Timezone, &Ntp)>,
+    system: SystemOptions,
     env: &[(&str, &str)],
 ) -> Result<BuildOutput> {
     qemu.start_agent()?;
     let mut agent = qemu.agent()?;
 
-    let user_lines = users.script_lines();
-    let passwords = users.chpasswd_lines();
-    let packages = packages.join(" ");
-    let settings = settings.map(|(locale, timezone, ntp)| {
-        [
-            ("GB_KEYBOARD", locale.keyboard.clone()),
-            (
-                "GB_LANG",
-                format!("{}.{}", locale.language, locale.encoding),
-            ),
-            ("GB_TIMEZONE", timezone.0.clone()),
-            ("GB_NTP", ntp.0.to_string()),
-        ]
-    });
+    let users = system.users.script_lines();
+    let passwords = system.users.chpasswd_lines();
+    let packages = system.packages.join(" ");
+    let lang = format!("{}.{}", system.locale.language, system.locale.encoding);
+    let ntp = system.ntp.0.to_string();
     let mut vars = vec![
-        ("GB_HOSTNAME", hostname.0.as_str()),
-        ("GB_USERS", &user_lines),
+        ("GB_HOSTNAME", system.hostname.0.as_str()),
+        ("GB_USERS", &users),
         ("GB_PASSWORDS", passwords.trim_end_matches('\n')),
         ("GB_PACKAGES", &packages),
+        ("GB_KEYBOARD", &system.locale.keyboard),
+        ("GB_LANG", &lang),
+        ("GB_TIMEZONE", &system.timezone.0),
+        ("GB_NTP", &ntp),
     ];
-    vars.extend(settings.iter().flatten().map(|(k, v)| (*k, v.as_str())));
     vars.extend_from_slice(env);
     agent
         .upload_run(script.as_bytes(), vars)

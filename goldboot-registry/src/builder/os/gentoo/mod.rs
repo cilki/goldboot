@@ -25,7 +25,7 @@ use crate::{
     wait_text_ocr,
 };
 
-use super::{BuildImage, BuildOutput, install_from_live_system};
+use super::{BuildImage, BuildOutput, UnixOs, install_from_live_system};
 
 /// Gentoo is a rolling distribution whose packages are built from source with
 /// Portage. The image is installed from Gentoo's own builds of them: a stage 3
@@ -143,10 +143,7 @@ impl BuildImage for Gentoo {
         install_from_live_system(
             qemu,
             concat!(include_str!("../live.sh"), include_str!("install.sh")),
-            &self.hostname,
-            &self.users,
-            self.packages.as_ref().map_or(&[], |p| &p.0),
-            Some((&self.locale, &self.timezone, &self.ntp)),
+            self.system(),
             &[("GB_INIT", &self.init.to_string())],
         )
     }

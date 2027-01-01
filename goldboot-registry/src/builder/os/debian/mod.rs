@@ -23,7 +23,7 @@ use crate::builder::{
     preseed::{BootMenu, PreseedInstall},
 };
 
-use super::{BuildImage, BuildOutput};
+use super::{BuildImage, BuildOutput, UnixOs};
 
 /// Debian is a Linux distribution composed of free and open-source software and
 /// optionally non-free firmware or software developed by the community-supported
@@ -107,22 +107,16 @@ impl Debian {
         }
     }
 
-    fn install(&self) -> PreseedInstall<'_> {
+    fn install(&self) -> PreseedInstall {
         PreseedInstall {
             os: "debian",
-            arch: self.arch.0,
             menu: BootMenu::Grub,
             kernel_args: "",
-            answers: MIRROR,
+            answers: MIRROR.to_string(),
             task: "minimal",
             late_commands: &[],
             final_commands: &[],
-            hostname: &self.hostname,
-            users: &self.users,
-            packages: self.packages.as_ref(),
-            timezone: &self.timezone,
-            locale: &self.locale,
-            ntp: &self.ntp,
+            system: self.system(),
         }
     }
 }

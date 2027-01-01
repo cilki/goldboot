@@ -5,11 +5,8 @@ use crate::{
     builder::{
         Builder,
         http::HttpServer,
-        options::{
-            hostname::Hostname, iso::Iso, locale::Locale, ntp::Ntp, packages::Packages,
-            timezone::Timezone, unix_users::UnixUsers,
-        },
-        os::BuildOutput,
+        options::iso::Iso,
+        os::{BuildOutput, SystemOptions},
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
         vnc::VncCmd,
     },
@@ -29,33 +26,27 @@ pub enum BootMenu {
 }
 
 /// An unattended install with the Debian installer.
-pub struct PreseedInstall<'a> {
+pub struct PreseedInstall {
     /// What the OS is called in the build's log
-    pub os: &'a str,
-    pub arch: ImageArch,
+    pub os: &'static str,
     pub menu: BootMenu,
     /// Arguments for the installer's kernel, besides those every install needs
-    pub kernel_args: &'a str,
+    pub kernel_args: &'static str,
     /// The answers that are the distribution's own: where its packages come
     /// from (`mirror/...`), and to the questions only its installer asks
-    pub answers: &'a str,
+    pub answers: String,
     /// The tasksel task to install
-    pub task: &'a str,
+    pub task: &'static str,
     /// Run by the installer once the system is installed, where `in-target`
     /// runs a command in that system
-    pub late_commands: &'a [&'a str],
+    pub late_commands: &'static [&'static str],
     /// Run in the installed system at the very end, when the build can't log
     /// in again anymore
-    pub final_commands: &'a [&'a str],
-    pub hostname: &'a Hostname,
-    pub users: &'a UnixUsers,
-    pub packages: Option<&'a Packages>,
-    pub timezone: &'a Timezone,
-    pub locale: &'a Locale,
-    pub ntp: &'a Ntp,
+    pub final_commands: &'static [&'static str],
+    pub system: SystemOptions,
 }
 
-impl PreseedInstall<'_> {
+impl PreseedInstall {
     /// What the installer writes to the serial console once it's done, right
     /// before it reboots into the installed system.
     fn install_done(&self) -> String {
@@ -68,10 +59,10 @@ impl PreseedInstall<'_> {
     pub fn preseed(&self, public_key: &str) -> String {
         let mut packages = vec!["openssh-server"];
         // The installer leaves it out when root has a password
-        if self.users.others().any(|user| user.sudo) {
+        if self.system.users.others().any(|user| user.sudo) {
             packages.push("sudo");
         }
-        packages.extend(self.packages.iter().flat_map(|p| &p.0).map(String::as_str));
+        packages.extend(self.system.packages.iter().map(String::as_str));
 
         format!(
             r#"#_preseed_V1
@@ -142,15 +133,15 @@ d-i grub-installer/force-efi-extra-removable boolean true
 d-i finish-install/reboot_in_progress note
 d-i preseed/late_command string {late_command}
 "#,
-            tty = serial_tty(self.arch),
+            tty = serial_tty(self.system.arch),
             answers = self.answers,
             task = self.task,
-            language = self.locale.language,
-            encoding = self.locale.encoding,
-            keyboard = self.locale.keyboard,
-            hostname = self.hostname.0,
-            timezone = self.timezone.0,
-            ntp = self.ntp.0,
+            language = self.system.locale.language,
+            encoding = self.system.locale.encoding,
+            keyboard = self.system.locale.keyboard,
+            hostname = self.system.hostname.0,
+            timezone = self.system.timezone.0,
+            ntp = self.system.ntp.0,
             extra_packages = packages.join(" "),
             late_command = self.late_command(public_key),
         )
@@ -164,7 +155,7 @@ d-i preseed/late_command string {late_command}
             "chmod 600 /target/root/.ssh/authorized_keys".to_string(),
         ];
 
-        for user in self.users.others() {
+        for user in self.system.users.others() {
             cmds.push(format!(
                 "in-target useradd -m -s /bin/bash {}",
                 user.username
@@ -182,7 +173,7 @@ d-i preseed/late_command string {late_command}
         cmds.push(format!(
             "echo 'goldboot: {}' installed > {}",
             self.os,
-            serial_tty(self.arch)
+            serial_tty(self.system.arch)
         ));
         cmds.join("; ")
     }
@@ -194,7 +185,7 @@ d-i preseed/late_command string {late_command}
         match self.menu {
             BootMenu::Grub => {
                 // Where the installer is on the ISO
-                let installer = match self.arch {
+                let installer = match self.system.arch {
                     ImageArch::Arm64 => "install.a64",
                     _ => "install.amd",
                 };
@@ -252,7 +243,7 @@ d-i preseed/late_command string {late_command}
             "auto=true priority=critical url=http://{}:{}/preseed.cfg netcfg/hostname={} domain= {} --- quiet",
             HttpServer::ADDRESS,
             http.port,
-            self.hostname.0,
+            self.system.hostname.0,
             self.kernel_args
         );
         let mut steps = self.menu_steps(&args);
@@ -265,7 +256,7 @@ d-i preseed/late_command string {late_command}
         // The installed system's console, before anything blanks it
         qemu.vnc.run(vec![screenshot!()])?;
 
-        self.users.set_passwords(&mut ssh)?;
+        self.system.users.set_passwords(&mut ssh)?;
 
         // The build's key must not stay authorized in the image
         ssh.run("rm -f /root/.ssh/authorized_keys")?;
@@ -280,6 +271,10 @@ d-i preseed/late_command string {late_command}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::{
+        options::arch::Arch,
+        os::{UnixOs, debian::Debian},
+    };
 
     #[test]
     fn install_is_followed_on_the_serial_console() {
@@ -289,19 +284,17 @@ mod tests {
         ] {
             let install = PreseedInstall {
                 os: "debian",
-                arch,
                 menu: BootMenu::Grub,
                 kernel_args: "",
-                answers: "",
+                answers: String::new(),
                 task: "minimal",
                 late_commands: &[],
                 final_commands: &[],
-                hostname: &Hostname::default(),
-                users: &UnixUsers::with_root("root"),
-                packages: None,
-                timezone: &Timezone::default(),
-                locale: &Locale::default(),
-                ntp: &Ntp::default(),
+                system: Debian {
+                    arch: Arch(arch),
+                    ..Default::default()
+                }
+                .system(),
             };
             let preseed = install.preseed("key");
             assert!(
