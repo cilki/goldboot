@@ -45,10 +45,12 @@ edit '^  prompt_reboot .*' '  :'
 
 "$INSTALLER" all
 
-# Installs the packages it's given, from inside the installed system, and those
-# in /run/goldboot-aur from the AUR
+# Installs packages from inside the installed system, and those in
+# /run/goldboot-aur from the AUR. Takes the home partition and the packages.
 PACMAN_INSTALL=$(
 	cat <<-'EOF'
+		home=$1
+		shift
 		# Only for the install, because it has a private key that every
 		# machine the image is deployed to would share
 		keyring=/tmp/goldboot-gnupg
@@ -58,7 +60,7 @@ PACMAN_INSTALL=$(
 		steamos-readonly disable
 		mount --bind /run/goldboot-resolv.conf /etc/resolv.conf
 		# /var is too small for the downloads
-		mount /dev/disk/by-partlabel/home /home
+		mount "$home" /home
 		mkdir -p "$cache"
 
 		# At boot, SteamOS covers /opt, /var/log and others with directories
@@ -95,6 +97,11 @@ PACMAN_INSTALL=$(
 			if [ ! -e "$cache/aur" ]; then
 				root=$cache/aur-root
 				mkdir -p "$root$db" "$root"/{dev,proc,sys,run,etc}
+				# pacman looks for the file system that / is on, which has to
+				# be mounted there. If it weren't private, what's mounted in it
+				# would be in the directory below it too, and stay there.
+				mount --bind "$root" "$root"
+				mount --make-private "$root"
 				mount -t proc proc "$root/proc"
 				mount --rbind /sys "$root/sys"
 				mount --rbind /dev "$root/dev"
@@ -116,9 +123,9 @@ PACMAN_INSTALL=$(
 				GB_AUR_OUT=/built chroot "$root" /bin/bash /build.sh \
 					$(cat /run/goldboot-aur/packages)
 				gpgconf --homedir "$root$gpgdir" --kill all
-				umount -R "$root/dev" "$root/sys" "$root/proc"
+				umount -R "$root"
 				mv "$root/built" "$cache/aur"
-				rm -rf "$root"
+				rm -rf --one-file-system "$root"
 			fi
 			pacman -U --needed --noconfirm --noprogressbar \
 				--gpgdir "$keyring" --cachedir "$cache" "${overwrite[@]}" -- "$cache"/aur/*
@@ -161,7 +168,7 @@ for partset in A B; do
 
 	if [ -n "$GB_PACKAGES$GB_AUR" ]; then
 		# shellcheck disable=SC2086
-		in_target bash -euxo pipefail -c "$PACMAN_INSTALL" -- $GB_PACKAGES
+		in_target bash -euxo pipefail -c "$PACMAN_INSTALL" -- "${DISK}8" $GB_PACKAGES
 	fi
 done
 
@@ -179,5 +186,7 @@ while IFS=: read -r name _; do
 	chmod 700 "/tmp/goldboot-home/$name"
 	uid=$((uid + 1))
 done <<<"$GB_USERS"
+# Leave what was deleted out of the image
+fstrim /tmp/goldboot-home
 umount /tmp/goldboot-home
 sync

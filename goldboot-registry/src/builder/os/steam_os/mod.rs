@@ -4,16 +4,13 @@ use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use validator::Validate;
 
-use crate::{
-    builder::{
-        Builder,
-        options::{
-            aur::Aur, hostname::Hostname, image_name::ImageName, iso::Iso,
-            minimum_size::MinimumSize, pacman::Pacman, unix_users::UnixUsers,
-        },
-        qemu::{OsCategory, QemuBuilder},
+use crate::builder::{
+    Builder,
+    options::{
+        aur::Aur, hostname::Hostname, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
+        pacman::Pacman, unix_users::UnixUsers,
     },
-    enter, key, wait, wait_text_ocr,
+    qemu::{OsCategory, QemuBuilder},
 };
 
 use super::{BuildImage, BuildOutput, install_from_live_system};
@@ -86,23 +83,14 @@ pub struct SteamOs {
 
 impl BuildImage for SteamOs {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
+        // The desktop needs a GPU with Vulkan, and nothing on the screen tells
+        // when the recovery system has started
+        let qemu = QemuBuilder::new(worker, OsCategory::Linux)
             .with_disk_image(&self.iso)?
             .prepare_agent()?
+            .agent_replaces("sddm.service")
             .start()?;
 
-        #[rustfmt::skip]
-        qemu.vnc.run(vec![
-            wait!(90),
-            // The kernel only puts text consoles on tty4 to tty6
-            key!("ctrl+alt+f4"),
-            wait_text_ocr!("login:"),
-            // Neither the login nor sudo asks for deck's empty password
-            enter!("deck"),
-            wait!(5),
-            enter!("sudo -i"),
-            wait!(5),
-        ])?;
         let aur = self.aur.as_ref().map_or(String::new(), |p| p.0.join(" "));
         install_from_live_system(
             qemu,

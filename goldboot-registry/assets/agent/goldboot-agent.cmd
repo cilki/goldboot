@@ -1,6 +1,6 @@
 @echo off
 rem Starts goldboot-agent at the first logon of a Windows build. The port and
-rem the ready marker must match AGENT_PORT and WINDOWS_AGENT_READY in
+rem the ready marker must match AGENT_PORT and AGENT_READY in
 rem goldboot-registry/src/builder/qemu.rs.
 set arch=%PROCESSOR_ARCHITECTURE%
 if defined PROCESSOR_ARCHITEW6432 set arch=%PROCESSOR_ARCHITEW6432%

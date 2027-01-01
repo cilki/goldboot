@@ -355,10 +355,7 @@ mod tests {
         assert!(start.contains("\r\n"));
         assert!(start.contains(&format!("localport={}", super::super::qemu::AGENT_PORT)));
         assert!(start.contains(&format!(" {}\r\n", super::super::qemu::AGENT_PORT)));
-        assert!(start.contains(&format!(
-            "{}> COM1",
-            super::super::qemu::WINDOWS_AGENT_READY
-        )));
+        assert!(start.contains(&format!("{}> COM1", super::super::qemu::AGENT_READY)));
 
         for binary in AGENT_BINARIES {
             fs.root_dir().open_file(binary)?;

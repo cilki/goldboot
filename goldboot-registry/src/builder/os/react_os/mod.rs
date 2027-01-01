@@ -20,7 +20,7 @@ use crate::{
             vm::{Cpus, Memory},
             windows_users::WindowsUsers,
         },
-        qemu::{GuestConnection, OsCategory, QemuBuilder, QemuProcess, WINDOWS_AGENT_READY},
+        qemu::{AGENT_READY, GuestConnection, OsCategory, QemuBuilder, QemuProcess},
     },
     enter, key, screenshot, wait_text_ocr, wait_text_serial,
 };
@@ -471,7 +471,7 @@ impl BuildImage for ReactOs {
         #[rustfmt::skip]
         qemu.vnc.run(vec![
             enter!(r"A:\goldboot-agent.cmd"),
-            wait_text_serial!(WINDOWS_AGENT_READY),
+            wait_text_serial!(AGENT_READY),
         ])?;
         let mut agent = qemu.agent()?;
 
@@ -509,7 +509,7 @@ impl BuildImage for ReactOs {
 
         // The second stage runs from the disk without asking anything,
         // restarts, and logs on to the installed system
-        qemu.vnc.run(vec![wait_text_serial!(WINDOWS_AGENT_READY)])?;
+        qemu.vnc.run(vec![wait_text_serial!(AGENT_READY)])?;
         let mut agent = qemu.agent()?;
         self.create_users(&mut agent)?;
 

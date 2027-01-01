@@ -26,7 +26,7 @@ use crate::{
         },
         os::BuildOutput,
         qemu::{
-            AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, WINDOWS_AGENT_READY,
+            AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, AGENT_READY,
             WINDOWS_START_AGENT,
         },
         unattend::*,
@@ -539,7 +539,7 @@ impl WindowsInstall<'_> {
             for _ in 0..10 {
                 install.push(key!("enter"));
             }
-            install.push(wait_text_serial!(WINDOWS_AGENT_READY));
+            install.push(wait_text_serial!(AGENT_READY));
             // Setup prints nothing to the serial console until the first
             // logon, which can take well over the default idle limit
             qemu.vnc.serial_idle_timeout = None;

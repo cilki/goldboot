@@ -11,6 +11,7 @@ use crate::{
     cpu::{self, CpuSampler},
     enter,
     isos::IsoLibrary,
+    wait_text_serial,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use goldboot::registry::protocol::IsoRef;
@@ -209,9 +210,10 @@ pub fn select_accel(arch: ImageArch, no_accel: bool) -> Accel {
 /// attached by [`QemuBuilder::prepare_agent`], whatever letter the drive got.
 pub const WINDOWS_START_AGENT: &str = r"cmd /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %d:\goldboot-agent.cmd call %d:\goldboot-agent.cmd";
 
-/// What a Windows guest writes to the serial console once goldboot-agent is
-/// up. `goldboot-agent.cmd` on the agent's drive writes it.
-pub const WINDOWS_AGENT_READY: &str = "goldboot: agent ready";
+/// What a guest that starts goldboot-agent without a shell writes to the serial
+/// console once it's up. On Windows, `goldboot-agent.cmd` on the agent's drive
+/// writes it, elsewhere [`agent_drop_in`].
+pub const AGENT_READY: &str = "goldboot: agent ready";
 
 /// Port goldboot-agent listens on inside the guest. It's fixed so a VM
 /// resumed from a checkpoint is still reachable; only the host side of the
@@ -432,6 +434,7 @@ pub struct QemuProcess {
     pub qmp_socket: PathBuf,
     /// What QEMU wrote
     log: PathBuf,
+    agent_starts_itself: bool,
     cpu_logger_stop: Arc<AtomicBool>,
 }
 
@@ -554,22 +557,36 @@ pub fn human_monitor_command(qmp_socket: &Path, command: &str) -> Result<String>
     Ok(line)
 }
 
-/// Shell command that mounts the agent's drive at `/tmp/goldboot` on a Linux
+/// `sh` script that mounts the agent's drive at `/tmp/goldboot` on a Linux
 /// or FreeBSD guest. The drive's name depends on its bus (on Linux `vd*` on
 /// virtio, `sd*` on USB and IDE, `hd*` on IDE with old kernels) and on the
 /// other drives, so this tries each disk and keeps the one with the given
-/// binary. It runs in `sh` whatever the guest's shell is: some (zsh on the
-/// Arch ISO) fail the whole command on a pattern that matches no disk.
+/// binary. It has no quotes, so it can go in some.
 fn mount_agent_drive(os: OsCategory, binary: &str) -> String {
     let (disks, filesystem) = match os {
         OsCategory::FreeBsd => ("/dev/vtbd? /dev/da? /dev/ada?", "msdosfs"),
         _ => ("/dev/vd? /dev/sd? /dev/hd?", "vfat"),
     };
     format!(
-        "sh -c 'for d in {disks}; do \
+        "for d in {disks}; do \
          mount -t {filesystem} -o ro $d /tmp/goldboot 2>/dev/null && [ -e /tmp/goldboot/{binary} ] && break; \
-         umount /tmp/goldboot 2>/dev/null; done'"
+         umount /tmp/goldboot 2>/dev/null; done"
     )
+}
+
+/// Drop-in that has a systemd service of a Linux guest run goldboot-agent
+/// instead of what it's for, and say so on the serial console.
+fn agent_drop_in(arch: ImageArch) -> String {
+    let binary = crate::builder::agent::binary_name(OsCategory::Linux, arch);
+    let mount = mount_agent_drive(OsCategory::Linux, &binary);
+    let tty = serial_tty(arch);
+    let script = format!(
+        "mkdir -p /tmp/goldboot; {mount}; echo '{AGENT_READY}' >{tty}; \
+         exec /tmp/goldboot/{binary} {AGENT_PORT}"
+    );
+    // systemd expands variables too
+    let script = script.replace('$', "$$");
+    format!("[Service]\nExecStart=\nExecStart=/bin/sh -c \"{script}\"\n")
 }
 
 /// Copy a raw disk image into a new qcow2 one, replacing any that's there.
@@ -603,14 +620,25 @@ pub fn load_checkpoint(qmp_socket: &Path, name: &str) -> Result<()> {
 impl QemuProcess {
     /// Start goldboot-agent from a root shell on a Linux or FreeBSD guest's screen,
     /// from the drive attached by [`QemuBuilder::prepare_agent`]. It keeps
-    /// running in the foreground.
+    /// running in the foreground. A guest that starts it by itself
+    /// ([`QemuBuilder::agent_replaces`]) is only waited for.
     pub fn start_agent(&mut self) -> Result<()> {
+        if self.agent_starts_itself {
+            // The guest may have nothing else to say there while it boots
+            let idle_timeout = self.vnc.serial_idle_timeout.take();
+            self.vnc.run(vec![wait_text_serial!(AGENT_READY)])?;
+            self.vnc.serial_idle_timeout = idle_timeout;
+            return Ok(());
+        }
+
         let binary = crate::builder::agent::binary_name(self.os_category, self.arch);
 
         #[rustfmt::skip]
         self.vnc.run(vec![
             enter!("mkdir -p /tmp/goldboot"),
-            enter!(mount_agent_drive(self.os_category, &binary)),
+            // In `sh` whatever the guest's shell is: some (zsh on the Arch
+            // ISO) fail the whole command on a pattern that matches no disk
+            enter!(format!("sh -c '{}'", mount_agent_drive(self.os_category, &binary))),
             enter!(format!("/tmp/goldboot/{binary} {AGENT_PORT}")),
         ])?;
 
@@ -1026,6 +1054,7 @@ pub struct QemuBuilder {
     os_category: OsCategory,
     qmp_socket: PathBuf,
     serial_socket: PathBuf,
+    agent_starts_itself: bool,
 }
 
 impl QemuBuilder {
@@ -1077,6 +1106,7 @@ impl QemuBuilder {
             vnc_port: worker.vnc_port.get(),
             qmp_socket,
             serial_socket,
+            agent_starts_itself: false,
         }
     }
 
@@ -1277,9 +1307,10 @@ impl QemuBuilder {
     /// the given bus, and forward the host's port to the agent. Fails when
     /// the registry was built without the agent for this VM.
     ///
-    /// On Linux, [`QemuProcess::start_agent`] starts the agent from a shell.
+    /// On Linux, [`QemuProcess::start_agent`] starts the agent from a shell,
+    /// unless the live system does ([`Self::agent_replaces`]).
     /// On Windows and ReactOS, the drive's `goldboot-agent.cmd` opens the firewall,
-    /// starts the agent, and writes [`WINDOWS_AGENT_READY`] to the serial
+    /// starts the agent, and writes [`AGENT_READY`] to the serial
     /// console; run it with [`WINDOWS_START_AGENT`] (e.g. as a
     /// `FirstLogonCommands` entry).
     pub fn prepare_agent_on(mut self, bus: DriveBus) -> Result<Self> {
@@ -1325,6 +1356,20 @@ impl QemuBuilder {
             self.ssh_port
         )];
         Ok(self)
+    }
+
+    /// Have a Linux live system start goldboot-agent as it boots, in place of
+    /// one of its services (e.g. the one of a desktop that isn't needed). This
+    /// takes no typing and no waiting for a login, but a systemd of version
+    /// 256 or newer, which reads the drop-in from the VM's SMBIOS strings.
+    pub fn agent_replaces(mut self, service: &str) -> Self {
+        self.args.smbios = Some(format!(
+            "type=11,value=io.systemd.credential:systemd.unit-dropin.{service}={}",
+            // A comma ends the value
+            agent_drop_in(self.arch).replace(',', ",,")
+        ));
+        self.agent_starts_itself = true;
+        self
     }
 
     /// Enable TPM emulation.
@@ -1486,6 +1531,7 @@ impl QemuBuilder {
             os_category: self.os_category,
             qmp_socket: self.qmp_socket,
             log,
+            agent_starts_itself: self.agent_starts_itself,
             cpu_logger_stop,
         })
     }
@@ -1814,6 +1860,34 @@ mod tests {
                 .status()?;
             assert!(status.success());
         }
+        Ok(())
+    }
+
+    /// The command systemd makes of the drop-in, by its rules for quotes and
+    /// variables, has to be one that `sh` takes.
+    #[test]
+    fn agent_drop_in_runs_the_agent() -> Result<()> {
+        let drop_in = agent_drop_in(ImageArch::Amd64);
+        let lines: Vec<&str> = drop_in.lines().collect();
+        // The empty one takes away the service's own command
+        assert_eq!(lines[..2], ["[Service]", "ExecStart="]);
+        assert_eq!(lines.len(), 3);
+
+        let script = lines[2]
+            .strip_prefix("ExecStart=/bin/sh -c \"")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .context("not a quoted script")?;
+        assert!(!script.contains(['"', '\\', '%']), "{script}");
+        assert!(!script.replace("$$", "").contains('$'), "{script}");
+
+        let script = script.replace("$$", "$");
+        assert!(script.contains("mount -t vfat -o ro $d /tmp/goldboot"));
+        assert!(script.contains(&format!("echo '{AGENT_READY}' >/dev/ttyS0")));
+        assert!(script.ends_with(&format!(
+            "exec /tmp/goldboot/agent-linux-amd64 {AGENT_PORT}"
+        )));
+        let status = Command::new("sh").args(["-n", "-c", &script]).status()?;
+        assert!(status.success());
         Ok(())
     }
 

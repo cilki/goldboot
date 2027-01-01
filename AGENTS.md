@@ -121,6 +121,9 @@ a secret alone doesn't discard checkpoints.
    `exec(...)` only returns the exit code. An OS installed by an `install.sh`
    run in its live system (e.g. `tiny_core`) ends its `build()` with
    `install_from_live_system(...)`, called once a root shell is on the screen.
+   A live system with systemd 256 or newer can start the agent itself in place
+   of one of its services (`QemuBuilder::agent_replaces`, see `steam_os`), which
+   needs neither a login nor OCR.
    Scripts that install a Linux distribution into a chroot start with
    `os/live.sh`, which has the steps they share (see `void_linux`).
    A live system that runs systemd gives its services mount namespaces of
@@ -234,7 +237,7 @@ and an NVMe disk, and files reach the guest on USB drives
 (`QemuBuilder::usb_files`), where Setup also looks for `Autounattend.xml`.
 `prepare_agent()` attaches the agent's drive (with `goldboot-agent.cmd`) over
 USB; run `WINDOWS_START_AGENT` at the first logon (see `builder/windows`) and
-wait for `WINDOWS_AGENT_READY` on the serial console before connecting.
+wait for `AGENT_READY` on the serial console before connecting.
 Commands sent through the agent run in `cmd.exe` from a temporary batch file,
 so batch rules apply (they can contain double quotes; `%` is doubled). The
 unattend types live in
@@ -406,7 +409,5 @@ by convention they're `<os>:<release>[-<variant>]-<arch>`, e.g.
 - `open_suse` installs openSUSE's signed boot loader (shim), but its images
   have only been started with Secure Boot off. Start one on firmware that has
   Microsoft's keys enrolled.
-- `aur` (`options::aur`) hasn't been through a real build yet; its script was
-  tried in an Arch Linux ARM chroot. For `steam_os`, check that a system can be
-  installed from SteamOS' repositories to build in, and that what's built fits
-  in both copies of the system.
+- `aur` (`options::aur`) has only been through a real build of `steam_os`. For
+  `arch_linux`, its script was tried in an Arch Linux ARM chroot.
