@@ -159,14 +159,23 @@ fn reorganize_partition(
     check(old_disk, &range, &["-p"], true)?;
 
     let new = ext4::open(new_disk, range.clone(), false)?;
-    let old = ext4::open(old_disk, range.clone(), true)?;
-    if !ext4::same_options(&new, &old) {
+    // Only to be read at first: one that can't be edited doesn't open otherwise
+    if !ext4::same_options(&new, &ext4::open(old_disk, range.clone(), false)?) {
         info!(
             partition = partition.index,
             "Leaving a filesystem as it is, because it was made with other options than before"
         );
         return Ok(false);
     }
+    if let Some(features) = ext4::uneditable_features(&new) {
+        info!(
+            partition = partition.index,
+            %features,
+            "Leaving a filesystem as it is, because one with these features can't be edited"
+        );
+        return Ok(false);
+    }
+    let old = ext4::open(old_disk, range.clone(), true)?;
     ext4::sync(&new, &old, session)?;
     old.finish()?;
 
@@ -498,6 +507,22 @@ mod tests {
         let fill = |files: &Path| Ok(std::fs::write(files.join("file"), "content")?);
         let old = disk(dir.path(), "old", &["-O", "^metadata_csum"], fill)?;
         let new = disk(dir.path(), "new", &[], fill)?;
+        let as_built = dir.path().join("as-built.raw");
+        std::fs::copy(&new, &as_built)?;
+        let session = BuildSession::new(false);
+        assert!(!reorganize_partition(&new, &old, &root(), &session)?);
+        files_are_same(&new, &as_built)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filesystems_that_cant_be_edited_are_left_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fill = |content: &'static str| {
+            move |files: &Path| Ok(std::fs::write(files.join("file"), content)?)
+        };
+        let old = disk(dir.path(), "old", &["-O", "casefold"], fill("old"))?;
+        let new = disk(dir.path(), "new", &["-O", "casefold"], fill("new"))?;
         let as_built = dir.path().join("as-built.raw");
         std::fs::copy(&new, &as_built)?;
         let session = BuildSession::new(false);

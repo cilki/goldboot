@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs_ext4::{
     Error, Filesystem,
     block_io::BlockDevice,
+    features::{self, Incompat, RoCompat},
     inode::{Inode, InodeFlags, USER_MODIFIABLE_FLAGS},
     superblock::Superblock,
     xattr::{self, XattrEntry},
@@ -99,6 +100,31 @@ pub fn same_options(a: &Filesystem, b: &Filesystem) -> bool {
         )
     };
     options(&a.sb) == options(&b.sb)
+}
+
+/// The features of a filesystem that keep it from being edited, by the names
+/// mke2fs has for them (e.g. `casefold`). One with any of them can only be
+/// opened to be read.
+pub fn uneditable_features(fs: &Filesystem) -> Option<String> {
+    let incompat = features::write_breaking_incompat(fs.sb.feature_incompat);
+    let ro_compat = features::unmaintained_ro_compat(fs.sb.feature_ro_compat);
+    if incompat == 0 && ro_compat == 0 {
+        return None;
+    }
+    let (incompat_names, ro_compat_names) = (
+        Incompat::from_bits_retain(incompat).iter_names(),
+        RoCompat::from_bits_retain(ro_compat).iter_names(),
+    );
+    let names: Vec<String> = incompat_names
+        .map(|(name, _)| name)
+        .chain(ro_compat_names.map(|(name, _)| name))
+        .map(str::to_lowercase)
+        .collect();
+    Some(if names.is_empty() {
+        format!("incompat {incompat:#x}, ro_compat {ro_compat:#x}")
+    } else {
+        names.join(", ")
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

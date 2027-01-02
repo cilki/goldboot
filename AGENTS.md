@@ -329,9 +329,12 @@ keep their blocks and deploying over it only writes what changed
 previous image's filesystem with the `rust-fs-ext4` crate until it holds the new
 files, e2fsck checks it, and every file is compared with the new image's before
 the result takes the place of the new filesystem. It all happens on raw copies
-of the disks, without mounting anything. If anything fails, the build logs a
-warning and stores the image as it was built. The crate is young and pinned:
-when moving to a newer version, build an image twice and boot the second one.
+of the disks, without mounting anything. A filesystem with a feature the crate
+only reads (`casefold`, which SteamOS's `/home` has, `encrypt`, quotas) is left
+as it was built, and the others are still laid out. If anything fails, the
+build logs a warning and stores the image as it was built. The crate is young
+and pinned: when moving to a newer version, build an image twice and boot the
+second one.
 
 A deploy hashes the whole disk before it downloads anything, then asks the
 registry for just the clusters of the blocks that differ, as byte ranges in one
