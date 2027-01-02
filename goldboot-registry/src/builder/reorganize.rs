@@ -380,6 +380,22 @@ mod tests {
         Ok(disk)
     }
 
+    /// Change the filesystem of a disk with debugfs commands.
+    fn debugfs(disk: &Path, commands: &str, dir: &Path) -> Result<()> {
+        let file = dir.join("commands");
+        std::fs::write(&file, commands)?;
+        let output = Command::new("debugfs")
+            .arg("-w")
+            .arg("-f")
+            .arg(&file)
+            .arg(at_offset(disk, &(root().first_lba * SECTOR..0)))
+            .output()?;
+        // It succeeds whatever happens, and says its version first
+        let errors = String::from_utf8_lossy(&output.stderr);
+        ensure!(errors.lines().count() <= 1, "debugfs failed: {errors}");
+        Ok(())
+    }
+
     fn files_are_same(a: &Path, b: &Path) -> Result<()> {
         let range = root().first_lba * SECTOR..(root().last_lba + 1) * SECTOR;
         let (a, b) = (
@@ -402,8 +418,8 @@ mod tests {
     #[test]
     fn filesystems_are_laid_out_like_the_previous_one() -> Result<()> {
         use std::{
-            fs::{create_dir, hard_link, set_permissions, write},
-            os::unix::fs::{PermissionsExt, symlink},
+            fs::{create_dir, hard_link, write},
+            os::unix::fs::symlink,
         };
 
         let dir = tempfile::tempdir()?;
@@ -436,10 +452,6 @@ mod tests {
             create_dir(files.join("becomes a directory"))?;
             write(files.join("becomes a directory/new\nline \\"), "")?;
             write(files.join("becomes a file"), "file")?;
-            set_permissions(
-                files.join("becomes a file"),
-                std::fs::Permissions::from_mode(0o4711),
-            )?;
             symlink("new target", files.join("symlink"))?;
             // Now it's a and c, and the others are on their own
             for file in ["a", "b", "d"] {
@@ -448,6 +460,12 @@ mod tests {
             hard_link(files.join("a"), files.join("c"))?;
             Ok(())
         })?;
+        // Not with chmod, which a Nix sandbox refuses for setuid bits
+        debugfs(
+            &new,
+            "set_inode_field \"/becomes a file\" mode 0104711",
+            dir.path(),
+        )?;
         let as_built = dir.path().join("as-built.raw");
         std::fs::copy(&new, &as_built)?;
         let previous = std::fs::read(&old)?;
@@ -515,13 +533,7 @@ mod tests {
             &format!("rm /other\nwrite {} other", content.display()),
         ] {
             std::fs::copy(&original, &copy)?;
-            let commands = dir.path().join("commands");
-            std::fs::write(&commands, change)?;
-            run(Command::new("debugfs")
-                .arg("-w")
-                .arg("-f")
-                .arg(&commands)
-                .arg(at_offset(&copy, &(1 << 20..0))))?;
+            debugfs(&copy, change, dir.path())?;
             assert!(files_are_same(&original, &copy).is_err(), "{change}");
         }
         Ok(())
