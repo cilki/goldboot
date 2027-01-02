@@ -118,7 +118,10 @@ fn uki_for_mac_assembles_from_netboot_section() -> Result<()> {
         format!("rw quiet goldboot.root=127.0.0.1:4420/{id} goldboot.mac={MAC}")
     );
     let osrel = String::from_utf8(section_data(&pe, ".osrel"))?;
-    assert!(osrel.contains("img"), "osrel should mention image name: {osrel}");
+    assert!(
+        osrel.contains("img"),
+        "osrel should mention image name: {osrel}"
+    );
     Ok(())
 }
 
@@ -152,7 +155,10 @@ fn uki_sections_are_laid_out_in_order() -> Result<()> {
 fn unusable_stubs_are_rejected() {
     // Headers that end right after the section table, with no room for more
     let err = assemble_uki(&synthetic_stub(0x40 + 4 + 20 + 240 + 40), &SECTIONS).unwrap_err();
-    assert!(err.to_string().contains("no room"), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("no room"),
+        "unexpected error: {err}"
+    );
 
     assert!(assemble_uki(&[0; 128], &SECTIONS).is_err());
     assert!(assemble_uki(b"MZ", &SECTIONS).is_err());
@@ -251,7 +257,11 @@ fn root_disk_is_served_over_nvme_tcp() -> Result<()> {
         .collect();
     for (name, netboot) in [("img", Some(sample_assets())), ("plain", None)] {
         std::fs::create_dir_all(dir.path().join(name))?;
-        let blocks = if name == "img" { &blocks[..] } else { &blocks[1..] };
+        let blocks = if name == "img" {
+            &blocks[..]
+        } else {
+            &blocks[1..]
+        };
         let path = dir.path().join(name).join("v1.gb");
         build_synthetic_image(&path, blocks, 4096, None, netboot.as_ref())?;
     }
@@ -373,10 +383,7 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     // An image for the same machines that appears in the library conflicts
     // with the first, and both say so
     std::fs::create_dir_all(dir.path().join("other"))?;
-    std::fs::copy(
-        dir.path().join("img/v1.gb"),
-        dir.path().join("other/v1.gb"),
-    )?;
+    std::fs::copy(dir.path().join("img/v1.gb"), dir.path().join("other/v1.gb"))?;
     let list: ImageListResponse = client.get(format!("{base}/images")).send()?.json()?;
     let conflicts: Vec<(String, bool)> = list
         .images
@@ -390,7 +397,10 @@ fn http_pxe_api_end_to_end() -> Result<()> {
     // They're equally old, so it goes by name
     assert_eq!(
         conflicts,
-        [("other:v1".to_string(), true), ("img:v1".to_string(), false)]
+        [
+            ("other:v1".to_string(), true),
+            ("img:v1".to_string(), false)
+        ]
     );
     assert_eq!(served(&MAC.to_string())?, expected);
     Ok(())

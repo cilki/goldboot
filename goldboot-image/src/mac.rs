@@ -169,12 +169,23 @@ mod tests {
             // Displaying it loses nothing
             assert_eq!(parsed.to_string().parse::<MacPattern>().unwrap(), parsed);
         }
-        assert_eq!("AA:BB:*:*:*:*".parse::<MacPattern>().unwrap().to_string(), "aa:bb:*");
+        assert_eq!(
+            "AA:BB:*:*:*:*".parse::<MacPattern>().unwrap().to_string(),
+            "aa:bb:*"
+        );
     }
 
     #[test]
     fn invalid_patterns_are_rejected() {
-        for pattern in ["", "aa:bb", "aa:bb*", "*:aa", "aa:b:*", "a*:*", "*:*:*:*:*:*:*"] {
+        for pattern in [
+            "",
+            "aa:bb",
+            "aa:bb*",
+            "*:aa",
+            "aa:b:*",
+            "a*:*",
+            "*:*:*:*:*:*:*",
+        ] {
             assert!(pattern.parse::<MacPattern>().is_err(), "'{pattern}'");
         }
     }

@@ -82,7 +82,10 @@ impl Validate for WindowsUsers {
         let mut errors = ValidationErrors::new();
         for (i, user) in self.0.iter().enumerate() {
             if let Some(message) = user.username_error() {
-                errors.add("users", ValidationError::new("username").with_message(message.into()));
+                errors.add(
+                    "users",
+                    ValidationError::new("username").with_message(message.into()),
+                );
             }
             for message in user
                 .authorized_keys

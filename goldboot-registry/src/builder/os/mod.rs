@@ -429,10 +429,7 @@ mod tests {
              done\n"
         );
         // Ends the script
-        assert_eq!(
-            run("1"),
-            "chpasswd -c SHA512: root:it's $HOME \\ r00t\n"
-        );
+        assert_eq!(run("1"), "chpasswd -c SHA512: root:it's $HOME \\ r00t\n");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::{
         },
         os::BuildOutput,
         qemu::{
-            AGENT_PORT, Accel, GuestConnection, OsCategory, QemuBuilder, AGENT_READY,
+            AGENT_PORT, AGENT_READY, Accel, GuestConnection, OsCategory, QemuBuilder,
             WINDOWS_START_AGENT,
         },
         unattend::*,
@@ -674,7 +674,10 @@ mod tests {
         // Nothing else is special in a single-quoted string
         assert_eq!(ps_quote("$env:x `n \"q\" %y%"), "'$env:x `n \"q\" %y%'");
         // Except % in a batch file
-        assert_eq!(powershell_string("it\u{2019}s %y%"), "'it\u{2019}\u{2019}s %%y%%'");
+        assert_eq!(
+            powershell_string("it\u{2019}s %y%"),
+            "'it\u{2019}\u{2019}s %%y%%'"
+        );
     }
 
     #[test]

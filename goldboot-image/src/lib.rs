@@ -22,7 +22,17 @@ pub mod qcow;
 
 /// Supported system architectures for goldboot images.
 #[derive(
-    BinRead, BinWrite, Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Hash, EnumIter,
+    BinRead,
+    BinWrite,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    EnumIter,
     Display,
 )]
 #[brw(repr(u8))]

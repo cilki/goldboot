@@ -10,7 +10,6 @@ pub mod uki;
 use crate::storage::Storage;
 use anyhow::{Context, Result};
 use goldboot_image::{ImageArch, ImageHandle, mac::MacAddress};
-use targets::{Target, Targets};
 use std::{
     collections::HashMap,
     fs,
@@ -18,6 +17,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+use targets::{Target, Targets};
 use tracing::info;
 
 /// A systemd-boot EFI stub loaded at startup.
@@ -100,8 +100,8 @@ impl PxeState {
     ) -> Result<Self> {
         let mut stubs = HashMap::new();
         for (arch, path) in stub_paths {
-            let bytes = fs::read(&path)
-                .with_context(|| format!("read EFI stub {}", path.display()))?;
+            let bytes =
+                fs::read(&path).with_context(|| format!("read EFI stub {}", path.display()))?;
             info!(arch = ?arch, path = %path.display(), size = bytes.len(), "Loaded EFI stub");
             stubs.insert(arch, Stub { path, bytes });
         }

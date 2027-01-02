@@ -342,12 +342,14 @@ impl Queue {
                     | 1 << 37, // NVM command set
             ))),
             (FABRICS_PROPERTY_GET, VERSION) => Ok(Some(Success::result(VERSION_1_3.into()))),
-            (FABRICS_PROPERTY_GET, CONFIGURATION) => {
-                Ok(Some(Success::result(self.config.into())))
-            }
+            (FABRICS_PROPERTY_GET, CONFIGURATION) => Ok(Some(Success::result(self.config.into()))),
             (FABRICS_PROPERTY_GET, STATUS) => {
                 let ready = u64::from(self.config & 1);
-                let shut_down = if self.config >> 14 & 3 != 0 { 2 << 2 } else { 0 };
+                let shut_down = if self.config >> 14 & 3 != 0 {
+                    2 << 2
+                } else {
+                    0
+                };
                 Ok(Some(Success::result(ready | shut_down)))
             }
             (FABRICS_PROPERTY_SET, CONFIGURATION) => {

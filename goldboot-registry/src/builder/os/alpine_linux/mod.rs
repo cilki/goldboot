@@ -9,13 +9,12 @@ use validator::Validate;
 
 use crate::{
     builder::{
-        Builder,
+        Builder, netboot,
         options::{
             arch::Arch, hostname::Hostname, image_name::ImageName, iso::Iso, locale::Locale,
             luks::Luks, minimum_size::MinimumSize, netboot::Netboot, ntp::Ntp, packages::Packages,
             timezone::Timezone, unix_users::UnixUsers,
         },
-        netboot,
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
         sources::http_get,
         ssh::SshConnection,
@@ -199,7 +198,11 @@ fn netboot_payload(ssh: &mut SshConnection) -> Result<NetbootAssets> {
         .trim()
         .rsplit_once('-')
         .with_context(|| format!("netboot: unexpected kernel release '{release}'"))?;
-    let assets = netboot::collect(ssh, &format!("/boot/vmlinuz-{flavor}"), "/run/netboot/initrd")?;
+    let assets = netboot::collect(
+        ssh,
+        &format!("/boot/vmlinuz-{flavor}"),
+        "/run/netboot/initrd",
+    )?;
     ssh.run("rm -r /run/netboot")?;
     Ok(assets)
 }

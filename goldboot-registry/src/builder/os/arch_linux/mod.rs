@@ -1,6 +1,7 @@
 use super::{BuildImage, BuildOutput};
 use crate::builder::options::arch::Arch;
 use crate::builder::options::aur::Aur;
+use crate::builder::options::context_path::ContextPath;
 use crate::builder::options::hostname::Hostname;
 use crate::builder::options::image_name::ImageName;
 use crate::builder::options::iso::Iso;
@@ -20,7 +21,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 use validator::Validate;
 
@@ -137,7 +137,7 @@ pub struct ArchLinux {
     /// Path to an existing archinstall config JSON to merge with the generated config,
     /// relative to this file.
     /// Fields in the user-provided config take precedence over goldboot's defaults.
-    pub archinstall_config: Option<ArchLinuxConfigPath>,
+    pub archinstall_config: Option<ContextPath>,
 
     #[serde(default = "default_iso")]
     #[default(_code = "default_iso()")]
@@ -150,7 +150,13 @@ impl BuildImage for ArchLinux {
         // one, which is read before the install media is downloaded
         let mut archinstall_config = archinstall::config(self);
         if let Some(path) = &self.archinstall_config {
-            json_merge(&mut archinstall_config, path.load(&worker.context_dir)?);
+            let read = || -> Result<_> {
+                let json = std::fs::read(worker.context_path(path)?)?;
+                Ok(serde_json::from_slice(&json)?)
+            };
+            let overlay = read()
+                .with_context(|| format!("Failed to read the archinstall config '{path}'"))?;
+            json_merge(&mut archinstall_config, overlay);
         }
         debug!(config = %serde_json::to_string_pretty(&archinstall_config)?, "Archinstall config");
 
@@ -363,26 +369,3 @@ impl Prompt for ArchLinuxSwap {}
 pub struct ArchLinuxParallelDownloads(pub u32);
 
 impl Prompt for ArchLinuxParallelDownloads {}
-
-/// Path to an existing archinstall config JSON to merge with the generated config.
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct ArchLinuxConfigPath(pub PathBuf);
-
-impl ArchLinuxConfigPath {
-    /// Read the config from the directory of the config it's named in.
-    fn load(&self, context_dir: &Path) -> Result<serde_json::Value> {
-        let read = || -> Result<_> {
-            let json = std::fs::read(context_dir.join(&self.0))?;
-            Ok(serde_json::from_slice(&json)?)
-        };
-        read().with_context(|| {
-            format!(
-                "Failed to read the archinstall config '{}', which has to be in the build \
-                 context (its path is relative to the config)",
-                self.0.display()
-            )
-        })
-    }
-}
-
-impl Prompt for ArchLinuxConfigPath {}

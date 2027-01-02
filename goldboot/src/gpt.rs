@@ -224,8 +224,7 @@ pub fn write_gpt<D: Write + Seek>(
     mbr[446 + 4] = 0xEE;
     mbr[446 + 5..446 + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
     mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
-    mbr[446 + 12..446 + 16]
-        .copy_from_slice(&(disk_last_lba.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&(disk_last_lba.min(0xFFFF_FFFF) as u32).to_le_bytes());
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
     dest.seek(SeekFrom::Start(0))?;
@@ -471,7 +470,11 @@ mod tests {
             header[16..20].fill(0);
             assert_eq!(crc32fast::hash(&header), stored, "header CRC");
             let entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
-            assert_eq!(crc32fast::hash(&gpt.entries_raw), entries_crc, "entries CRC");
+            assert_eq!(
+                crc32fast::hash(&gpt.entries_raw),
+                entries_crc,
+                "entries CRC"
+            );
         }
 
         // The protective MBR covers the disk

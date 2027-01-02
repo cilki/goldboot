@@ -175,9 +175,18 @@ mod tests {
             image("web", "v1", 5, &["52:54:00:*"]),
             image("db", "v1", 1, &["52:54:00:00:00:01", "52:54:00:00:00:02"]),
         ]);
-        assert_eq!(find(&targets, "52:54:00:00:00:02").as_deref(), Some("db:v1"));
-        assert_eq!(find(&targets, "52:54:00:00:00:03").as_deref(), Some("web:v1"));
-        assert_eq!(find(&targets, "aa:54:00:00:00:03").as_deref(), Some("rescue:v1"));
+        assert_eq!(
+            find(&targets, "52:54:00:00:00:02").as_deref(),
+            Some("db:v1")
+        );
+        assert_eq!(
+            find(&targets, "52:54:00:00:00:03").as_deref(),
+            Some("web:v1")
+        );
+        assert_eq!(
+            find(&targets, "aa:54:00:00:00:03").as_deref(),
+            Some("rescue:v1")
+        );
         // Which is how it's meant to be
         for name in ["rescue", "web", "db"] {
             assert!(targets.conflicts(name, "v1").is_empty(), "{name}");
@@ -192,9 +201,22 @@ mod tests {
         ];
         let targets = Targets::new(builds.clone());
         assert_eq!(find(&targets, "aa:00:00:00:00:00"), None);
-        assert_eq!(find(&targets, "bb:00:00:00:00:00").as_deref(), Some("web:v2"));
-        assert!(targets.status("web", "v1", &builds[0].macs).unwrap().superseded);
-        assert!(!targets.status("web", "v2", &builds[1].macs).unwrap().superseded);
+        assert_eq!(
+            find(&targets, "bb:00:00:00:00:00").as_deref(),
+            Some("web:v2")
+        );
+        assert!(
+            targets
+                .status("web", "v1", &builds[0].macs)
+                .unwrap()
+                .superseded
+        );
+        assert!(
+            !targets
+                .status("web", "v2", &builds[1].macs)
+                .unwrap()
+                .superseded
+        );
 
         // Even if it isn't for netbooting anymore
         let mut builds = builds;
@@ -208,7 +230,10 @@ mod tests {
             image("old", "v1", 1, &["aa:bb:*", "cc:*"]),
             image("new", "v1", 2, &["aa:bb:*", "dd:*"]),
         ]);
-        assert_eq!(find(&targets, "aa:bb:00:00:00:00").as_deref(), Some("new:v1"));
+        assert_eq!(
+            find(&targets, "aa:bb:00:00:00:00").as_deref(),
+            Some("new:v1")
+        );
         let conflict = |image: &str, served| NetbootConflict {
             image: image.to_string(),
             macs: vec!["aa:bb:*".to_string()],

@@ -1,3 +1,4 @@
+use self::options::context_path::ContextPath;
 use self::ovmf::Firmware;
 use self::ports::{ReservedPort, SSH_PORTS, VNC_PORTS};
 use self::qemu::{Accel, DiskBus, detect_accel};
@@ -163,6 +164,12 @@ impl Builder {
         })
     }
 
+    /// Where a path of the config leads in the build context, which it has
+    /// to stay in.
+    pub fn context_path(&self, path: &ContextPath) -> Result<PathBuf> {
+        path.resolve(&self.context_root, &self.context_dir)
+    }
+
     /// Return true if the VM resumes from a checkpoint that comes at or after
     /// the one with the given name, meaning the steps leading up to it are
     /// already done.
@@ -258,7 +265,7 @@ impl Builder {
         // client uploaded, so pre-steps modify it in place.
         for element in self.elements.iter() {
             for pre_step in element.0.pre_steps() {
-                pre_step.run(&self.context_dir, &self.session)?;
+                pre_step.run(self)?;
             }
         }
 

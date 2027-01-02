@@ -1703,7 +1703,11 @@ impl Controller {
                                 "{} expanded · built {}{}",
                                 format::size(image.size),
                                 format::timestamp(image.timestamp),
-                                if conflicts { " · netboot conflict" } else { "" }
+                                if conflicts {
+                                    " · netboot conflict"
+                                } else {
+                                    ""
+                                }
                             )
                             .into(),
                             subtitle_warn: conflicts,

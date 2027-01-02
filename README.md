@@ -425,7 +425,8 @@ Links are followed, so the registry gets the files they lead to. Links to
 nothing, links to a directory they're in, and sockets are left out, with a
 message that says so.
 
-Paths in a config are relative to the config, wherever it is.
+Paths in a config are relative to the config, wherever it is. They can lead
+out of its directory with `..`, but not out of the context directory.
 
 While a build runs, its log scrolls above a status line with its progress, time
 and CPU usage. The progress is estimated from the last successful build of the

@@ -17,6 +17,7 @@ use nix::{
 use tracing::info;
 
 use crate::builder::{
+    options::context_path::ContextPath,
     qemu::{LineLog, die_with_parent},
     session::BuildSession,
     ssh::SshConnection,
@@ -38,9 +39,9 @@ pub enum Connection<'a> {
 /// gone.
 pub fn run_playbook(
     cwd: &Path,
-    playbook: &str,
+    playbook: &ContextPath,
     inventory: Option<&str>,
-    vars_files: &Option<Vec<String>>,
+    vars_files: &Option<Vec<ContextPath>>,
     extra_vars: &Option<HashMap<String, String>>,
     connection: Connection<'_>,
     build: &BuildSession,
@@ -132,9 +133,9 @@ fn stop(child: &mut Child) -> Result<()> {
 
 fn playbook_command(
     cwd: &Path,
-    playbook: &str,
+    playbook: &ContextPath,
     inventory: Option<&str>,
-    vars_files: &Option<Vec<String>>,
+    vars_files: &Option<Vec<ContextPath>>,
     extra_vars: &Option<HashMap<String, String>>,
     connection: Connection<'_>,
 ) -> Result<Command> {
@@ -181,7 +182,7 @@ fn playbook_command(
         // JSON form so values containing spaces or quotes survive intact
         cmd.arg("-e").arg(serde_json::to_string(vars)?);
     }
-    cmd.arg(playbook);
+    cmd.arg(playbook.as_path());
     Ok(cmd)
 }
 
@@ -203,9 +204,9 @@ mod tests {
         )]));
         let cmd = playbook_command(
             Path::new("/tmp"),
-            "render.yml",
+            &ContextPath::new("render.yml")?,
             None,
-            &Some(vec!["vars.yml".to_string()]),
+            &Some(vec![ContextPath::new("vars.yml")?]),
             &extra_vars,
             Connection::Local,
         )?;
@@ -240,7 +241,7 @@ mod tests {
         };
         let cmd = playbook_command(
             Path::new("/tmp"),
-            "post.yml",
+            &ContextPath::new("post.yml")?,
             None,
             &None,
             &None,

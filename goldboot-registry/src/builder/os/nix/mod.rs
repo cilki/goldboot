@@ -17,8 +17,8 @@ use crate::{
         Builder,
         alloy::fallback_boot_file,
         options::{
-            arch::Arch, image_name::ImageName, iso::Iso, minimum_size::MinimumSize,
-            partition_layout::PartitionLayout,
+            arch::Arch, context_path::ContextPath, image_name::ImageName, iso::Iso,
+            minimum_size::MinimumSize, partition_layout::PartitionLayout,
         },
         qemu::{GuestConnection, OsCategory, QemuBuilder, serial_tty},
         sources::http_get,
@@ -105,7 +105,7 @@ pub struct NixOs {
     /// import `./hardware-configuration.nix`, which `nixos-generate-config`
     /// writes during the build; without it the initrd lacks the drivers to
     /// find the root filesystem.
-    pub configuration: Option<ConfigurationPath>,
+    pub configuration: Option<ContextPath>,
 
     /// The flake to install the system from, as `<path>#<name>`: the
     /// directory of the flake, relative to this file, and the one of its
@@ -215,11 +215,16 @@ impl BuildImage for NixOs {
             None => {
                 let configuration = match &self.configuration {
                     Some(configuration) => configuration.clone(),
-                    None => ConfigurationPath(PathBuf::from("configuration.nix")),
+                    None => ContextPath::new("configuration.nix")?,
                 };
+                // Pre-steps may have rendered or modified it
+                let read =
+                    || -> Result<_> { Ok(std::fs::read(worker.context_path(&configuration)?)?) };
                 files.insert(
                     "configuration.nix".to_string(),
-                    configuration.load(&worker.context_dir)?,
+                    read().with_context(|| {
+                        format!("Failed to read the NixOS configuration '{configuration}'")
+                    })?,
                 );
                 (
                     vec![
@@ -316,7 +321,7 @@ impl BuildImage for NixOs {
 
         let mut ssh = qemu.ssh("root")?;
         for step in &self.post_steps {
-            step.run(&mut ssh, &worker.context_dir)?;
+            step.run(&mut ssh, worker)?;
         }
 
         // The build's key must not stay authorized in the image
@@ -326,25 +331,6 @@ impl BuildImage for NixOs {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct ConfigurationPath(PathBuf);
-
-impl ConfigurationPath {
-    /// Read the configuration file from the context directory (pre-steps may
-    /// have rendered or modified it there).
-    fn load(&self, context_dir: &Path) -> Result<Vec<u8>> {
-        std::fs::read(context_dir.join(&self.0)).with_context(|| {
-            format!(
-                "Failed to read the NixOS configuration '{}', which has to be in the build \
-                 context (its path is relative to the config)",
-                self.0.display()
-            )
-        })
-    }
-}
-
-impl Prompt for ConfigurationPath {}
-
 /// A flake in the build context and one of its NixOS configurations, as
 /// `<path>#<name>`.
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -353,7 +339,7 @@ pub struct FlakeRef(String);
 impl FlakeRef {
     /// The directory of the flake, relative to the config, and the name of
     /// the NixOS configuration.
-    fn parse(&self) -> Result<(&Path, &str)> {
+    fn parse(&self) -> Result<(ContextPath, &str)> {
         let Some((path, name)) = self.0.rsplit_once('#') else {
             bail!(
                 "the flake '{}' doesn't name a NixOS configuration; write it as `<path>#<name>`",
@@ -378,7 +364,10 @@ impl FlakeRef {
                 self.0
             );
         }
-        Ok((Path::new(if path.is_empty() { "." } else { path }), name))
+        Ok((
+            ContextPath::new(if path.is_empty() { "." } else { path })?,
+            name,
+        ))
     }
 
     /// Archive the directory of the flake as it is in the build's context
@@ -386,21 +375,9 @@ impl FlakeRef {
     /// the config being built and `context_dir` its directory.
     fn archive(&self, context_root: &Path, context_dir: &Path, config: &Path) -> Result<Vec<u8>> {
         let (path, _) = self.parse()?;
-        let root = context_root.canonicalize()?;
-        let dir = context_dir
-            .join(path)
-            .canonicalize()
-            .ok()
-            .filter(|dir| dir.starts_with(&root))
-            .with_context(|| {
-                format!(
-                    "the flake at '{}' is not in the build context; build from a directory that \
-                     holds both it and the config, with `goldboot build -f <config>`",
-                    path.display()
-                )
-            })?;
+        let dir = path.resolve(context_root, context_dir)?;
         if !dir.join("flake.nix").is_file() {
-            bail!("there is no flake.nix at '{}'", path.display());
+            bail!("there is no flake.nix at '{path}'");
         }
 
         // The config stays out: the flake is copied into the Nix store of
@@ -414,7 +391,7 @@ impl FlakeRef {
         // executable
         archive.mode(tar::HeaderMode::Deterministic);
         append_tree(&mut archive, &dir, config.as_deref())
-            .with_context(|| format!("failed to archive the flake at '{}'", path.display()))?;
+            .with_context(|| format!("failed to archive the flake at '{path}'"))?;
         Ok(archive.into_inner()?)
     }
 }
@@ -549,6 +526,7 @@ mod tests {
             (r#"flake: ".#""#, "must be named"),
             (r#"flake: ".#a host""#, "must be named"),
             (r#"flake: "github:example/hosts#host""#, "is not a path"),
+            (r#"flake: "/etc/nixos#host""#, "absolute path"),
             (r#"boot_label: "TWELVE_CHARS""#, "`boot_label` must be"),
             (r#"root_label: "two words""#, "`root_label` must be"),
             (r#"root_label: """#, "`root_label` must be"),
@@ -561,6 +539,16 @@ mod tests {
             assert!(error.contains(message), "{fields}: {error}");
         }
         Ok(())
+    }
+
+    /// A configuration.nix of the registry's machine can't be installed.
+    #[test]
+    fn configuration_is_a_context_path() {
+        flake_config(r#"configuration: "../shared/configuration.nix""#).unwrap();
+        let error = flake_config(r#"configuration: "/etc/nixos/configuration.nix""#)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute path"), "{error}");
     }
 
     #[test]
@@ -597,7 +585,7 @@ mod tests {
         let error = archive("../../..#one").unwrap_err().to_string();
         assert!(error.contains("not in the build context"), "{error}");
         let error = archive("missing#one").unwrap_err().to_string();
-        assert!(error.contains("not in the build context"), "{error}");
+        assert!(error.contains("there is no 'missing'"), "{error}");
         let error = archive(".#one").unwrap_err().to_string();
         assert!(error.contains("no flake.nix"), "{error}");
         Ok(())

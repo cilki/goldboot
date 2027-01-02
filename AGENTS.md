@@ -51,6 +51,14 @@ the directory of the config, which the paths in a config are relative to, and
 image (see `FlakeRef::archive` in `builder/os/nix`) has to leave the config
 out, because its secrets are in plaintext there.
 
+An option that names a file or directory of the context is a `ContextPath`
+(`options::context_path`), not a `PathBuf` or a `String`. A config with one
+that's empty or absolute isn't read, and `Builder::context_path(&path)` gives
+where it leads, which fails for a path that leaves the context (with `..` or
+through a link) or leads to nothing. Call that when the file is needed rather
+than when the build starts, because pre-steps may create the file. `PathBuf`
+is for other paths, like one in the image (`NixSecret::path`).
+
 ## Secrets
 
 A config field that holds a secret is declared as `roniker::Secret` (see
@@ -84,7 +92,8 @@ a secret alone doesn't discard checkpoints.
 3. Give it a `name: ImageName` field (`options::image_name`), which every OS
    needs: it names the image the element is built into, and `#[Os]` reads it.
    Use shared option types from `builder::options` where applicable (hostname,
-   locale, timezone, ntp, packages, unix_users, iso, size, arch). The root
+   locale, timezone, ntp, packages, unix_users, iso, size, arch), and
+   `ContextPath` for a file of the build context (see "Build context"). The root
    password is that of the `root` entry of `UnixUsers`, which validation
    requires; create accounts from `UnixUsers::others()`. Once the installed
    system can be reached, `UnixUsers::set_passwords(&mut guest)` sets every
