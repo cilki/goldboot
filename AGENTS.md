@@ -93,8 +93,8 @@ a secret alone doesn't discard checkpoints.
    `cpus: Cpus` and `memory: Memory` (`options::vm`), the size of its build
    VM; the registry reduces them to what its machine can spare
    (`builder::resources`). It checks these, `arch` and `hostname` when a build
-   is submitted, and `timezone` of an OS with `UnixUsers`; mark other options to
-   check with `#[validate(...)]`.
+   is submitted, and `timezone` and the language of `locale` of an OS with
+   `UnixUsers`; mark other options to check with `#[validate(...)]`.
    Configs are read and written with `roniker::ron_options()`, the
    extensions `goldboot lsp` checks against, so a newtype is written as its
    value (`minimum_size: "16G"`, not `MinimumSize("16G")`). Parse RON in

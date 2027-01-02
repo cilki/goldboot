@@ -163,6 +163,7 @@ fn validate_common(
     minimum_size: &MinimumSize,
     hostname: Option<&Hostname>,
     timezone: Option<&Timezone>,
+    locale: Option<&Locale>,
 ) -> Result<()> {
     let arch = os.os_arch();
     if !architectures.contains(&arch) {
@@ -179,6 +180,9 @@ fn validate_common(
     }
     if let Some(timezone) = timezone {
         timezone.validate()?;
+    }
+    if let Some(locale) = locale {
+        locale.validate()?;
     }
     if let Some(netboot) = os.os_netboot() {
         netboot.patterns()?;
