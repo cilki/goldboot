@@ -438,6 +438,25 @@ impl VncConnection {
         }
     }
 
+    /// Answer a question of a booting system that is asked on its console,
+    /// which can be the screen, the serial port, or both. Fails if it isn't
+    /// asked within `timeout`.
+    pub fn answer(&mut self, question: &str, answer: &str, timeout: Duration) -> Result<()> {
+        debug!("Waiting for the guest to ask: {question}");
+        let re = ocr_regex(&regex::escape(question))?;
+        let serial = self.serial.clone();
+        let asked_on_serial = || serial.as_ref().filter(|serial| serial.contains(question));
+
+        let what = format!("the question '{question}'");
+        self.wait_for_screen(Instant::now() + timeout, &what, |screen| {
+            Ok(asked_on_serial().is_some() || re.is_match(&screen.ocr_text()?))
+        })?;
+        match asked_on_serial() {
+            Some(serial) => serial.enter(answer),
+            None => self.run_step(&VmStep::Enter(Some(answer.to_string()))),
+        }
+    }
+
     /// Run the given sequence of VNC commands.
     ///
     /// When the build allows holds, a `hold!()` marker or a failing command

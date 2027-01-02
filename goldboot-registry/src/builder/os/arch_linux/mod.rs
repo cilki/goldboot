@@ -123,6 +123,7 @@ pub struct ArchLinux {
 
     /// Disk partition layout and optional LUKS encryption
     #[serde(default)]
+    #[validate(nested)]
     pub partition_layout: PartitionLayout,
 
     /// Enable NTP time synchronization

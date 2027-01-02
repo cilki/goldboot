@@ -7,8 +7,9 @@ use smart_default::SmartDefault;
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
-use tracing::info;
+use tracing::{info, warn};
 use validator::{Validate, ValidationError};
 use walkdir::WalkDir;
 
@@ -35,6 +36,10 @@ const DISK: &str = "/dev/nvme0n1";
 
 /// Printed to the serial console once the install has succeeded.
 const INSTALL_DONE: &str = "goldboot: nixos install complete";
+
+/// How long the installed system gets to ask for the passphrase of its root
+/// filesystem, which takes minutes when the build VM is emulated.
+const PASSPHRASE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The status (stable, beta, deprecated, ...) of every NixOS channel, as shown
 /// on status.nixos.org.
@@ -116,8 +121,10 @@ pub struct NixOs {
     /// Nothing is generated for a flake, so its configuration has to mount
     /// the filesystems the build makes, by their labels (`boot_label` at
     /// `/boot` and `root_label` at `/`), and nothing is written to
-    /// `/etc/nixos`. The VMs that build and test images have an NVMe disk,
-    /// which the initrd's default modules support.
+    /// `/etc/nixos`. With the `UefiLuks` layout it also has to open the
+    /// encrypted partition, which is labeled `luks`. The VMs that build and
+    /// test images have an NVMe disk, which the initrd's default modules
+    /// support.
     pub flake: Option<FlakeRef>,
 
     /// Label of the filesystem of the EFI system partition
@@ -132,6 +139,7 @@ pub struct NixOs {
     /// release, looked up when the build starts.
     pub iso: Option<Iso>,
 
+    #[validate(nested)]
     #[default(PartitionLayout::Uefi)]
     pub partition_layout: PartitionLayout,
 
@@ -177,9 +185,10 @@ impl BuildImage for NixOs {
         let has_post_steps = !self.post_steps.is_empty();
 
         // The config drive (/dev/vda) carries the configuration, the secrets,
-        // and the goldboot public key used to reach the installed system over
-        // SSH. What comes from the build context is read first, so that a
-        // missing file is noticed before the install media is downloaded.
+        // the passphrase of an encrypted root, and the goldboot public key
+        // used to reach the installed system over SSH. What comes from the
+        // build context is read first, so that a missing file is noticed
+        // before the install media is downloaded.
         let mut files = HashMap::new();
 
         // What puts the configuration in place, and what installs it
@@ -241,6 +250,13 @@ impl BuildImage for NixOs {
             ));
         }
 
+        // A file, because typed into a command it would need quoting, and only
+        // what the keyboard has could be typed
+        let passphrase = self.partition_layout.passphrase();
+        if let Some(passphrase) = passphrase {
+            files.insert("passphrase".to_string(), passphrase.into());
+        }
+
         let iso = match &self.iso {
             Some(iso) => iso.clone(),
             None => latest_iso(self.arch.0)?,
@@ -263,6 +279,7 @@ impl BuildImage for NixOs {
             DISK,
             &self.boot_label.0,
             &self.root_label.0,
+            "/goldboot/passphrase",
         ));
         install.extend(configure);
         // Before the install, whose activation reads them (e.g. a user's
@@ -313,6 +330,16 @@ impl BuildImage for NixOs {
             "efibootmgr -n $(efibootmgr -c -d {DISK} -p 1 -L goldboot -l '\\EFI\\BOOT\\{loader}' \
              | awk '/ goldboot/{{print substr($1,5,4)}}'); reboot"
         ))])?;
+        if let Some(passphrase) = passphrase {
+            // A configuration can have the system find its key by itself. It
+            // never asks then, and is up well before this gives up.
+            if let Err(error) = qemu
+                .vnc
+                .answer("assphrase for", passphrase, PASSPHRASE_TIMEOUT)
+            {
+                warn!("The installed system didn't ask for its LUKS passphrase: {error:#}");
+            }
+        }
 
         let mut ssh = qemu.ssh("root")?;
         for step in &self.post_steps {
@@ -321,7 +348,10 @@ impl BuildImage for NixOs {
 
         // The build's key must not stay authorized in the image
         ssh.run("rm -f /root/.ssh/authorized_keys")?;
-        qemu.shutdown(ssh, "poweroff")?;
+        match passphrase {
+            Some(_) => qemu.shutdown_live(ssh, "poweroff")?,
+            None => qemu.shutdown(ssh, "poweroff")?,
+        }
         Ok(BuildOutput::default())
     }
 }
@@ -552,6 +582,10 @@ mod tests {
             (r#"boot_label: "TWELVE_CHARS""#, "`boot_label` must be"),
             (r#"root_label: "two words""#, "`root_label` must be"),
             (r#"root_label: """#, "`root_label` must be"),
+            (
+                r#"partition_layout: UefiLuks(passphrase: "")"#,
+                "LUKS passphrase must be",
+            ),
         ] {
             let error = flake_config(fields)?
                 .0

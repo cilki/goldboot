@@ -1,6 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
+use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::builder::prompt::{Prompt, Prompter};
 
@@ -22,15 +23,34 @@ pub enum PartitionLayout {
     UefiLuks { passphrase: String },
 }
 
+/// Label of the LUKS container that holds the root filesystem.
+const LUKS_LABEL: &str = "luks";
+
 impl PartitionLayout {
+    /// The passphrase of an encrypted root filesystem.
+    pub fn passphrase(&self) -> Option<&str> {
+        match self {
+            PartitionLayout::UefiLuks { passphrase } => Some(passphrase),
+            PartitionLayout::Uefi | PartitionLayout::UefiWithSwap { .. } => None,
+        }
+    }
+
     /// Shell commands to partition, format, and mount `device` at `/mnt`.
     /// Used by builders that operate from a live shell (e.g. NixOS). The
     /// filesystems are labeled so a configuration can mount them by label:
-    /// the EFI system partition and the root as given, and swap `swap`.
+    /// the EFI system partition and the root as given, swap `swap`, and what
+    /// an encrypted root is in `luks`. Its passphrase is read from
+    /// `passphrase_file`.
     /// Mounts name their filesystem type because a filesystem made a moment
     /// before isn't detected yet, and mount then only tries the types
     /// already loaded.
-    pub fn mount_commands(&self, device: &str, boot_label: &str, root_label: &str) -> Vec<String> {
+    pub fn mount_commands(
+        &self,
+        device: &str,
+        boot_label: &str,
+        root_label: &str,
+        passphrase_file: &str,
+    ) -> Vec<String> {
         // A disk whose name ends in a digit has its partitions after a `p`
         let partition = match device.ends_with(|c: char| c.is_ascii_digit()) {
             true => format!("{device}p"),
@@ -57,16 +77,40 @@ impl PartitionLayout {
                 "mkdir -p /mnt/boot".into(),
                 format!("mount -t vfat {partition}1 /mnt/boot"),
             ],
-            PartitionLayout::UefiLuks { passphrase } => vec![
+            PartitionLayout::UefiLuks { .. } => vec![
                 format!("sgdisk -n1:0:+512M -t1:ef00 -n2:0:0 -t2:8309 {device}"),
                 format!("mkfs.fat -F32 -n {boot_label} {partition}1"),
-                format!("echo -n '{passphrase}' | cryptsetup luksFormat {partition}2 -"),
-                format!("echo -n '{passphrase}' | cryptsetup luksOpen {partition}2 root -"),
+                format!(
+                    "cryptsetup luksFormat -q --label {LUKS_LABEL} {partition}2 {passphrase_file}"
+                ),
+                format!("cryptsetup luksOpen --key-file {passphrase_file} {partition}2 root"),
                 format!("mkfs.ext4 -L {root_label} /dev/mapper/root"),
                 "mount -t ext4 /dev/mapper/root /mnt".into(),
                 "mkdir -p /mnt/boot".into(),
                 format!("mount -t vfat {partition}1 /mnt/boot"),
             ],
+        }
+    }
+}
+
+impl Validate for PartitionLayout {
+    fn validate(&self) -> std::result::Result<(), ValidationErrors> {
+        let mut errors = ValidationErrors::new();
+        // cryptsetup refuses one that's empty, and archinstall doesn't encrypt
+        // anything without one. Someone has to type it into one line.
+        if let Some(passphrase) = self.passphrase()
+            && (passphrase.is_empty() || passphrase.contains(char::is_control))
+        {
+            errors.add(
+                "passphrase",
+                ValidationError::new("passphrase").with_message(
+                    "The LUKS passphrase must be a line of text that isn't empty".into(),
+                ),
+            );
+        }
+        match errors.is_empty() {
+            true => Ok(()),
+            false => Err(errors),
         }
     }
 }
@@ -112,10 +156,38 @@ mod tests {
             ("/dev/vda", "/dev/vda2"),
             ("/dev/nvme0n1", "/dev/nvme0n1p2"),
         ] {
-            let commands = PartitionLayout::Uefi.mount_commands(device, "boot", "nixos");
+            let commands = PartitionLayout::Uefi.mount_commands(device, "boot", "nixos", "/key");
             assert!(commands[0].ends_with(&format!(" {device}")), "{commands:?}");
             assert!(commands.contains(&format!("mkfs.ext4 -L nixos {root}")));
             assert!(commands.contains(&format!("mount -t ext4 {root} /mnt")));
+        }
+    }
+
+    /// A passphrase can have quotes and everything else that means something
+    /// to a shell, so it isn't in the commands.
+    #[test]
+    fn the_passphrase_is_read_from_a_file() {
+        let layout = PartitionLayout::UefiLuks {
+            passphrase: "it's $HOME".into(),
+        };
+        assert!(layout.validate().is_ok());
+        let commands = layout.mount_commands("/dev/vda", "boot", "nixos", "/key");
+        for command in [
+            "cryptsetup luksFormat -q --label luks /dev/vda2 /key",
+            "cryptsetup luksOpen --key-file /key /dev/vda2 root",
+        ] {
+            assert!(commands.iter().any(|c| c == command), "{commands:?}");
+        }
+        assert!(!commands.concat().contains("HOME"), "{commands:?}");
+    }
+
+    #[test]
+    fn passphrases_that_cannot_be_typed_are_refused() {
+        for passphrase in ["", "two\nlines"] {
+            let layout = PartitionLayout::UefiLuks {
+                passphrase: passphrase.into(),
+            };
+            assert!(layout.validate().is_err(), "{passphrase:?} accepted");
         }
     }
 }

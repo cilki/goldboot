@@ -734,7 +734,9 @@ impl QemuProcess {
 
     /// [`Self::shutdown`] without wiping free space, for a guest still
     /// running from its install media: its free space is that of the live
-    /// system (often in RAM), not the image's.
+    /// system (often in RAM), not the image's. Nor is there anything to gain
+    /// from it on an encrypted filesystem, whose zeros are random data on the
+    /// disk: the image would get as large as the disk.
     pub fn shutdown_live(mut self, guest: impl GuestConnection, command: &str) -> Result<()> {
         self.fallback_screenshot();
         guest.send_shutdown(command)?;

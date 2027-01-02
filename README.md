@@ -570,6 +570,13 @@ fileSystems."/boot" = {
 };
 ```
 
+With `partition_layout: UefiLuks(passphrase: "...")`, it has to open the
+encrypted partition too, which is labeled `luks`:
+
+```nix
+boot.initrd.luks.devices.root.device = "/dev/disk/by-label/luks";
+```
+
 The flake ends up in the Nix store of the image, where every user can read it.
 The config itself is left out of it, because its secrets are in plaintext
 during a build.

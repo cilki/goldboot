@@ -6,7 +6,7 @@
 use crate::builder::session::BuildSession;
 use anyhow::{Result, bail};
 use std::{
-    io::Read,
+    io::{Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     sync::{Arc, Mutex},
@@ -21,22 +21,24 @@ use tracing::{debug, trace};
 #[derive(Clone)]
 pub struct SerialConnection {
     buffer: Arc<Mutex<String>>,
+    stream: Arc<UnixStream>,
 }
 
 impl SerialConnection {
     pub fn connect(socket_path: &Path, session: Arc<BuildSession>) -> Result<Self> {
         debug!(socket = ?socket_path, "Connecting to serial console socket");
-        let mut stream = UnixStream::connect(socket_path)?;
+        let stream = Arc::new(UnixStream::connect(socket_path)?);
 
         let buffer = Arc::new(Mutex::new(String::new()));
         {
             let buffer = buffer.clone();
+            let stream = stream.clone();
 
             // The thread exits once QEMU stops and closes the socket
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 4096];
                 loop {
-                    match stream.read(&mut chunk) {
+                    match (&*stream).read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let text = String::from_utf8_lossy(&chunk[..n]);
@@ -49,7 +51,18 @@ impl SerialConnection {
             });
         }
 
-        Ok(Self { buffer })
+        Ok(Self { buffer, stream })
+    }
+
+    /// Whether the guest wrote the given text since the last match.
+    pub fn contains(&self, text: &str) -> bool {
+        self.buffer.lock().unwrap().contains(text)
+    }
+
+    /// Type a line of text on the serial console.
+    pub fn enter(&self, text: &str) -> Result<()> {
+        (&*self.stream).write_all(format!("{text}\n").as_bytes())?;
+        Ok(())
     }
 
     /// Wait for text matching the given regex to appear on the serial console.
@@ -113,6 +126,38 @@ impl SerialConnection {
             total_count += 1;
             std::thread::sleep(Duration::from_millis(500));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+    };
+
+    #[test]
+    fn questions_on_the_console_are_answered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("serial.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let serial = SerialConnection::connect(&socket, BuildSession::new(false))?;
+        let (mut guest, _) = listener.accept()?;
+
+        assert!(!serial.contains("passphrase for"));
+        guest.write_all(b"Please enter passphrase for disk (root): ")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !serial.contains("passphrase for") {
+            assert!(Instant::now() < deadline, "the question never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        serial.enter("it's \"secret\"")?;
+        let mut answer = String::new();
+        BufReader::new(guest).read_line(&mut answer)?;
+        assert_eq!(answer, "it's \"secret\"\n");
         Ok(())
     }
 }
