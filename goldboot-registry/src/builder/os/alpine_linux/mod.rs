@@ -295,9 +295,11 @@ iface eth0 inet dhcp
 			enter!("export DNSOPTS='1.1.1.1'"),
 			enter!(format!("export TIMEZONEOPTS='-z {}'", self.timezone.0)),
 			enter!("export PROXYOPTS='none'"),
-			// First mirror = the official CDN; random mirrors (-r) fail often.
-			// Enable the community repository too (sudo and many packages
-			// live there).
+			// The first mirror is the official CDN; random mirrors (-r) fail
+			// often. setup-alpine downloads the list unless it's given one,
+			// and can't install anything when that fails. Enable the community
+			// repository too (sudo and many packages live there).
+			enter!("export MIRRORS='http://cdn.alpinelinux.org/'"),
 			enter!("export APKREPOSOPTS='-c -1'"),
 			enter!("export SSHDOPTS='-c openssh'"),
 			// setup-alpine skips NTP under KVM, so it's set up after the install
