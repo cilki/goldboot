@@ -6,6 +6,9 @@
 //! deleted along with the rest of the VM's files when the VM stops. The raw
 //! disks are read-only, cached, and shared by every VM of the same image; a
 //! cached disk is deleted once its image is no longer in the library.
+//!
+//! A VM only runs while someone is looking at it: it stops once the last
+//! client of its display disconnects, or when none connects in time.
 
 use crate::{
     api::{ApiError, images::existing_image},
@@ -28,6 +31,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fs::File,
+    net::{Ipv4Addr, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -45,6 +49,10 @@ const MAX_FINISHED_VMS: usize = 10;
 /// How often a VM's thread checks whether it was asked to stop.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long a running VM waits for the first client of its display before
+/// it's stopped: whoever started it is gone.
+const VIEWER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How to reach a running VM from the registry host.
 #[derive(Clone, Debug)]
 pub struct RunningVm {
@@ -53,11 +61,46 @@ pub struct RunningVm {
     pub qmp_socket: PathBuf,
 }
 
+/// The clients of a VM's display.
+#[derive(Default)]
+struct Viewers {
+    /// How many are connected
+    connected: usize,
+    /// Whether one ever connected
+    seen: bool,
+    /// When the VM started running
+    running_since: Option<Instant>,
+}
+
+impl Viewers {
+    /// Whether nobody is looking at the VM anymore, or ever did in the time
+    /// they had.
+    fn gone(&self, now: Instant) -> bool {
+        if self.connected > 0 {
+            return false;
+        }
+        self.seen
+            || self
+                .running_since
+                .is_some_and(|since| now.duration_since(since) >= VIEWER_TIMEOUT)
+    }
+}
+
+/// A client of a VM's display. The VM stops once its last one is dropped.
+pub struct Viewer(Arc<TestVm>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().viewers.connected -= 1;
+    }
+}
+
 struct Inner {
     /// What clients are told, except for the CPU usage
     status: TestVmStatus,
     running: Option<RunningVm>,
     cpu: CpuSampler,
+    viewers: Viewers,
 }
 
 /// A VM booted from an image in the library.
@@ -86,6 +129,7 @@ impl TestVm {
                 },
                 running: None,
                 cpu: CpuSampler::default(),
+                viewers: Viewers::default(),
             }),
             stop: AtomicBool::new(false),
             id,
@@ -122,6 +166,19 @@ impl TestVm {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// Count a client of the VM's display, for as long as the result lives.
+    pub fn attach(self: &Arc<Self>) -> Viewer {
+        let mut inner = self.inner.lock().unwrap();
+        inner.viewers.connected += 1;
+        inner.viewers.seen = true;
+        Viewer(self.clone())
+    }
+
+    /// Whether the VM's display has no clients left, or got none in time.
+    fn abandoned(&self) -> bool {
+        self.inner.lock().unwrap().viewers.gone(Instant::now())
+    }
+
     /// Capture the VM's screen.
     pub fn screen(&self) -> Result<VncScreenshot> {
         let vm = self
@@ -152,6 +209,7 @@ impl TestVm {
         inner.status.state = TestVmState::Running;
         inner.status.progress = None;
         inner.running = Some(vm);
+        inner.viewers.running_since = Some(Instant::now());
     }
 
     fn finish(&self, result: &Result<()>) {
@@ -506,18 +564,23 @@ impl VmManager {
             .stderr(log)
             .spawn()
             .context("failed to start QEMU")?;
-        info!(vm = %vm.id, pid = child.id(), vnc_port, "Test VM running");
+        info!(vm = %vm.id, pid = child.id(), vnc_port, "Test VM started");
 
-        vm.set_running(RunningVm {
-            pid: child.id(),
-            vnc_port,
-            qmp_socket: qmp_socket.clone(),
-        });
-
+        let mut listening = false;
         let mut disk_checked = Instant::now();
         let exit = loop {
             if let Some(exit) = qemu::qemu_exit(child.id(), &log_path) {
                 break exit;
+            }
+            // Only running once its display can be opened: a client that
+            // tried before that would be the VM's last
+            if !listening && TcpStream::connect((Ipv4Addr::LOCALHOST, vnc_port)).is_ok() {
+                listening = true;
+                vm.set_running(RunningVm {
+                    pid: child.id(),
+                    vnc_port,
+                    qmp_socket: qmp_socket.clone(),
+                });
             }
             if disk_checked.elapsed() >= qemu::DISK_CHECK_INTERVAL {
                 disk_checked = Instant::now();
@@ -527,6 +590,11 @@ impl VmManager {
                 }
             }
             if vm.stop_requested() {
+                child.kill().unwrap_or_default();
+                break Ok(());
+            }
+            if vm.abandoned() {
+                info!(vm = %vm.id, "Nobody is looking at the test VM; stopping it");
                 child.kill().unwrap_or_default();
                 break Ok(());
             }
@@ -648,6 +716,38 @@ mod tests {
         };
         assert!(message.contains("encrypted"), "{message}");
         assert!(manager.list().is_empty());
+    }
+
+    #[test]
+    fn vms_stop_once_nobody_looks_at_them() {
+        let vm = Arc::new(TestVm::new("abc".into(), "img".into(), "v1".into()));
+        let gone_after = |vm: &TestVm, time: Duration| {
+            let inner = vm.inner.lock().unwrap();
+            let since = inner.viewers.running_since.unwrap_or_else(Instant::now);
+            inner.viewers.gone(since + time)
+        };
+
+        // Not while the disk is prepared, however long that takes
+        assert!(!gone_after(&vm, VIEWER_TIMEOUT * 10));
+
+        vm.set_running(RunningVm {
+            pid: 0,
+            vnc_port: 0,
+            qmp_socket: PathBuf::new(),
+        });
+        assert!(!vm.abandoned());
+        assert!(!gone_after(&vm, VIEWER_TIMEOUT - Duration::from_secs(1)));
+        // Whoever started it never opened its display
+        assert!(gone_after(&vm, VIEWER_TIMEOUT));
+
+        // It lasts as long as its display has a client
+        let first = vm.attach();
+        let second = vm.attach();
+        assert!(!gone_after(&vm, VIEWER_TIMEOUT * 10));
+        drop(first);
+        assert!(!vm.abandoned());
+        drop(second);
+        assert!(vm.abandoned());
     }
 
     #[test]

@@ -11,8 +11,9 @@ export struct ListItem {
     // Something is going on that has nothing to show yet, e.g. a build
     // before its VM is up. Shown instead of the thumbnail and icon.
     spinner: bool,
-    // Small label under the icon, e.g. the architecture
+    // Small label under the icon, e.g. the architecture, and its color
     badge: string,
+    badge-color: color,
     title: string,
     // Highlighted text after the title, e.g. where the image comes from
     tag: string,
@@ -32,11 +33,27 @@ export struct InfoRow {
     warn: bool,
 }
 
+// A colored label of an image: its architecture, or the OS of one of its
+// elements.
+export struct Label {
+    text: string,
+    color: color,
+}
+
+// What a hotkey stands out as: one that leads to overwriting something, or
+// one that's safe to try.
+export enum HotkeyTone {
+    normal,
+    danger,
+    safe,
+}
+
 // A key and what it does. Clicking it does the same as pressing the key.
 export struct Hotkey {
     key: string,
     label: string,
     action: string,
+    tone: HotkeyTone,
 }
 
 // What every page has.
@@ -170,19 +187,80 @@ export component Spinner inherits Rectangle {
     }
 }
 
-component Badge inherits Rectangle {
-    in property <string> text;
+// The label of an architecture: a filled tag.
+export component ArchLabel inherits Rectangle {
+    in property <Label> label;
+    in property <length> font-size: 10px;
 
-    background: Theme.badge;
+    background: root.label.color.mix(Theme.background, 0.35);
     border-radius: 4px;
-    width: label.preferred-width + 8px;
-    height: label.preferred-height + 2px;
+    width: text.preferred-width + 8px;
+    height: text.preferred-height + 2px;
 
-    label := Text {
-        text: root.text;
-        color: Theme.badge-text;
+    text := Text {
+        text: root.label.text;
+        color: root.label.color;
         font-family: Theme.mono;
-        font-size: 10px;
+        font-size: root.font-size;
+    }
+}
+
+// The label of an element's OS: an outlined pill with a dot of its color.
+export component ElementLabel inherits Rectangle {
+    in property <Label> label;
+
+    background: root.label.color.with-alpha(0.12);
+    border-width: 1px;
+    border-color: root.label.color.with-alpha(0.8);
+    border-radius: self.height / 2;
+    width: content.preferred-width;
+    height: content.preferred-height;
+
+    content := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: 6px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.label.color;
+            }
+        }
+        Text {
+            text: root.label.text;
+            color: root.label.color.mix(Theme.text, 0.6);
+            font-size: 12px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The labels of an image: its architecture, then the OS of each element.
+export component ImageLabels inherits HorizontalLayout {
+    in property <Label> arch;
+    in property <[Label]> elements;
+
+    alignment: start;
+    spacing: 6px;
+
+    if root.arch.text != "": VerticalLayout {
+        alignment: center;
+
+        ArchLabel {
+            label: root.arch;
+            font-size: 12px;
+        }
+    }
+    for element in root.elements: ElementLabel {
+        label: element;
     }
 }
 
@@ -241,8 +319,8 @@ component ListRow inherits Rectangle {
             if root.item.badge != "": HorizontalLayout {
                 alignment: center;
 
-                Badge {
-                    text: root.item.badge;
+                ArchLabel {
+                    label: { text: root.item.badge, color: root.item.badge-color };
                 }
             }
         }
@@ -352,12 +430,14 @@ export component HotkeyBar inherits HorizontalLayout {
     alignment: start;
 
     for hotkey in Ui.hotkeys: Rectangle {
+        property <color> tone: hotkey.tone == HotkeyTone.danger ? Theme.danger : hotkey.tone == HotkeyTone.safe ? Theme.success : Theme.text-secondary;
+
         width: label.preferred-width;
         height: label.preferred-height;
 
         label := Text {
             text: "[" + hotkey.key + "] " + hotkey.label;
-            color: touch.has-hover ? Theme.accent : Theme.text-secondary;
+            color: !touch.has-hover ? parent.tone : hotkey.tone == HotkeyTone.normal ? Theme.accent : parent.tone.brighter(0.4);
             font-family: Theme.mono;
             font-weight: 700;
         }
@@ -371,16 +451,43 @@ export component HotkeyBar inherits HorizontalLayout {
     }
 }
 
+// Labelled values, one under the other.
+export component InfoRows inherits VerticalLayout {
+    in property <[InfoRow]> rows;
+
+    spacing: 8px;
+    alignment: start;
+
+    for row in root.rows: HorizontalLayout {
+        spacing: 12px;
+
+        Text {
+            width: 110px;
+            text: row.label;
+            color: Theme.text-secondary;
+            font-size: 12px;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: row.value;
+            color: row.warn ? Theme.danger : Theme.text;
+            font-family: Theme.mono;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // A box of labelled values, like the details of an image or a device.
 export component InfoPanel inherits Rectangle {
     in property <string> title;
     // A name for Icons.get, shown before the heading
     in property <string> icon;
     in property <string> heading;
+    // The labels of an image, under the heading
+    in property <Label> arch;
+    in property <[Label]> elements;
     in property <[InfoRow]> rows;
-    // A picture under the rows, e.g. the screen an image was built with,
-    // unless it's empty
-    in property <image> screenshot;
 
     background: Theme.panel;
     border-width: 3px;
@@ -414,28 +521,12 @@ export component InfoPanel inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        for row in root.rows: HorizontalLayout {
-            spacing: 12px;
-
-            Text {
-                width: 110px;
-                text: row.label;
-                color: Theme.text-secondary;
-                font-size: 12px;
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: row.value;
-                color: row.warn ? Theme.danger : Theme.text;
-                font-family: Theme.mono;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
+        if root.arch.text != "" || root.elements.length > 0: ImageLabels {
+            arch: root.arch;
+            elements: root.elements;
         }
-        if root.screenshot.width > 0: Image {
-            source: root.screenshot;
-            height: min(270px, self.width * self.source.height / max(1, self.source.width));
-            image-fit: contain;
+        InfoRows {
+            rows: root.rows;
         }
     }
 }

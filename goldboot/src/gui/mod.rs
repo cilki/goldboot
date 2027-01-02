@@ -7,6 +7,7 @@ mod block_grid;
 mod console;
 mod display;
 mod format;
+mod labels;
 pub mod state;
 #[cfg(feature = "debug-shell")]
 mod terminal;

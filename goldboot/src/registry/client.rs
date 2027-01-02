@@ -486,6 +486,10 @@ impl Client {
         Ok(self.post("vms", &request, None)?.json()?)
     }
 
+    pub fn vm(&self, id: &str) -> Result<TestVmStatus> {
+        self.get_json(&format!("vms/{id}"))
+    }
+
     pub fn stop_vm(&self, id: &str) -> Result<()> {
         self.delete(&format!("vms/{id}"))
     }

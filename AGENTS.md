@@ -14,7 +14,8 @@ the registry over HTTP and never launches it.
   `nix run .#run-uki` in `goldboot/` boots it in QEMU
 - `goldboot-registry/` — the daemon: HTTP API (`src/api/`), build manager
   (`src/builds.rs`), test VMs booted from library images (`src/vms.rs`, with
-  the VNC-to-WebSocket display bridge in `src/display.rs`), image storage, PXE
+  the VNC-to-WebSocket display bridge in `src/display.rs`), which only last
+  while a client has their display open, image storage, PXE
 - `goldboot-registry/src/builder/` — everything that builds: QEMU, VNC, serial,
   the guest agent and SSH, and the OS definitions
 - `goldboot-agent/` — the C program build VMs run in place of an SSH server

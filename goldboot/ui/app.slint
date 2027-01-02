@@ -1,6 +1,6 @@
 import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Background, Dialog, DialogTitle, Hotkey, HotkeyBar, InfoRow, List, ListItem, Ui } from "widgets.slint";
+import { Background, Dialog, DialogTitle, Hotkey, HotkeyBar, HotkeyTone, InfoRow, Label, List, ListItem, Ui } from "widgets.slint";
 import { Apply, ApplyPage, ConfirmPage, Console, ConsolePage, ImagePage, ListPage, Selection } from "pages.slint";
 
 import "fonts/Inter-VariableFont.ttf";
@@ -8,7 +8,7 @@ import "fonts/DejaVuSansMono.ttf";
 
 // What the pages and dialogs show is in globals, which Rust sets, and which
 // call it back
-export { Apply, Console, Hotkey, InfoRow, List, ListItem, Selection, Ui }
+export { Apply, Console, Hotkey, HotkeyTone, InfoRow, Label, List, ListItem, Selection, Ui }
 
 @rust-attr(derive(Eq, Hash))
 export enum Page {

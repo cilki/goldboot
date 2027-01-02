@@ -85,10 +85,14 @@ pub fn media_icon(media_type: &block_utils::MediaType) -> &'static str {
     }
 }
 
+/// The CPU a VM uses, in percent of one host CPU.
+pub fn cpu(usage: f32) -> String {
+    format!("CPU {usage:.0}%")
+}
+
 /// What a VM is doing, followed by the CPU it uses if that's known.
 fn with_cpu(detail: String, cpu_usage: Option<f32>) -> String {
-    let cpu = cpu_usage.map(|cpu| format!("CPU {cpu:.0}%"));
-    [detail, cpu.unwrap_or_default()]
+    [detail, cpu_usage.map(cpu).unwrap_or_default()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -115,28 +119,13 @@ pub fn build_state(build: &BuildStatus) -> &'static str {
     }
 }
 
-pub fn vm_state(vm: &TestVmStatus) -> &'static str {
-    match vm.state {
-        TestVmState::Preparing => "preparing",
-        TestVmState::Running => "running",
-        TestVmState::Stopped => "stopped",
-        TestVmState::Failed => "failed",
-    }
-}
-
-/// What a test VM is doing, or why it stopped.
+/// What a test VM is waiting for before it runs.
 pub fn vm_detail(vm: &TestVmStatus) -> String {
-    let detail = match (&vm.error, vm.state, vm.progress) {
-        (Some(error), _, _) => format!("Error: {error}"),
-        (None, TestVmState::Preparing, Some(progress)) => {
-            format!("Expanding the image: {progress}%")
-        }
-        (None, TestVmState::Preparing, None) => "Preparing the disk".into(),
-        (None, TestVmState::Running, _) => "Enter to open its console, S to stop it".into(),
-        (None, TestVmState::Stopped, _) => "Stopped; its changes were discarded".into(),
+    match (vm.state, vm.progress) {
+        (TestVmState::Preparing, Some(progress)) => format!("Expanding the image: {progress}%"),
+        (TestVmState::Preparing, None) => "Preparing the disk".into(),
         _ => String::new(),
-    };
-    with_cpu(detail, vm.cpu_usage)
+    }
 }
 
 #[cfg(test)]
@@ -209,16 +198,20 @@ mod tests {
                 "id": "abc", "name": "alpine", "tag": "v1", "state": "preparing",
                 "progress": 42, "error": null, "created": 1, "finished": null
             }, {
-                "id": "ghi", "name": "debian", "tag": "v2", "state": "failed",
-                "error": "QEMU exited", "created": 1, "finished": 2
+                "id": "def", "name": "alpine", "tag": "v1", "state": "preparing",
+                "error": null, "created": 1, "finished": null
+            }, {
+                "id": "ghi", "name": "debian", "tag": "v2", "state": "running",
+                "error": null, "cpu_usage": 136.6, "created": 1, "finished": null
             }]}"#,
         )
         .unwrap();
-        let [preparing, failed] = &vms.vms[..] else {
-            panic!("expected two VMs");
+        let [expanding, preparing, running] = &vms.vms[..] else {
+            panic!("expected three VMs");
         };
-        assert_eq!(vm_detail(preparing), "Expanding the image: 42%");
-        assert_eq!(vm_state(failed), "failed");
-        assert_eq!(vm_detail(failed), "Error: QEMU exited");
+        assert_eq!(vm_detail(expanding), "Expanding the image: 42%");
+        assert_eq!(vm_detail(preparing), "Preparing the disk");
+        assert_eq!(vm_detail(running), "");
+        assert_eq!(cpu(running.cpu_usage.unwrap()), "CPU 137%");
     }
 }

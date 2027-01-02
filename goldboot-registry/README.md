@@ -100,11 +100,16 @@ duration is `expected_duration`, next to the `elapsed` time of this one and the
 ### Test VMs
 
 To try an image out before deploying it to hardware, select it in the
-`goldboot` UI and choose **Test in a VM**, then open the VM's console to see
-its screen and use it with your keyboard and mouse. Nothing the guest writes is
-kept: the VM boots from a qcow2 overlay whose backing file is the image, and
-the overlay is deleted as soon as the VM stops (when the guest powers off, or
-on **Stop and discard**).
+`goldboot` UI and press **T** (Test), which boots it in a VM and opens the VM's
+console to see its screen and use it with your keyboard and mouse. Nothing the
+guest writes is kept: the VM boots from a qcow2 overlay whose backing file is
+the image, and the overlay is deleted as soon as the VM stops.
+
+A VM only lasts as long as its console is open. Leaving the console stops it,
+as does the guest powering off. The registry also stops a VM once the last
+client of its display has disconnected (or stopped answering for 20 seconds),
+and one whose display nobody opens within 30 seconds of it starting to run, so
+a client that crashes or loses its connection leaves nothing running.
 
 A VM gets the same virtual hardware the image was built on (virtio for Linux,
 IDE and e1000e for Windows) and a fresh UEFI variable store, like the empty
@@ -117,8 +122,8 @@ The API behind it:
 
 - `POST /v1/vms` with `{"name": ..., "tag": ...}` boots an image, and
   `GET /v1/vms` and `GET /v1/vms/{id}` report the VMs (`preparing` while the
-  image is expanded, with its `progress`, then `running`, then `stopped` or
-  `failed`).
+  image is expanded, with its `progress`, then `running` once its display can
+  be opened, with its `cpu_usage`, then `stopped` or `failed`).
 - `DELETE /v1/vms/{id}` stops a VM, and `POST /v1/vms/{id}/power` with
   `{"action": "reset"}` or `{"action": "powerdown"}` presses its reset or
   power button.
@@ -130,8 +135,9 @@ The API behind it:
   `{"type": "key", "keysym": ..., "down": ...}` with an X11 keysym,
   `{"type": "pointer", "x": ..., "y": ..., "buttons": ...}`, and
   `{"type": "chord", "keys": "ctrl+alt+delete"}` for key combinations the
-  client's own system would act on. A reverse proxy must pass WebSocket upgrades on
-  (see the nginx example in the top-level README).
+  client's own system would act on. The registry also sends WebSocket pings,
+  which a client must answer to keep its VM. A reverse proxy must pass
+  WebSocket upgrades on (see the nginx example in the top-level README).
 
 ### PXE netboot
 

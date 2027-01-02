@@ -1,6 +1,6 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Bar, Choice, Dialog, DialogTitle, Header, Hotkey, InfoPanel, InfoRow, List, Prompt, SelectList, Ui } from "widgets.slint";
+import { Bar, Choice, Dialog, DialogTitle, Header, Hotkey, ImageLabels, InfoPanel, InfoRow, InfoRows, Label, List, Prompt, SelectList, Ui } from "widgets.slint";
 
 // A prompt above a list to choose from: images, devices, or bootloaders.
 export component ListPage inherits VerticalLayout {
@@ -35,6 +35,10 @@ export component ListPage inherits VerticalLayout {
 export global Selection {
     in property <string> image-heading;
     in property <[InfoRow]> image-info;
+    // The image's architecture, unless its text is empty, and the OS of each
+    // of its elements
+    in property <Label> image-arch;
+    in property <[Label]> image-elements;
     // The screen the image was built with, or an empty image
     in property <image> image-screenshot;
     in property <string> device-heading;
@@ -45,7 +49,74 @@ export global Selection {
     in property <string> confirm-key;
 }
 
-// An image, and what can be done with it: deploy it, or try it in a VM.
+// The selected image: the screen it was built with and its labels on one
+// side, its details on the other.
+component ImagePanel inherits Rectangle {
+    background: Theme.panel;
+    border-width: 3px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        alignment: start;
+
+        Text {
+            text: "Image";
+            color: Theme.accent;
+            font-weight: 700;
+            font-size: 13px;
+        }
+        Text {
+            text: Selection.image-heading;
+            color: Theme.text;
+            font-weight: 700;
+            font-size: 14px;
+        }
+        HorizontalLayout {
+            padding-top: 6px;
+            spacing: 24px;
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                min-width: 240px;
+                preferred-width: 520px;
+                max-width: 520px;
+                alignment: start;
+                spacing: 10px;
+
+                if Selection.image-screenshot.width > 0: Image {
+                    source: Selection.image-screenshot;
+                    height: min(400px, self.width * self.source.height / self.source.width);
+                    image-fit: contain;
+                }
+                // The same space, so the page doesn't move once it's loaded
+                if Selection.image-screenshot.width == 0: Rectangle {
+                    height: self.width * 0.625;
+                    background: #00000050;
+                    border-radius: 4px;
+
+                    Text {
+                        text: "No screenshot";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                }
+                ImageLabels {
+                    arch: Selection.image-arch;
+                    elements: Selection.image-elements;
+                }
+            }
+            InfoRows {
+                horizontal-stretch: 1;
+                rows: Selection.image-info;
+            }
+        }
+    }
+}
+
+// An image. What can be done with it is in the hotkeys: deploy it, or try it
+// in a VM.
 export component ImagePage inherits VerticalLayout {
     Header { }
     Prompt {
@@ -56,21 +127,11 @@ export component ImagePage inherits VerticalLayout {
         padding: 20px;
         padding-top: 10px;
         padding-bottom: 0;
-        spacing: 16px;
         vertical-stretch: 1;
 
-        InfoPanel {
-            max-width: 480px;
-            preferred-width: 480px;
-            horizontal-stretch: 1;
-            title: "Image";
-            heading: Selection.image-heading;
-            rows: Selection.image-info;
-            screenshot: Selection.image-screenshot;
-        }
-        SelectList {
-            max-width: 620px;
-            preferred-width: 620px;
+        ImagePanel {
+            max-width: 1100px;
+            preferred-width: 1100px;
             horizontal-stretch: 1;
         }
     }
@@ -96,6 +157,8 @@ export component ConfirmPage inherits VerticalLayout {
             horizontal-stretch: 1;
             title: "Image";
             heading: Selection.image-heading;
+            arch: Selection.image-arch;
+            elements: Selection.image-elements;
             rows: Selection.image-info;
         }
         InfoPanel {
@@ -319,7 +382,13 @@ export global Console {
     in property <string> title;
     // Connection state of the display
     in property <string> status;
+    // How much CPU the VM uses, e.g. "CPU 137%", while that's known
+    in property <string> cpu;
     in property <image> screen;
+    // What the VM is waiting for before it has a screen to show, if not
+    // empty, and how far along that is: 0 to 1, or negative when unknown
+    in property <string> waiting;
+    in property <float> progress: -1;
 
     // The text of a key, and whether it went down
     callback key(string, bool);
@@ -332,16 +401,17 @@ export global Console {
     callback blur();
 }
 
-// A test VM's screen, full size, passing on keyboard and pointer input.
+// A test VM's screen, full size, passing on keyboard and pointer input. The
+// VM only lasts as long as the page is open.
 export component ConsolePage inherits VerticalLayout {
     HorizontalLayout {
         padding: 8px;
         spacing: 8px;
 
         Button {
-            text: "Back";
+            text: "Stop";
             clicked => {
-                Ui.action("console-back");
+                Ui.action("console-stop");
             }
         }
         Text {
@@ -356,6 +426,13 @@ export component ConsolePage inherits VerticalLayout {
             color: Theme.text-secondary;
             vertical-alignment: center;
             horizontal-stretch: 1;
+        }
+        if Console.cpu != "": Text {
+            text: Console.cpu;
+            color: Theme.accent;
+            font-family: Theme.mono;
+            font-weight: 700;
+            vertical-alignment: center;
         }
         Button {
             text: "Ctrl+Alt+Del";
@@ -378,12 +455,6 @@ export component ConsolePage inherits VerticalLayout {
                 keys.focus();
             }
         }
-        Button {
-            text: "Stop and discard";
-            clicked => {
-                Ui.action("console-stop");
-            }
-        }
     }
 
     Rectangle {
@@ -395,6 +466,23 @@ export component ConsolePage inherits VerticalLayout {
             height: parent.height;
             source: Console.screen;
             image-fit: contain;
+        }
+
+        if Console.waiting != "": VerticalLayout {
+            width: 360px;
+            alignment: center;
+            spacing: 12px;
+
+            Text {
+                text: Console.waiting;
+                color: Theme.text;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+            Bar {
+                value: Console.progress;
+                busy: Console.progress < 0;
+            }
         }
 
         keys := FocusScope {
@@ -434,7 +522,7 @@ export component ConsolePage inherits VerticalLayout {
     }
 
     Text {
-        text: "Tap Right Ctrl to leave the console";
+        text: "Tap Right Ctrl to stop the VM and leave its console";
         color: Theme.text-secondary;
         font-size: 11px;
         horizontal-alignment: center;

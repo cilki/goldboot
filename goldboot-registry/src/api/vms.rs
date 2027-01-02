@@ -19,7 +19,10 @@ use axum::{
 use goldboot::registry::protocol::{
     DisplayInput, PowerRequest, StartTestVmRequest, TestVmListResponse, TestVmStatus,
 };
-use std::sync::{Arc, mpsc};
+use std::{
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
 use tracing::{debug, info, warn};
 
 pub fn router() -> Router {
@@ -103,19 +106,43 @@ pub async fn power(
 }
 
 /// `GET /v1/vms/:id/display` — a WebSocket carrying the VM's screen one way
-/// and keyboard and pointer input the other (see [`display`]).
+/// and keyboard and pointer input the other (see [`display`]). The VM stops
+/// once its last client disconnects.
 pub async fn display(
     manager: Extension<Arc<VmManager>>,
     Path(id): Path<String>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
-    let vm = find(&manager, &id)?
+    let vm = find(&manager, &id)?;
+    let vnc_port = vm
         .running()
-        .ok_or_else(|| ApiError::conflict("the VM isn't running"))?;
+        .ok_or_else(|| ApiError::conflict("the VM isn't running"))?
+        .vnc_port;
     match upgrade {
-        Ok(upgrade) => Ok(upgrade.on_upgrade(move |socket| serve_display(socket, vm.vnc_port))),
+        Ok(upgrade) => Ok(upgrade.on_upgrade(move |socket| async move {
+            // Only a client that got this far counts: one that gave up on
+            // the handshake would otherwise stop the VM
+            let _viewer = vm.attach();
+            serve_display(socket, vnc_port).await
+        })),
         Err(rejection) => Ok(rejection.into_response()),
     }
+}
+
+/// How often a display client is pinged
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a display client can stay silent, or take to accept a message,
+/// before it's taken to be gone. Clients answer pings, so only one that
+/// vanished without closing the connection is.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Send a message to a display client. Returns whether it got through.
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(CLIENT_TIMEOUT, socket.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn serve_display(mut socket: WebSocket, vnc_port: u16) {
@@ -124,31 +151,46 @@ async fn serve_display(mut socket: WebSocket, vnc_port: u16) {
     let bridge =
         tokio::task::spawn_blocking(move || display::bridge(vnc_port, input_rx, output_tx));
 
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
             message = output.recv() => match message {
                 Some(message) => {
-                    if socket.send(Message::Binary(message.into())).await.is_err() {
+                    if !send(&mut socket, Message::Binary(message.into())).await {
                         break;
                     }
                 }
                 // The bridge ended: the VM is gone
                 None => {
-                    let _ = socket.send(Message::Close(None)).await;
+                    send(&mut socket, Message::Close(None)).await;
                     break;
                 }
             },
-            message = socket.recv() => match message {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str::<DisplayInput>(&text) {
-                    Ok(event) => {
-                        if input.send(event).is_err() {
-                            break;
+            message = socket.recv() => {
+                let Some(Ok(message)) = message else { break };
+                heard = Instant::now();
+                match message {
+                    Message::Text(text) => match serde_json::from_str::<DisplayInput>(&text) {
+                        Ok(event) => {
+                            if input.send(event).is_err() {
+                                break;
+                            }
                         }
-                    }
-                    Err(e) => debug!("Ignoring display input: {e}"),
-                },
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
+                        Err(e) => debug!("Ignoring display input: {e}"),
+                    },
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            },
+            _ = ping.tick() => {
+                if heard.elapsed() >= CLIENT_TIMEOUT {
+                    info!("Display client stopped answering");
+                    break;
+                }
+                if !send(&mut socket, Message::Ping(Default::default())).await {
+                    break;
+                }
             },
         }
     }

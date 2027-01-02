@@ -21,6 +21,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 pub enum Update {
     Frame(SharedPixelBuffer<Rgba8Pixel>),
     Status(String),
+    /// The display is gone, though the console wasn't closed: the VM is
+    /// over, unless this says why the connection failed
+    Closed(Option<String>),
 }
 
 /// An open console. Dropping it closes the display.
@@ -43,12 +46,13 @@ impl Session {
         let (input, input_rx) = mpsc::channel();
         let vm = id.clone();
         std::thread::spawn(move || {
-            let status = match run(&client, &vm, input_rx, &update) {
-                Ok(()) => return,
-                Err(e) => format!("Disconnected: {e}"),
+            let failure = match run(&client, &vm, input_rx, &update) {
+                Ok(true) => return,
+                Ok(false) => None,
+                Err(e) => Some(format!("{e:#}")),
             };
-            debug!(vm, status, "Display closed");
-            update(Update::Status(status));
+            debug!(vm, ?failure, "Display closed");
+            update(Update::Closed(failure));
         });
         Self {
             id,
@@ -159,13 +163,13 @@ impl Drop for Session {
 }
 
 /// Pass the display's screen to the UI and the UI's input to the display
-/// until either side closes it.
+/// until either side closes it. Returns whether the UI did.
 fn run(
     client: &Client,
     id: &str,
     input: mpsc::Receiver<DisplayInput>,
     update: &impl Fn(Update),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut socket = client.open_display(id, POLL)?;
     update(Update::Status("Connected".into()));
 
@@ -178,7 +182,7 @@ fn run(
                 display::apply(&mut screen, &bytes)?;
                 dirty = true;
             }
-            Ok(Message::Close(_)) => anyhow::bail!("the VM isn't running"),
+            Ok(Message::Close(_)) => return Ok(false),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
                 if matches!(
@@ -186,7 +190,7 @@ fn run(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                anyhow::bail!("the VM isn't running")
+                return Ok(false);
             }
             Err(e) => return Err(e.into()),
         }
@@ -207,7 +211,7 @@ fn run(
                 // The console was closed
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let _ = socket.close(None);
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }

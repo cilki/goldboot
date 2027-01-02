@@ -6,8 +6,8 @@
 //! its results back with [`post`].
 
 use super::{
-    App, Apply, Console, Hotkey, InfoRow, List, ListItem, LoginForm, Options, Page, Selection, Ui,
-    block_grid, console, display, format,
+    App, Apply, Console, Hotkey, HotkeyTone, InfoRow, Label, List, ListItem, LoginForm, Options,
+    Page, Selection, Ui, block_grid, console, display, format, labels,
     state::{AppState, BlockState, SelectedImage, scan_block_devices, scan_local_images},
 };
 use crate::registry::{
@@ -30,11 +30,15 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 
-/// How often the registry's library, builds, and VMs are refreshed
+/// How often the registry's library and builds are refreshed, and the state
+/// of the test VM on show
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How often the progress of a write is redrawn
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long closing the UI waits for the registry to stop the test VM on show
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the bootloader menu waits before booting an OS that's on a disk
 #[cfg(feature = "uki")]
@@ -76,7 +80,7 @@ fn with(f: impl FnOnce(&mut Controller) + 'static) {
 /// Like [`with`], with the console on show.
 fn with_console(f: impl FnOnce(&mut console::Session) + 'static) {
     with(|c| {
-        c.console.as_mut().map(f);
+        c.test.as_mut().and_then(|t| t.console.as_mut()).map(f);
     })
 }
 
@@ -113,7 +117,17 @@ enum Event {
         hidden: Option<Row>,
         result: Result<(), String>,
     },
-    VmStarted(TestVmStatus),
+    /// The registry started the VM of a test, or why it didn't
+    VmStarted {
+        /// Which test it was; only the latest counts
+        attempt: u64,
+        result: Result<TestVmStatus, String>,
+    },
+    /// What the registry says of the test VM on show
+    VmStatus {
+        id: String,
+        result: Result<TestVmStatus, String>,
+    },
     /// The screen an image was built with, if it has one, by image id
     Screenshot {
         id: String,
@@ -137,12 +151,10 @@ enum Event {
 struct Snapshot {
     images: Vec<RegistryImageEntry>,
     builds: Vec<BuildStatus>,
-    vms: Vec<TestVmStatus>,
     build_screens: Screens,
-    vm_screens: Screens,
 }
 
-/// The screens of builds or VMs, by id
+/// The screens of builds, by id
 type Screens = HashMap<String, SharedPixelBuffer<Rgba8Pixel>>;
 
 fn images(screens: Screens) -> HashMap<String, Image> {
@@ -157,10 +169,6 @@ fn images(screens: Screens) -> HashMap<String, Image> {
 #[derive(Debug, Clone, PartialEq)]
 enum Row {
     Image(SelectedImage),
-    Deploy,
-    Test,
-    /// A test VM, by id
-    Vm(String),
     /// A device, by name
     Device(String),
     /// A bootloader, by index
@@ -201,6 +209,50 @@ struct BootSetup {
     busy: bool,
     /// What happened to the last one
     status: String,
+}
+
+/// An image being tried out in a VM on the registry, which lasts as long as
+/// its console is on show.
+struct Test {
+    /// The registry the VM is on
+    client: Arc<Client>,
+    /// The VM, once the registry started it
+    id: Option<String>,
+    /// The VM's display, once it runs
+    console: Option<console::Session>,
+    /// The display went away
+    closed: bool,
+    /// Why, if the VM isn't what ended it
+    lost: Option<String>,
+    /// The registry is being asked about the VM
+    polling: bool,
+    last_poll: Option<Instant>,
+}
+
+impl Test {
+    /// Close the console and have the registry stop the VM, which discards
+    /// what it wrote. The result tells when the registry answered.
+    fn stop(self) -> std::sync::mpsc::Receiver<()> {
+        let (done, stopped) = std::sync::mpsc::channel();
+        let Self { client, id, .. } = self;
+        // A VM the registry hasn't started yet is stopped once it has
+        if let Some(id) = id {
+            stop_vm(client, id, Some(done));
+        }
+        stopped
+    }
+}
+
+/// Have the registry stop a test VM, in the background.
+fn stop_vm(client: Arc<Client>, id: String, done: Option<std::sync::mpsc::Sender<()>>) {
+    std::thread::spawn(move || {
+        // It may have stopped by itself
+        match client.stop_vm(&id) {
+            Ok(()) => info!(vm = %id, "Stopped the test VM"),
+            Err(e) => debug!(vm = %id, error = %format!("{e:#}"), "The test VM wasn't stopped"),
+        }
+        drop(done);
+    });
 }
 
 /// A yes-or-no question asked in a dialog.
@@ -249,6 +301,7 @@ struct Models {
     items: Rc<VecModel<ListItem>>,
     hotkeys: Rc<VecModel<Hotkey>>,
     image_info: Rc<VecModel<InfoRow>>,
+    image_elements: Rc<VecModel<Label>>,
     device_info: Rc<VecModel<InfoRow>>,
     apply_speeds: Rc<VecModel<InfoRow>>,
     apply_choices: Rc<VecModel<Hotkey>>,
@@ -273,6 +326,7 @@ fn hotkey(key: &str, label: &str, action: &str) -> Hotkey {
         key: key.into(),
         label: label.into(),
         action: action.into(),
+        tone: HotkeyTone::Normal,
     }
 }
 
@@ -385,16 +439,14 @@ struct Controller {
     /// ignored
     connect_attempt: u64,
     builds: Vec<BuildStatus>,
-    vms: Vec<TestVmStatus>,
     build_screens: HashMap<String, Image>,
-    vm_screens: HashMap<String, Image>,
     /// The screens images were built with, by image id: empty while one is
     /// loading, and for images without one
     screenshots: HashMap<String, Image>,
     /// Why the last refresh failed
     registry_error: Option<String>,
-    /// Rows of test VMs being stopped and images being deleted, hidden until
-    /// the registry no longer reports them
+    /// Rows of images being deleted, hidden until the registry no longer
+    /// reports them
     hidden: Vec<Row>,
     refreshing: bool,
     last_refresh: Option<Instant>,
@@ -417,9 +469,11 @@ struct Controller {
     boot: BootSetup,
     last_progress: Option<Instant>,
 
-    console: Option<console::Session>,
-    /// Open the console of this VM once it's running
-    pending_console: Option<String>,
+    /// The test whose console is on show
+    test: Option<Test>,
+    /// The latest test, so the VM of an earlier one that starts later is
+    /// stopped
+    test_attempt: u64,
 
     #[cfg(feature = "debug-shell")]
     terminal: Option<super::terminal::Terminal>,
@@ -469,7 +523,11 @@ pub fn run(options: Options) -> std::process::ExitCode {
     let result = app.run();
     drop(timer);
     // Close consoles and the debug shell before the event loop goes away
-    CONTROLLER.with(|cell| cell.borrow_mut().take());
+    let controller = CONTROLLER.with(|cell| cell.borrow_mut().take());
+    if let Some(test) = controller.and_then(|c| c.test) {
+        // The registry stops a VM nobody looks at, but not right away
+        let _ = test.stop().recv_timeout(STOP_TIMEOUT);
+    }
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -498,13 +556,7 @@ fn connect_callbacks(app: &App) {
     form.on_edited(|| with(|c| c.sync_login()));
     form.on_connect(|| with(|c| c.login_connect()));
 
-    console.on_key(|text, down| {
-        with(move |c| {
-            if c.console.as_mut().is_some_and(|c| c.key(&text, down)) {
-                c.action("console-back");
-            }
-        })
-    });
+    console.on_key(|text, down| with(move |c| c.console_key(&text, down)));
     console.on_pointer(|x, y, width, height, kind, button| {
         with_console(move |c| c.pointer(x, y, width, height, kind, button))
     });
@@ -567,6 +619,7 @@ impl Controller {
         app.global::<Ui>()
             .set_hotkeys(ModelRc::from(models.hotkeys.clone()));
         selection.set_image_info(ModelRc::from(models.image_info.clone()));
+        selection.set_image_elements(ModelRc::from(models.image_elements.clone()));
         selection.set_device_info(ModelRc::from(models.device_info.clone()));
         apply.set_speeds(ModelRc::from(models.apply_speeds.clone()));
         apply.set_choices(ModelRc::from(models.apply_choices.clone()));
@@ -605,9 +658,7 @@ impl Controller {
             connecting: None,
             connect_attempt: 0,
             builds: Vec::new(),
-            vms: Vec::new(),
             build_screens: HashMap::new(),
-            vm_screens: HashMap::new(),
             screenshots: HashMap::new(),
             registry_error: None,
             hidden: Vec::new(),
@@ -622,8 +673,8 @@ impl Controller {
             next: None,
             boot: BootSetup::default(),
             last_progress: None,
-            console: None,
-            pending_console: None,
+            test: None,
+            test_attempt: 0,
             #[cfg(feature = "debug-shell")]
             terminal: None,
             #[cfg(feature = "debug-shell")]
@@ -633,10 +684,6 @@ impl Controller {
 
     fn client(&self) -> Option<Arc<Client>> {
         self.state.registry_client.clone()
-    }
-
-    fn vm(&self, id: &str) -> Option<&TestVmStatus> {
-        self.vms.iter().find(|vm| vm.id == id)
     }
 
     fn show_error(&mut self, error: impl Into<String>) {
@@ -682,6 +729,13 @@ impl Controller {
             self.refresh();
         }
 
+        if let Some(test) = &self.test
+            && !test.polling
+            && due(test.last_poll, REFRESH_INTERVAL)
+        {
+            self.poll_test();
+        }
+
         if changed {
             self.sync();
         }
@@ -713,7 +767,6 @@ impl Controller {
                         self.state.registry_client = Some(client);
                         self.state.registry_images.clear();
                         self.builds.clear();
-                        self.vms.clear();
                         // Those of the previous registry
                         self.hidden.clear();
                         self.refreshing = false;
@@ -745,15 +798,10 @@ impl Controller {
                                 .images
                                 .iter()
                                 .any(|image| &image.name == name && &image.tag == tag),
-                            Row::Vm(id) => snapshot
-                                .vms
-                                .iter()
-                                .any(|vm| &vm.id == id && vm.state.is_active()),
                             _ => false,
                         });
                         self.state.registry_images = snapshot.images;
                         self.builds = snapshot.builds;
-                        self.vms = snapshot.vms;
                         let mut build_screens = images(snapshot.build_screens);
                         // Keep showing the last screen of the build on show
                         // after its VM shuts down
@@ -764,9 +812,7 @@ impl Controller {
                             build_screens.insert(id.clone(), screen);
                         }
                         self.build_screens = build_screens;
-                        self.vm_screens = images(snapshot.vm_screens);
                         self.follow_build();
-                        self.open_pending_console();
                     }
                     Err(e) => self.registry_error = Some(e),
                 }
@@ -778,19 +824,53 @@ impl Controller {
                 }
                 self.refresh();
             }
-            Event::VmStarted(vm) => {
-                info!(vm = %vm.id, image = %vm.name, tag = %vm.tag, "Started a test VM");
-                self.selections.insert(Page::Image, Row::Vm(vm.id.clone()));
-                self.pending_console = Some(vm.id.clone());
-                self.vms.push(vm);
-                self.refresh();
+            Event::VmStarted { attempt, result } => {
+                let test = self.test.as_mut().filter(|_| attempt == self.test_attempt);
+                match (test, result) {
+                    (Some(test), Ok(vm)) => {
+                        info!(vm = %vm.id, image = %vm.name, tag = %vm.tag, "Started a test VM");
+                        test.id = Some(vm.id.clone());
+                        test.last_poll = Some(Instant::now());
+                        self.show_vm(vm);
+                    }
+                    (Some(_), Err(e)) => self.end_test(Some(e)),
+                    // The console was left before the VM started
+                    (None, Ok(vm)) => {
+                        if let Some(client) = self.client() {
+                            stop_vm(client, vm.id, None);
+                        }
+                    }
+                    (None, Err(_)) => {}
+                }
+            }
+            Event::VmStatus { id, result } => {
+                let Some(test) = self.test.as_mut().filter(|t| t.id.as_ref() == Some(&id)) else {
+                    return;
+                };
+                test.polling = false;
+                match (result, test.closed) {
+                    (Ok(vm), _) => self.show_vm(vm),
+                    (Err(e), true) => {
+                        self.end_test(Some(format!("Lost the test VM's console: {e}")))
+                    }
+                    // Asked again soon
+                    (Err(e), false) => {
+                        debug!(vm = %id, error = %e, "Failed to ask about the test VM");
+                        if test.console.is_none() {
+                            self.app.global::<Console>().set_status(e.into());
+                        }
+                    }
+                }
             }
             Event::Screenshot { id, pixels } => {
                 let screen = pixels.map(Image::from_rgba8).unwrap_or_default();
                 self.screenshots.insert(id, screen);
             }
             Event::Console { id, update } => {
-                let Some(console) = self.console.as_mut().filter(|c| c.id == id) else {
+                let Some(test) = self.test.as_mut() else {
+                    return;
+                };
+                let Some(console) = test.console.as_mut().filter(|c| c.id == id) else {
                     return;
                 };
                 match update {
@@ -802,6 +882,16 @@ impl Controller {
                     }
                     console::Update::Status(status) => {
                         self.app.global::<Console>().set_status(status.into())
+                    }
+                    // What the registry says of the VM tells how it ended
+                    console::Update::Closed(failure) => {
+                        test.console = None;
+                        test.closed = true;
+                        test.lost = failure;
+                        self.app
+                            .global::<Console>()
+                            .set_status("Disconnected".into());
+                        self.poll_test();
                     }
                 }
                 // Frames come often, and nothing else changed
@@ -887,8 +977,6 @@ impl Controller {
                 // succeeds, so the images listed after it include its image
                 let builds = client.list_builds()?;
                 let images = client.list_images()?;
-                // Registries from before test VMs have none
-                let vms = client.list_vms().unwrap_or_default();
 
                 let build_screens = builds
                     .iter()
@@ -902,24 +990,10 @@ impl Controller {
                         Some((b.id.clone(), display::decode_screenshot(&screen.png)?))
                     })
                     .collect();
-                let vm_screens = vms
-                    .iter()
-                    .filter(|vm| vm.state == TestVmState::Running)
-                    .filter(|vm| {
-                        matches!(&shown, Some(SelectedImage::Registry { name, tag })
-                            if *name == vm.name && *tag == vm.tag)
-                    })
-                    .filter_map(|vm| {
-                        let png = client.vm_screenshot(&vm.id).ok()?;
-                        Some((vm.id.clone(), display::decode_screenshot(&png)?))
-                    })
-                    .collect();
                 Ok(Snapshot {
                     images,
                     builds,
-                    vms,
                     build_screens,
-                    vm_screens,
                 })
             })()
             .map_err(|e| format!("{e:#}"));
@@ -942,28 +1016,6 @@ impl Controller {
         });
     }
 
-    fn start_vm(&mut self) {
-        let (Some(client), Some(SelectedImage::Registry { name, tag })) =
-            (self.client(), self.state.selected_image.clone())
-        else {
-            return;
-        };
-        std::thread::spawn(move || match client.start_vm(&name, &tag) {
-            Ok(vm) => post(Event::VmStarted(vm)),
-            Err(e) => post(Event::Done {
-                hidden: None,
-                result: Err(format!("{e:#}")),
-            }),
-        });
-    }
-
-    fn stop_vm(&mut self, id: String) {
-        if self.pending_console.as_ref() == Some(&id) {
-            self.pending_console = None;
-        }
-        self.in_background(Some(Row::Vm(id.clone())), move |client| client.stop_vm(&id));
-    }
-
     fn delete_image(&mut self, name: String, tag: String) {
         let row = Row::Image(SelectedImage::Registry {
             name: name.clone(),
@@ -972,47 +1024,135 @@ impl Controller {
         self.in_background(Some(row), move |client| client.delete_image(&name, &tag));
     }
 
-    // ── Test VM consoles ────────────────────────────────────────────────
+    // ── Testing an image in a VM ────────────────────────────────────────
 
-    fn open_pending_console(&mut self) {
-        let Some(id) = self.pending_console.clone() else {
+    /// Boot the selected image in a VM on the registry and show its console,
+    /// which says what the VM is waiting for until it runs.
+    fn start_test(&mut self) {
+        let (Some(client), Some(SelectedImage::Registry { name, tag })) =
+            (self.client(), self.state.selected_image.clone())
+        else {
             return;
         };
-        match self.vm(&id).map(|vm| vm.state) {
-            Some(TestVmState::Running) => {
-                self.pending_console = None;
-                if self.page == Page::Image {
-                    self.open_console(id);
+        if self.page != Page::Image {
+            return;
+        }
+        self.test_attempt += 1;
+        let attempt = self.test_attempt;
+        self.test = Some(Test {
+            client: client.clone(),
+            id: None,
+            console: None,
+            closed: false,
+            lost: None,
+            polling: false,
+            last_poll: None,
+        });
+        let console = self.app.global::<Console>();
+        console.set_title(format!("{name}:{tag}").into());
+        console.set_status("Starting".into());
+        console.set_cpu("".into());
+        console.set_screen(Image::default());
+        console.set_waiting("Starting the VM".into());
+        console.set_progress(-1.0);
+        self.page = Page::Console;
+        std::thread::spawn(move || {
+            let result = client.start_vm(&name, &tag).map_err(|e| format!("{e:#}"));
+            post(Event::VmStarted { attempt, result });
+        });
+    }
+
+    /// Ask the registry about the test VM, once it started one.
+    fn poll_test(&mut self) {
+        let Some(test) = self.test.as_mut() else {
+            return;
+        };
+        let (Some(id), false) = (test.id.clone(), test.polling) else {
+            return;
+        };
+        test.polling = true;
+        test.last_poll = Some(Instant::now());
+        let client = test.client.clone();
+        std::thread::spawn(move || {
+            let result = client.vm(&id).map_err(|e| format!("{e:#}"));
+            post(Event::VmStatus { id, result });
+        });
+    }
+
+    /// Show what the registry says of the test VM: what it's waiting for,
+    /// its console once it runs, and the image again once it's over.
+    fn show_vm(&mut self, vm: TestVmStatus) {
+        let Some(test) = self.test.as_mut() else {
+            return;
+        };
+        let console = self.app.global::<Console>();
+        match vm.state {
+            TestVmState::Preparing => {
+                console.set_status("Preparing".into());
+                console.set_waiting(format::vm_detail(&vm).into());
+                console.set_progress(vm.progress.map(|p| p as f32 / 100.0).unwrap_or(-1.0));
+            }
+            // Over, though the registry is yet to notice: it stops a VM
+            // whose display has no clients left
+            TestVmState::Running | TestVmState::Stopped if test.closed => {
+                let lost = test.lost.take();
+                self.end_test(lost.map(|e| format!("Lost the test VM's console: {e}")))
+            }
+            TestVmState::Running => {
+                console.set_cpu(vm.cpu_usage.map(format::cpu).unwrap_or_default().into());
+                if test.console.is_none() {
+                    console.set_status("Connecting".into());
+                    console.set_waiting("".into());
+                    let id = vm.id.clone();
+                    test.console = Some(console::Session::open(
+                        test.client.clone(),
+                        vm.id,
+                        move |update| {
+                            post(Event::Console {
+                                id: id.clone(),
+                                update,
+                            })
+                        },
+                    ));
                 }
             }
-            Some(TestVmState::Stopped | TestVmState::Failed) => self.pending_console = None,
-            // Still starting, or started after this refresh's list was taken
-            Some(TestVmState::Preparing) | None => {}
+            TestVmState::Stopped => self.end_test(None),
+            TestVmState::Failed => self.end_test(Some(
+                vm.error.unwrap_or_else(|| "The test VM failed".into()),
+            )),
         }
     }
 
-    fn open_console(&mut self, id: String) {
-        let Some(client) = self.client() else { return };
-        let Some(vm) = self.vm(&id) else { return };
-        let console = self.app.global::<Console>();
-        console.set_title(format!("{}:{}", vm.name, vm.tag).into());
-        console.set_status("Connecting".into());
-        console.set_screen(Image::default());
-        let vm = id.clone();
-        self.console = Some(console::Session::open(client, id, move |update| {
-            post(Event::Console {
-                id: vm.clone(),
-                update,
-            })
-        }));
-        self.page = Page::Console;
+    /// Leave the console, which stops the test VM, and show the image again,
+    /// with what went wrong if something did.
+    fn end_test(&mut self, error: Option<String>) {
+        if let Some(test) = self.test.take() {
+            test.stop();
+        }
+        if self.page == Page::Console {
+            self.page = Page::Image;
+            self.app.invoke_focus_main();
+            self.refresh();
+        }
+        if let Some(error) = error {
+            self.show_error(error);
+        }
     }
 
-    fn close_console(&mut self) {
-        self.console = None;
-        self.page = Page::Image;
-        self.app.invoke_focus_main();
-        self.refresh();
+    /// A key pressed or released in the console.
+    fn console_key(&mut self, text: &str, down: bool) {
+        const RIGHT_CTRL: &str = "\u{0016}";
+        let Some(test) = self.test.as_mut() else {
+            return;
+        };
+        let leave = match test.console.as_mut() {
+            Some(console) => console.key(text, down),
+            // There's no VM to type into yet
+            None => (down && text == KEY_ESCAPE) || (!down && text == RIGHT_CTRL),
+        };
+        if leave {
+            self.action("console-stop");
+        }
     }
 
     // ── The debug shell ─────────────────────────────────────────────────
@@ -1112,8 +1252,6 @@ impl Controller {
             KEY_END => return self.move_selection(10_000),
             KEY_ESCAPE => "Esc",
             KEY_RETURN => "Enter",
-            // Also stops the selected VM
-            KEY_DELETE if self.page == Page::Image => "S",
             KEY_DELETE => "Del",
             KEY_F5 => "F5",
             KEY_F10 => "F10",
@@ -1195,15 +1333,16 @@ impl Controller {
             }
             "select" => self.activate(),
             "back" => self.back(),
-            #[cfg(feature = "debug-shell")]
-            "shell" => self.open_shell(),
-            "stop-vm" => {
-                if let Some(Row::Vm(id)) = self.selected_row()
-                    && self.vm(&id).is_some_and(|vm| vm.state.is_active())
-                {
-                    self.stop_vm(id);
+            "deploy" => {
+                if cfg!(feature = "uki") || self.is_root {
+                    self.show_devices();
+                } else {
+                    self.question = Some(Question::Sudo);
                 }
             }
+            "test" => self.start_test(),
+            #[cfg(feature = "debug-shell")]
+            "shell" => self.open_shell(),
             "verify-only" => {
                 if let Some(Row::Device(name)) = self.selected_row() {
                     self.select_device(&name);
@@ -1244,26 +1383,20 @@ impl Controller {
                     self.finish(next);
                 }
             }
-            "console-back" => self.close_console(),
+            "console-stop" => self.end_test(None),
             "console-cad" => {
-                if let Some(console) = &self.console {
+                if let Some(console) = self.test.as_ref().and_then(|t| t.console.as_ref()) {
                     console.chord("ctrl+alt+delete");
                 }
             }
             "console-reset" | "console-powerdown" => {
-                if let Some(id) = self.console.as_ref().map(|c| c.id.clone()) {
+                if let Some(id) = self.test.as_ref().and_then(|t| t.id.clone()) {
                     let action = if name == "console-reset" {
                         PowerAction::Reset
                     } else {
                         PowerAction::Powerdown
                     };
                     self.in_background(None, move |client| client.vm_power(&id, action));
-                }
-            }
-            "console-stop" => {
-                if let Some(id) = self.console.as_ref().map(|c| c.id.clone()) {
-                    self.close_console();
-                    self.stop_vm(id);
                 }
             }
             "error-close" => {
@@ -1280,7 +1413,7 @@ impl Controller {
             Page::Image => self.page = Page::Images,
             Page::Devices => self.page = Page::Image,
             Page::Confirm => self.page = Page::Devices,
-            Page::Console => self.close_console(),
+            Page::Console => self.end_test(None),
             _ => {}
         }
     }
@@ -1335,22 +1468,6 @@ impl Controller {
         };
         match row {
             Row::Image(image) => self.show_image(image),
-            Row::Deploy => {
-                if cfg!(feature = "uki") || self.is_root {
-                    self.show_devices();
-                } else {
-                    self.question = Some(Question::Sudo);
-                }
-            }
-            Row::Test => self.start_vm(),
-            Row::Vm(id) => {
-                if self
-                    .vm(&id)
-                    .is_some_and(|vm| vm.state == TestVmState::Running)
-                {
-                    self.open_console(id);
-                }
-            }
             Row::Device(name) => {
                 self.select_device(&name);
                 self.state.reset_confirm();
@@ -1378,7 +1495,6 @@ impl Controller {
 
     fn show_image(&mut self, image: SelectedImage) {
         self.state.selected_image = Some(image);
-        self.selections.insert(Page::Image, Row::Deploy);
         self.page = Page::Image;
         self.refresh();
     }
@@ -1673,6 +1789,7 @@ impl Controller {
                         ListItem {
                             thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&header.arch).into(),
+                            badge_color: labels::arch(&header.arch).color,
                             tag: "local".into(),
                             subtitle: format!(
                                 "{} compressed / {} expanded",
@@ -1699,6 +1816,7 @@ impl Controller {
                         ListItem {
                             thumbnail: self.screenshot(&image.id),
                             badge: format::arch(&image.arch).into(),
+                            badge_color: labels::arch(&image.arch).color,
                             subtitle: format!(
                                 "{} expanded · built {}{}",
                                 format::size(image.size),
@@ -1714,66 +1832,6 @@ impl Controller {
                             ..item(format!("{}:{}", image.name, image.tag))
                         },
                     ));
-                }
-            }
-            Page::Image => {
-                if matches!(self.state.selected_image, Some(SelectedImage::Build { .. })) {
-                    let why = match self.selected_build().map(|b| b.state) {
-                        Some(BuildState::Failed) => "Unavailable: the build failed",
-                        None => "Unavailable: the registry no longer reports this build",
-                        _ => "Available once the build finishes",
-                    };
-                    for (row, title) in [(Row::Deploy, "Deploy"), (Row::Test, "Test in a VM")] {
-                        rows.push((
-                            row,
-                            ListItem {
-                                subtitle: why.into(),
-                                enabled: false,
-                                ..item(title)
-                            },
-                        ));
-                    }
-                    return rows;
-                }
-                rows.push((
-                    Row::Deploy,
-                    ListItem {
-                        subtitle: "Write the image to a disk of this machine".into(),
-                        ..item("Deploy")
-                    },
-                ));
-                if let Some(SelectedImage::Registry { name, tag }) = &self.state.selected_image {
-                    rows.push((
-                        Row::Test,
-                        ListItem {
-                            subtitle: "Boot it in a VM on the registry; nothing it writes is kept"
-                                .into(),
-                            enabled: self.client().is_some(),
-                            ..item("Test in a VM")
-                        },
-                    ));
-                    // Failed VMs stay to show why
-                    for vm in self.vms.iter().rev().filter(|vm| {
-                        &vm.name == name && &vm.tag == tag && vm.state != TestVmState::Stopped
-                    }) {
-                        rows.push((
-                            Row::Vm(vm.id.clone()),
-                            ListItem {
-                                tag: format::vm_state(vm).into(),
-                                subtitle: format::vm_detail(vm).into(),
-                                thumbnail: self.vm_screens.get(&vm.id).cloned().unwrap_or_default(),
-                                progress: match (vm.state, vm.progress) {
-                                    (TestVmState::Preparing, Some(p)) => p as f32 / 100.0,
-                                    _ => -1.0,
-                                },
-                                busy: vm.state == TestVmState::Preparing && vm.progress.is_none(),
-                                ..item(format!(
-                                    "Test VM {}",
-                                    vm.id.chars().take(8).collect::<String>()
-                                ))
-                            },
-                        ));
-                    }
                 }
             }
             Page::Devices => {
@@ -1863,21 +1921,25 @@ impl Controller {
                 }
                 hotkeys
             }
-            // Nothing can be done with an image still being built
-            Page::Image
-                if matches!(self.state.selected_image, Some(SelectedImage::Build { .. })) =>
-            {
-                vec![hotkey("Esc", "Back", "back")]
-            }
             Page::Image => {
-                let mut hotkeys = vec![
-                    hotkey("Esc", "Back", "back"),
-                    hotkey("Enter", "Select", "select"),
-                ];
-                if let Some(Row::Vm(id)) = self.selected_row()
-                    && self.vm(&id).is_some_and(|vm| vm.state.is_active())
+                let mut hotkeys = vec![hotkey("Esc", "Back", "back")];
+                // Nothing can be done with an image still being built
+                if !matches!(self.state.selected_image, Some(SelectedImage::Build { .. })) {
+                    hotkeys.push(Hotkey {
+                        tone: HotkeyTone::Danger,
+                        ..hotkey("D", "Deploy", "deploy")
+                    });
+                }
+                // Test VMs run on the registry
+                if matches!(
+                    self.state.selected_image,
+                    Some(SelectedImage::Registry { .. })
+                ) && self.client().is_some()
                 {
-                    hotkeys.push(hotkey("S", "Stop VM", "stop-vm"));
+                    hotkeys.push(Hotkey {
+                        tone: HotkeyTone::Safe,
+                        ..hotkey("T", "Test", "test")
+                    });
                 }
                 hotkeys
             }
@@ -1903,8 +1965,11 @@ impl Controller {
                 hotkey("↑↓", "Navigate", "none"),
                 hotkey("Enter", "Select", "post-select"),
             ],
-            // Works while the console doesn't have the keyboard, but isn't shown
-            Page::Console => vec![hotkey("Esc", "Back", "back")],
+            // Works while the console doesn't have the keyboard, but isn't
+            // shown. Not once the VM runs, whose keys these are then.
+            Page::Console if self.test.as_ref().is_some_and(|t| t.console.is_none()) => {
+                vec![hotkey("Esc", "Cancel", "console-stop")]
+            }
             _ => Vec::new(),
         }
     }
@@ -1980,18 +2045,8 @@ impl Controller {
                     vec![
                         info("Source", "local file"),
                         info("Path", image.path.display().to_string()),
-                        info("Architecture", format::arch(&header.arch)),
                         info("Size on disk", format::size(image.file_size)),
                         info("Expanded size", format::size(header.size)),
-                        info(
-                            "Elements",
-                            header
-                                .elements
-                                .iter()
-                                .map(|e| e.name())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        ),
                         info("Encryption", format!("{:?}", header.encryption_type)),
                         info("ID", image.id.chars().take(12).collect::<String>()),
                     ],
@@ -2000,11 +2055,7 @@ impl Controller {
             Some(SelectedImage::Registry { name, tag }) => {
                 let mut rows = vec![info("Source", format!("registry · {}", self.address))];
                 if let Some(entry) = self.state.registry_image(name, tag) {
-                    if !entry.os.is_empty() {
-                        rows.push(info("Elements", entry.os.join(", ")));
-                    }
                     rows.extend([
-                        info("Architecture", format::arch(&entry.arch)),
                         info("Size on disk", format::size(entry.file_size)),
                         info("Expanded size", format::size(entry.size)),
                         info("Built", format::timestamp(entry.timestamp)),
@@ -2042,6 +2093,34 @@ impl Controller {
             }
             None => ("No image selected".into(), Vec::new()),
         }
+    }
+
+    /// The labels of the selected image: its architecture, if that's known,
+    /// and the OS of each of its elements.
+    fn image_labels(&self) -> (Label, Vec<Label>) {
+        match &self.state.selected_image {
+            Some(SelectedImage::Local(id)) => self.state.local_image(id).map(|image| {
+                let header = &image.primary_header;
+                (
+                    labels::arch(&header.arch),
+                    header
+                        .elements
+                        .iter()
+                        .map(|e| labels::os(&e.os()))
+                        .collect(),
+                )
+            }),
+            Some(SelectedImage::Registry { name, tag }) => {
+                self.state.registry_image(name, tag).map(|entry| {
+                    (
+                        labels::arch(&entry.arch),
+                        entry.os.iter().map(|os| labels::os(os)).collect(),
+                    )
+                })
+            }
+            _ => None,
+        }
+        .unwrap_or_default()
     }
 
     fn device_info(&self) -> (String, String, Vec<InfoRow>) {
@@ -2184,6 +2263,9 @@ impl Controller {
             let (heading, rows) = self.image_info();
             selection.set_image_heading(heading.into());
             update(&self.models.image_info, rows);
+            let (arch, elements) = self.image_labels();
+            selection.set_image_arch(arch);
+            update(&self.models.image_elements, elements);
             let screenshot = match &self.state.selected_image {
                 // The build's VM screen, as of the last refresh
                 Some(SelectedImage::Build { id, .. }) => self.build_screens.get(id).cloned(),
@@ -2350,9 +2432,7 @@ mod tests {
                 netboot: None,
             }],
             builds: Vec::new(),
-            vms: Vec::new(),
             build_screens: HashMap::new(),
-            vm_screens: HashMap::new(),
         }
     }
 
@@ -2408,9 +2488,49 @@ mod tests {
         assert_eq!(list.get_status(), "Registry: http://127.0.0.1:2");
     }
 
+    /// Show the image of a registry that has just the one.
+    fn select_image(os: &[&str]) {
+        let os = os.iter().map(|os| os.to_string()).collect();
+        with(move |c| {
+            let mut snapshot = snapshot_of("one");
+            snapshot.images[0].os = os;
+            c.event(Event::Refreshed {
+                client: c.client().unwrap(),
+                result: Ok(snapshot),
+            });
+            c.action("select");
+        });
+    }
+
+    fn vm(state: &str, rest: serde_json::Value) -> TestVmStatus {
+        let mut vm = serde_json::json!({
+            "id": "vm", "name": "one", "tag": "latest", "state": state,
+            "error": null, "created": 0, "finished": null
+        });
+        vm.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        serde_json::from_value(vm).unwrap()
+    }
+
+    /// Have the registry start the VM of the test on show.
+    fn start_vm(c: &mut Controller, vm: TestVmStatus) {
+        c.event(Event::VmStarted {
+            attempt: c.test_attempt,
+            result: Ok(vm),
+        });
+    }
+
+    fn report(c: &mut Controller, vm: TestVmStatus) {
+        c.event(Event::VmStatus {
+            id: vm.id.clone(),
+            result: Ok(vm),
+        });
+    }
+
     /// Going back to a list finds the row that was chosen there.
     #[test]
-    fn pages_keep_their_own_selection() {
+    fn the_image_list_keeps_its_selection() {
         let app = connected_ui();
         let list = app.global::<List>();
         with(|c| {
@@ -2428,39 +2548,199 @@ mod tests {
         });
         assert_eq!(app.get_page(), Page::Image);
         assert_eq!(app.global::<Selection>().get_image_heading(), "two:latest");
-        assert_eq!(list.get_current(), 0);
-        with(|c| {
-            c.key(KEY_DOWN, false);
-        });
-        assert_eq!(list.get_current(), 1);
 
         with(|c| c.action("back"));
+        assert_eq!(app.get_page(), Page::Images);
         assert_eq!(list.get_current(), 1);
-        // What was selected for one image isn't for the next one
-        with(|c| c.action("select"));
-        assert_eq!(list.get_current(), 0);
+    }
+
+    /// What can be done with an image is in its hotkeys, and what it's made
+    /// of in its labels.
+    #[test]
+    fn an_image_has_hotkeys_and_labels() {
+        let app = connected_ui();
+        select_image(&["AlpineLinux", "Windows11"]);
+        assert_eq!(app.get_page(), Page::Image);
+
+        let hotkeys: Vec<_> = app
+            .global::<Ui>()
+            .get_hotkeys()
+            .iter()
+            .map(|h| (h.key.to_string(), h.label.to_string(), h.tone))
+            .collect();
+        assert_eq!(
+            hotkeys,
+            [
+                ("Esc".into(), "Back".into(), HotkeyTone::Normal),
+                ("D".into(), "Deploy".into(), HotkeyTone::Danger),
+                ("T".into(), "Test".into(), HotkeyTone::Safe),
+            ]
+        );
+
+        let selection = app.global::<Selection>();
+        assert_eq!(selection.get_image_arch().text, "x86_64");
+        let elements: Vec<_> = selection.get_image_elements().iter().collect();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].text, "AlpineLinux");
+        assert_eq!(elements[0], labels::os("AlpineLinux"));
+        assert_ne!(elements[0].color, elements[1].color);
+        // Which the list of details doesn't repeat
+        for row in selection.get_image_info().iter() {
+            assert!(row.label != "Architecture" && row.label != "Elements");
+        }
+
+        // Nothing is listed that Enter could choose
+        with(|c| assert!(!c.key(KEY_RETURN, false)));
+        assert_eq!(app.get_page(), Page::Image);
+        with(|c| {
+            c.is_root = false;
+            assert!(c.key("d", false));
+        });
+        assert!(cfg!(feature = "uki") || app.get_question_title() != "");
     }
 
     /// Without waiting for the registry, which may not answer.
     #[test]
-    fn tapping_right_ctrl_closes_the_console() {
+    fn a_test_vm_lasts_as_long_as_its_console() {
         let app = connected_ui();
+        let console = app.global::<Console>();
+        select_image(&[]);
+
+        with(|c| assert!(c.key("t", false)));
+        assert_eq!(app.get_page(), Page::Console);
+        assert_eq!(console.get_title(), "one:latest");
+        assert_eq!(console.get_waiting(), "Starting the VM");
+
+        with(|c| start_vm(c, vm("preparing", serde_json::json!({"progress": 42}))));
+        assert_eq!(console.get_waiting(), "Expanding the image: 42%");
+        assert_eq!(console.get_progress(), 0.42);
+        assert_eq!(console.get_cpu(), "");
+
         with(|c| {
-            c.vms = vec![
-                serde_json::from_value(serde_json::json!({
-                    "id": "vm", "name": "one", "tag": "latest", "state": "running",
-                    "error": null, "created": 0, "finished": null
-                }))
-                .unwrap(),
-            ];
-            c.open_console("vm".into());
-            c.sync();
+            report(c, vm("running", serde_json::json!({"cpu_usage": 136.6})));
+            assert!(c.test.as_ref().unwrap().console.is_some());
         });
         assert_eq!(app.get_page(), Page::Console);
-        assert_eq!(app.global::<Console>().get_title(), "one:latest");
-        app.global::<Console>().invoke_key("\u{16}".into(), true);
-        app.global::<Console>().invoke_key("\u{16}".into(), false);
+        assert_eq!(console.get_waiting(), "");
+        assert_eq!(console.get_cpu(), "CPU 137%");
+
+        // Tapping Right Ctrl leaves, and the VM goes with the console
+        console.invoke_key("\u{16}".into(), true);
+        console.invoke_key("\u{16}".into(), false);
         assert_eq!(app.get_page(), Page::Image);
+        with(|c| assert!(c.test.is_none()));
+    }
+
+    #[test]
+    fn a_test_left_early_stops_the_vm_that_starts_late() {
+        let app = connected_ui();
+        let console = app.global::<Console>();
+        select_image(&[]);
+
+        with(|c| c.action("test"));
+        assert_eq!(app.get_page(), Page::Console);
+        // There's no VM for the keys to go to yet
+        console.invoke_key(KEY_ESCAPE.into(), true);
+        assert_eq!(app.get_page(), Page::Image);
+        with(|c| {
+            start_vm(c, vm("preparing", serde_json::json!({})));
+            assert!(c.test.is_none());
+        });
+        assert_eq!(app.get_page(), Page::Image);
+
+        // Nor does it count for the next test
+        with(|c| {
+            let earlier = c.test_attempt;
+            c.action("test");
+            c.event(Event::VmStarted {
+                attempt: earlier,
+                result: Ok(vm("preparing", serde_json::json!({"id": "earlier"}))),
+            });
+            assert_eq!(c.test.as_ref().unwrap().id, None);
+        });
+        assert_eq!(console.get_waiting(), "Starting the VM");
+    }
+
+    /// The console closes by itself when the VM is over.
+    #[test]
+    fn a_test_ends_with_its_vm() {
+        let app = connected_ui();
+        select_image(&[]);
+
+        // The guest powered off
+        with(|c| {
+            c.action("test");
+            start_vm(c, vm("running", serde_json::json!({})));
+            report(c, vm("stopped", serde_json::json!({"finished": 1})));
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(app.get_error(), "");
+
+        with(|c| {
+            c.action("test");
+            start_vm(c, vm("preparing", serde_json::json!({})));
+            report(
+                c,
+                vm(
+                    "failed",
+                    serde_json::json!({"error": "QEMU exited", "finished": 1}),
+                ),
+            );
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(app.get_error(), "QEMU exited");
+        with(|c| c.action("error-close"));
+
+        // The registry can't be asked about a VM whose display went away
+        with(|c| {
+            c.action("test");
+            start_vm(c, vm("running", serde_json::json!({})));
+            c.event(Event::Console {
+                id: "vm".into(),
+                update: console::Update::Closed(Some("connection reset".into())),
+            });
+            c.event(Event::VmStatus {
+                id: "vm".into(),
+                result: Err("connection refused".into()),
+            });
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(
+            app.get_error(),
+            "Lost the test VM's console: connection refused"
+        );
+        with(|c| c.action("error-close"));
+
+        // Nor is the VM what ended a display whose connection failed
+        with(|c| {
+            c.action("test");
+            start_vm(c, vm("running", serde_json::json!({})));
+            c.event(Event::Console {
+                id: "vm".into(),
+                update: console::Update::Closed(Some("connection reset".into())),
+            });
+            report(c, vm("running", serde_json::json!({})));
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(
+            app.get_error(),
+            "Lost the test VM's console: connection reset"
+        );
+        with(|c| c.action("error-close"));
+
+        // The guest powered off, which closes the display before the
+        // registry says the VM stopped
+        with(|c| {
+            c.action("test");
+            start_vm(c, vm("running", serde_json::json!({})));
+            c.event(Event::Console {
+                id: "vm".into(),
+                update: console::Update::Closed(None),
+            });
+            report(c, vm("running", serde_json::json!({})));
+        });
+        assert_eq!(app.get_page(), Page::Image);
+        assert_eq!(app.get_error(), "");
     }
 
     /// The dialog's text fields have the keyboard while it's open.
