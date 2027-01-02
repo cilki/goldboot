@@ -226,6 +226,9 @@ pub enum UbuntuRelease {
     #[serde(rename = "26.04")]
     #[default]
     V26_04,
+    /// 26.10 (Stonking Stingray) — interim
+    #[serde(rename = "26.10")]
+    V26_10,
     /// 25.10 (Questing Quokka) — interim
     #[serde(rename = "25.10")]
     V25_10,
@@ -241,6 +244,7 @@ impl UbuntuRelease {
     pub fn codename(&self) -> &'static str {
         match self {
             UbuntuRelease::V26_04 => "resolute",
+            UbuntuRelease::V26_10 => "stonking",
             UbuntuRelease::V25_10 => "questing",
             UbuntuRelease::V24_04 => "noble",
             UbuntuRelease::V22_04 => "jammy",

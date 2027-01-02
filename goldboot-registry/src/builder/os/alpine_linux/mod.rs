@@ -88,8 +88,8 @@ pub struct AlpineLinux {
 /// The ISO of the default edition and release.
 fn default_iso() -> Iso {
     Iso::with_sha256(
-        "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-standard-3.23.3-x86_64.iso",
-        "966d6bf4d4c79958d43abde84a3e5bbeb4f8c757c164a49d3ec8432be6d36f16",
+        "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-standard-3.25.1-x86_64.iso",
+        "13057c3b790989a1a37a7543818545152a78d6eb7e90c8cbe7b48e98fc19fbc9",
     )
     .unwrap()
 }
@@ -101,7 +101,7 @@ impl AlpineLinux {
         match &self.iso {
             Some(iso) => Ok(iso.clone()),
             None if matches!(self.edition, AlpineEdition::Standard)
-                && matches!(self.release, AlpineRelease::V3_23)
+                && matches!(self.release, AlpineRelease::V3_25)
                 && self.arch.0 == ImageArch::Amd64 =>
             {
                 Ok(default_iso())
@@ -119,6 +119,8 @@ fn fetch_alpine_iso(
 ) -> Result<Iso> {
     let arch = arch.gnu_name();
     let branch = match release {
+        AlpineRelease::V3_25 => "v3.25",
+        AlpineRelease::V3_24 => "v3.24",
         AlpineRelease::V3_23 => "v3.23",
         AlpineRelease::V3_22 => "v3.22",
         AlpineRelease::V3_21 => "v3.21",
@@ -400,6 +402,10 @@ pub enum AlpineEdition {
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default)]
 pub enum AlpineRelease {
     #[default]
+    #[serde(rename = "v3.25")]
+    V3_25,
+    #[serde(rename = "v3.24")]
+    V3_24,
     #[serde(rename = "v3.23")]
     V3_23,
     #[serde(rename = "v3.22")]
