@@ -39,6 +39,30 @@ export struct Hotkey {
     action: string,
 }
 
+// What every page has.
+export global Ui {
+    // Build details, shown in debug builds
+    in property <string> version;
+    // What the keys do on the current page
+    in property <[Hotkey]> hotkeys;
+    // A hotkey or button was clicked
+    callback action(string);
+}
+
+// The list on show, and the text above it.
+export global List {
+    in property <string> prompt;
+    // A second line under the prompt, e.g. which registry the list is from
+    in property <string> status;
+    in property <bool> status-error;
+    in property <[ListItem]> items;
+    in property <int> current: -1;
+    // Shown when there are no items
+    in property <string> empty-text;
+    callback select(int);
+    callback activate(int);
+}
+
 // The background: a grid of fine lines.
 export component Background inherits Rectangle {
     background: Theme.background;
@@ -60,9 +84,6 @@ export component Background inherits Rectangle {
 }
 
 export component Header inherits VerticalLayout {
-    // Build details, shown in debug builds
-    in property <string> version;
-
     vertical-stretch: 0;
     alignment: start;
     padding-top: 20px;
@@ -79,8 +100,8 @@ export component Header inherits VerticalLayout {
         }
     }
 
-    if root.version != "": Text {
-        text: root.version;
+    if Ui.version != "": Text {
+        text: Ui.version;
         color: Theme.text-secondary;
         font-family: Theme.mono;
         horizontal-alignment: center;
@@ -268,13 +289,7 @@ component ListRow inherits Rectangle {
 // A list with one selected row, moved with the arrow keys (by the caller)
 // or the mouse.
 export component SelectList inherits Rectangle {
-    in property <[ListItem]> items;
-    in property <int> current: -1;
-    // Shown when there are no items
-    in property <string> empty-text;
-    callback select(int);
-    callback activate(int);
-
+    property <int> current: List.current;
     property <length> row-height: 60px;
     property <length> row-spacing: 2px;
 
@@ -284,10 +299,10 @@ export component SelectList inherits Rectangle {
     border-width: 3px;
     border-color: Theme.border;
 
-    if root.items.length == 0: Text {
+    if List.items.length == 0: Text {
         x: 16px;
         y: 16px;
-        text: root.empty-text;
+        text: List.empty-text;
         color: Theme.text-secondary;
     }
 
@@ -301,15 +316,15 @@ export component SelectList inherits Rectangle {
             alignment: start;
             spacing: root.row-spacing;
 
-            for item[i] in root.items: ListRow {
+            for item[i] in List.items: ListRow {
                 height: root.row-height;
                 item: item;
                 selected: i == root.current;
                 clicked => {
-                    root.select(i);
+                    List.select(i);
                 }
                 double-clicked => {
-                    root.activate(i);
+                    List.activate(i);
                 }
             }
         }
@@ -330,16 +345,13 @@ export component SelectList inherits Rectangle {
 
 // What the keys do on the current screen.
 export component HotkeyBar inherits HorizontalLayout {
-    in property <[Hotkey]> hotkeys;
-    callback action(string);
-
     vertical-stretch: 0;
     padding: 10px;
     padding-top: 16px;
     spacing: 20px;
     alignment: start;
 
-    for hotkey in root.hotkeys: Rectangle {
+    for hotkey in Ui.hotkeys: Rectangle {
         width: label.preferred-width;
         height: label.preferred-height;
 
@@ -353,7 +365,7 @@ export component HotkeyBar inherits HorizontalLayout {
         touch := TouchArea {
             mouse-cursor: pointer;
             clicked => {
-                root.action(hotkey.action);
+                Ui.action(hotkey.action);
             }
         }
     }

@@ -1,30 +1,17 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Bar, Choice, Dialog, DialogTitle, Header, Hotkey, InfoPanel, InfoRow, ListItem, Prompt, SelectList } from "widgets.slint";
+import { Bar, Choice, Dialog, DialogTitle, Header, Hotkey, InfoPanel, InfoRow, List, Prompt, SelectList, Ui } from "widgets.slint";
 
 // A prompt above a list to choose from: images, devices, or bootloaders.
 export component ListPage inherits VerticalLayout {
-    in property <string> version;
-    in property <string> prompt;
-    // A second line under the prompt, e.g. which registry the list is from
-    in property <string> status;
-    in property <bool> status-error;
-    in property <[ListItem]> items;
-    in property <int> current;
-    in property <string> empty-text;
-    callback select(int);
-    callback activate(int);
-
-    Header {
-        version: root.version;
-    }
+    Header { }
     Prompt {
-        text: root.prompt;
+        text: List.prompt;
     }
-    if root.status != "": Text {
+    if List.status != "": Text {
         vertical-stretch: 0;
-        text: root.status;
-        color: root.status-error ? Theme.danger : Theme.accent;
+        text: List.status;
+        color: List.status-error ? Theme.danger : Theme.accent;
         font-size: 14px;
         horizontal-alignment: center;
         wrap: word-wrap;
@@ -40,36 +27,29 @@ export component ListPage inherits VerticalLayout {
             max-width: 1100px;
             preferred-width: 1100px;
             horizontal-stretch: 1;
-            items: root.items;
-            current: root.current;
-            empty-text: root.empty-text;
-            select(i) => {
-                root.select(i);
-            }
-            activate(i) => {
-                root.activate(i);
-            }
         }
     }
 }
 
+// The selected image, and the device it's going to.
+export global Selection {
+    in property <string> image-heading;
+    in property <[InfoRow]> image-info;
+    // The screen the image was built with, or an empty image
+    in property <image> image-screenshot;
+    in property <string> device-heading;
+    in property <string> device-icon;
+    in property <[InfoRow]> device-info;
+    // How far along the confirmation is, from 0 to 1, and its key
+    in property <float> confirm-progress;
+    in property <string> confirm-key;
+}
+
 // An image, and what can be done with it: deploy it, or try it in a VM.
 export component ImagePage inherits VerticalLayout {
-    in property <string> version;
-    in property <string> prompt;
-    in property <string> heading;
-    in property <[InfoRow]> info;
-    in property <image> screenshot;
-    in property <[ListItem]> items;
-    in property <int> current;
-    callback select(int);
-    callback activate(int);
-
-    Header {
-        version: root.version;
-    }
+    Header { }
     Prompt {
-        text: root.prompt;
+        text: List.prompt;
     }
     HorizontalLayout {
         alignment: center;
@@ -84,41 +64,21 @@ export component ImagePage inherits VerticalLayout {
             preferred-width: 480px;
             horizontal-stretch: 1;
             title: "Image";
-            heading: root.heading;
-            rows: root.info;
-            screenshot: root.screenshot;
+            heading: Selection.image-heading;
+            rows: Selection.image-info;
+            screenshot: Selection.image-screenshot;
         }
         SelectList {
             max-width: 620px;
             preferred-width: 620px;
             horizontal-stretch: 1;
-            items: root.items;
-            current: root.current;
-            select(i) => {
-                root.select(i);
-            }
-            activate(i) => {
-                root.activate(i);
-            }
         }
     }
 }
 
 // The last chance to back out before a device is overwritten.
 export component ConfirmPage inherits VerticalLayout {
-    in property <string> version;
-    in property <string> image-heading;
-    in property <[InfoRow]> image-info;
-    in property <string> device-heading;
-    in property <string> device-icon;
-    in property <[InfoRow]> device-info;
-    // 0 to 1
-    in property <float> progress;
-    in property <string> confirm-key;
-
-    Header {
-        version: root.version;
-    }
+    Header { }
     Prompt {
         text: "Are you sure?";
         color: Theme.danger;
@@ -135,17 +95,17 @@ export component ConfirmPage inherits VerticalLayout {
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Image";
-            heading: root.image-heading;
-            rows: root.image-info;
+            heading: Selection.image-heading;
+            rows: Selection.image-info;
         }
         InfoPanel {
             max-width: 540px;
             preferred-width: 540px;
             horizontal-stretch: 1;
             title: "Target Device";
-            icon: root.device-icon;
-            heading: root.device-heading;
-            rows: root.device-info;
+            icon: Selection.device-icon;
+            heading: Selection.device-heading;
+            rows: Selection.device-info;
         }
     }
     HorizontalLayout {
@@ -159,15 +119,15 @@ export component ConfirmPage inherits VerticalLayout {
 
             Bar {
                 height: 20px;
-                value: root.progress;
+                value: Selection.confirm-progress;
             }
             Text {
-                text: Math.round(root.progress * 100) + "%";
+                text: Math.round(Selection.confirm-progress * 100) + "%";
                 color: Theme.text;
                 horizontal-alignment: center;
             }
             Text {
-                text: "Press '" + root.confirm-key + "' 100 times to confirm";
+                text: "Press '" + Selection.confirm-key + "' 100 times to confirm";
                 color: Theme.text-secondary;
                 font-size: 12px;
                 horizontal-alignment: center;
@@ -196,9 +156,8 @@ component Stat inherits VerticalLayout {
     }
 }
 
-// An image being written to a device, or a device being verified, block by
-// block.
-export component ApplyPage inherits Rectangle {
+// How far along a write or verification is, and what to do after it.
+export global Apply {
     // The state of every block, drawn by the caller to fit this page
     in property <image> grid;
     in property <string> title;
@@ -220,16 +179,19 @@ export component ApplyPage inherits Rectangle {
     in property <string> status;
     // A boot entry is being installed
     in property <bool> busy;
-    callback action(string);
+}
 
+// An image being written to a device, or a device being verified, block by
+// block.
+export component ApplyPage inherits Rectangle {
     Image {
         width: 100%;
         height: 100%;
-        source: root.grid;
+        source: Apply.grid;
         image-fit: fill;
     }
 
-    if !root.expanding && !root.finished: Rectangle {
+    if !Apply.expanding && !Apply.finished: Rectangle {
         width: 500px;
         height: progress-box.preferred-height;
         background: #333333e6;
@@ -242,11 +204,11 @@ export component ApplyPage inherits Rectangle {
             spacing: 10px;
 
             DialogTitle {
-                text: root.title;
+                text: Apply.title;
                 horizontal-alignment: center;
             }
             Text {
-                text: Math.round(root.progress * 1000) / 10 + "%";
+                text: Math.round(Apply.progress * 1000) / 10 + "%";
                 color: Theme.text;
                 font-size: 32px;
                 font-weight: 700;
@@ -254,13 +216,13 @@ export component ApplyPage inherits Rectangle {
             }
             Bar {
                 height: 20px;
-                value: root.progress;
+                value: Apply.progress;
             }
             HorizontalLayout {
                 spacing: 40px;
                 alignment: center;
 
-                for speed in root.speeds: Stat {
+                for speed in Apply.speeds: Stat {
                     label: speed.label;
                     value: speed.value;
                 }
@@ -270,18 +232,18 @@ export component ApplyPage inherits Rectangle {
                 alignment: center;
 
                 Text {
-                    text: root.blocks;
-                    color: root.blocks-warn ? Theme.danger : Theme.text-secondary;
+                    text: Apply.blocks;
+                    color: Apply.blocks-warn ? Theme.danger : Theme.text-secondary;
                     font-size: 12px;
                 }
-                if root.elapsed != "": Text {
-                    text: root.elapsed;
+                if Apply.elapsed != "": Text {
+                    text: Apply.elapsed;
                     color: Theme.text-secondary;
                     font-size: 12px;
                 }
             }
-            if root.error != "": Text {
-                text: "Error: " + root.error;
+            if Apply.error != "": Text {
+                text: "Error: " + Apply.error;
                 color: Theme.danger;
                 font-size: 12px;
                 wrap: word-wrap;
@@ -289,7 +251,7 @@ export component ApplyPage inherits Rectangle {
         }
     }
 
-    if root.expanding: Dialog {
+    if Apply.expanding: Dialog {
         box-width: 420px;
 
         DialogTitle {
@@ -307,33 +269,33 @@ export component ApplyPage inherits Rectangle {
         }
     }
 
-    if root.finished: Dialog {
+    if Apply.finished: Dialog {
         box-width: 420px;
 
         DialogTitle {
-            text: root.finished-title;
+            text: Apply.finished-title;
             horizontal-alignment: center;
         }
-        if root.error != "": Text {
-            text: "Error: " + root.error;
+        if Apply.error != "": Text {
+            text: "Error: " + Apply.error;
             color: Theme.danger;
             font-size: 12px;
             wrap: word-wrap;
         }
-        if root.warning != "": Text {
-            text: "⚠ " + root.warning;
+        if Apply.warning != "": Text {
+            text: "⚠ " + Apply.warning;
             color: Theme.danger;
             font-size: 12px;
             wrap: word-wrap;
         }
-        if root.status != "": Text {
-            text: root.status;
+        if Apply.status != "": Text {
+            text: Apply.status;
             color: Theme.text;
             font-size: 13px;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
-        if root.busy: Bar {
+        if Apply.busy: Bar {
             busy: true;
         }
         Text {
@@ -342,24 +304,23 @@ export component ApplyPage inherits Rectangle {
             font-size: 13px;
             horizontal-alignment: center;
         }
-        for choice[i] in root.choices: Choice {
+        for choice[i] in Apply.choices: Choice {
             hotkey: choice;
-            selected: i == root.choice;
+            selected: i == Apply.choice;
             clicked => {
-                root.action(choice.action);
+                Ui.action(choice.action);
             }
         }
     }
 }
 
-// A test VM's screen, full size, passing on keyboard and pointer input.
-export component ConsolePage inherits VerticalLayout {
+// The console of a test VM.
+export global Console {
     in property <string> title;
     // Connection state of the display
     in property <string> status;
     in property <image> screen;
 
-    callback action(string);
     // The text of a key, and whether it went down
     callback key(string, bool);
     // Pointer position and the size of the area it's in, the kind of event
@@ -369,7 +330,10 @@ export component ConsolePage inherits VerticalLayout {
     callback scroll(float, float, float, float, float);
     // The screen lost the keyboard focus
     callback blur();
+}
 
+// A test VM's screen, full size, passing on keyboard and pointer input.
+export component ConsolePage inherits VerticalLayout {
     HorizontalLayout {
         padding: 8px;
         spacing: 8px;
@@ -377,18 +341,18 @@ export component ConsolePage inherits VerticalLayout {
         Button {
             text: "Back";
             clicked => {
-                root.action("console-back");
+                Ui.action("console-back");
             }
         }
         Text {
-            text: root.title;
+            text: Console.title;
             color: Theme.text;
             font-size: 16px;
             font-weight: 700;
             vertical-alignment: center;
         }
         Text {
-            text: root.status;
+            text: Console.status;
             color: Theme.text-secondary;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -396,28 +360,28 @@ export component ConsolePage inherits VerticalLayout {
         Button {
             text: "Ctrl+Alt+Del";
             clicked => {
-                root.action("console-cad");
+                Ui.action("console-cad");
                 keys.focus();
             }
         }
         Button {
             text: "Reset";
             clicked => {
-                root.action("console-reset");
+                Ui.action("console-reset");
                 keys.focus();
             }
         }
         Button {
             text: "Power off";
             clicked => {
-                root.action("console-powerdown");
+                Ui.action("console-powerdown");
                 keys.focus();
             }
         }
         Button {
             text: "Stop and discard";
             clicked => {
-                root.action("console-stop");
+                Ui.action("console-stop");
             }
         }
     }
@@ -429,7 +393,7 @@ export component ConsolePage inherits VerticalLayout {
         Image {
             width: parent.width;
             height: parent.height;
-            source: root.screen;
+            source: Console.screen;
             image-fit: contain;
         }
 
@@ -438,16 +402,16 @@ export component ConsolePage inherits VerticalLayout {
                 self.focus();
             }
             key-pressed(event) => {
-                root.key(event.text, true);
+                Console.key(event.text, true);
                 EventResult.accept
             }
             key-released(event) => {
-                root.key(event.text, false);
+                Console.key(event.text, false);
                 EventResult.accept
             }
             changed has-focus => {
                 if !self.has-focus {
-                    root.blur();
+                    Console.blur();
                 }
             }
 
@@ -456,13 +420,13 @@ export component ConsolePage inherits VerticalLayout {
                     if event.kind == PointerEventKind.down {
                         keys.focus();
                     }
-                    root.pointer(
+                    Console.pointer(
                         self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px,
                         event.kind == PointerEventKind.down ? 1 : event.kind == PointerEventKind.up ? 2 : 0,
                         event.button == PointerEventButton.left ? 1 : event.button == PointerEventButton.middle ? 2 : event.button == PointerEventButton.right ? 4 : 0);
                 }
                 scroll-event(event) => {
-                    root.scroll(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, event.delta-y / 1px);
+                    Console.scroll(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, event.delta-y / 1px);
                     EventResult.accept
                 }
             }

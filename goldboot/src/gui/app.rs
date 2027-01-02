@@ -6,7 +6,8 @@
 //! its results back with [`post`].
 
 use super::{
-    App, Hotkey, InfoRow, ListItem, Options, Page, block_grid, console, display, format,
+    App, Apply, Console, Hotkey, InfoRow, List, ListItem, LoginForm, Options, Page, Selection, Ui,
+    block_grid, console, display, format,
     state::{AppState, BlockState, SelectedImage, scan_block_devices, scan_local_images},
 };
 use crate::registry::{
@@ -439,7 +440,7 @@ pub fn run(options: Options) -> std::process::ExitCode {
     }
 
     #[cfg(debug_assertions)]
-    app.set_version(
+    app.global::<Ui>().set_version(
         format!(
             "goldboot v{}-{} ({})",
             env!("CARGO_PKG_VERSION"),
@@ -479,37 +480,43 @@ pub fn run(options: Options) -> std::process::ExitCode {
 }
 
 fn connect_callbacks(app: &App) {
+    let list = app.global::<List>();
+    let form = app.global::<LoginForm>();
+    let console = app.global::<Console>();
+
     app.on_key(|text, control| ask(false, |c| c.key(&text, control)));
-    app.on_action(|name| with(move |c| c.action(&name)));
-    app.on_list_select(|index| with(move |c| c.select_index(index)));
-    app.on_list_activate(|index| {
+    app.global::<Ui>()
+        .on_action(|name| with(move |c| c.action(&name)));
+    list.on_select(|index| with(move |c| c.select_index(index)));
+    list.on_activate(|index| {
         with(move |c| {
             c.select_index(index);
             c.activate();
         })
     });
 
-    app.on_login_edited(|| with(|c| c.sync_login()));
-    app.on_login_connect(|| with(|c| c.login_connect()));
+    form.on_edited(|| with(|c| c.sync_login()));
+    form.on_connect(|| with(|c| c.login_connect()));
 
-    app.on_console_key(|text, down| {
+    console.on_key(|text, down| {
         with(move |c| {
             if c.console.as_mut().is_some_and(|c| c.key(&text, down)) {
                 c.action("console-back");
             }
         })
     });
-    app.on_console_pointer(|x, y, width, height, kind, button| {
+    console.on_pointer(|x, y, width, height, kind, button| {
         with_console(move |c| c.pointer(x, y, width, height, kind, button))
     });
-    app.on_console_scroll(|x, y, width, height, delta| {
+    console.on_scroll(|x, y, width, height, delta| {
         with_console(move |c| c.scroll(x, y, width, height, delta))
     });
-    app.on_console_blur(|| with_console(|c| c.release_keys()));
+    console.on_blur(|| with_console(|c| c.release_keys()));
 
     #[cfg(feature = "debug-shell")]
     {
-        app.on_terminal_key(|text, control, alt, shift| {
+        let shell = app.global::<super::DebugShell>();
+        shell.on_key(|text, control, alt, shift| {
             ask(false, |c| {
                 if text == KEY_F9 {
                     c.close_shell();
@@ -525,7 +532,7 @@ fn connect_callbacks(app: &App) {
                 used
             })
         });
-        app.on_terminal_scroll(|delta| {
+        shell.on_scroll(|delta| {
             with(move |c| {
                 if let Some(terminal) = &c.terminal {
                     terminal.scroll((delta / 20.0).round() as i32);
@@ -533,7 +540,7 @@ fn connect_callbacks(app: &App) {
                 }
             })
         });
-        app.on_terminal_resized(|width, height| {
+        shell.on_resized(|width, height| {
             with(move |c| {
                 let scale = c.app.window().scale_factor();
                 if let Some(terminal) = c.terminal.as_mut() {
@@ -553,12 +560,16 @@ fn due(last: Option<Instant>, interval: Duration) -> bool {
 impl Controller {
     fn new(app: &App, options: &Options) -> Self {
         let models = Models::default();
-        app.set_items(ModelRc::from(models.items.clone()));
-        app.set_hotkeys(ModelRc::from(models.hotkeys.clone()));
-        app.set_image_info(ModelRc::from(models.image_info.clone()));
-        app.set_device_info(ModelRc::from(models.device_info.clone()));
-        app.set_apply_speeds(ModelRc::from(models.apply_speeds.clone()));
-        app.set_apply_choices(ModelRc::from(models.apply_choices.clone()));
+        let selection = app.global::<Selection>();
+        let apply = app.global::<Apply>();
+        app.global::<List>()
+            .set_items(ModelRc::from(models.items.clone()));
+        app.global::<Ui>()
+            .set_hotkeys(ModelRc::from(models.hotkeys.clone()));
+        selection.set_image_info(ModelRc::from(models.image_info.clone()));
+        selection.set_device_info(ModelRc::from(models.device_info.clone()));
+        apply.set_speeds(ModelRc::from(models.apply_speeds.clone()));
+        apply.set_choices(ModelRc::from(models.apply_choices.clone()));
         app.set_addresses(ModelRc::from(models.addresses.clone()));
 
         let state = AppState::new();
@@ -708,7 +719,7 @@ impl Controller {
                         self.refreshing = false;
                         self.registry_error = None;
                         self.login = Login::default();
-                        self.app.set_login_password("".into());
+                        self.app.global::<LoginForm>().set_password("".into());
                         self.app.invoke_focus_main();
                         self.refresh();
                     }
@@ -785,9 +796,13 @@ impl Controller {
                 match update {
                     console::Update::Frame(pixels) => {
                         console.screen = (pixels.width(), pixels.height());
-                        self.app.set_console_screen(Image::from_rgba8(pixels));
+                        self.app
+                            .global::<Console>()
+                            .set_screen(Image::from_rgba8(pixels));
                     }
-                    console::Update::Status(status) => self.app.set_console_status(status.into()),
+                    console::Update::Status(status) => {
+                        self.app.global::<Console>().set_status(status.into())
+                    }
                 }
                 // Frames come often, and nothing else changed
                 return;
@@ -979,10 +994,10 @@ impl Controller {
     fn open_console(&mut self, id: String) {
         let Some(client) = self.client() else { return };
         let Some(vm) = self.vm(&id) else { return };
-        self.app
-            .set_console_title(format!("{}:{}", vm.name, vm.tag).into());
-        self.app.set_console_status("Connecting".into());
-        self.app.set_console_screen(Image::default());
+        let console = self.app.global::<Console>();
+        console.set_title(format!("{}:{}", vm.name, vm.tag).into());
+        console.set_status("Connecting".into());
+        console.set_screen(Image::default());
         let vm = id.clone();
         self.console = Some(console::Session::open(client, id, move |update| {
             post(Event::Console {
@@ -1035,7 +1050,8 @@ impl Controller {
                 c.terminal_redraw = false;
                 if let Some(terminal) = c.terminal.as_mut() {
                     c.app
-                        .set_terminal_screen(Image::from_rgba8(terminal.render()));
+                        .global::<super::DebugShell>()
+                        .set_screen(Image::from_rgba8(terminal.render()));
                 }
             })
         });
@@ -1174,7 +1190,7 @@ impl Controller {
                     self.connecting = None;
                     self.connect_attempt += 1;
                 }
-                self.app.set_login_password("".into());
+                self.app.global::<LoginForm>().set_password("".into());
                 self.app.invoke_focus_main();
             }
             "select" => self.activate(),
@@ -1593,21 +1609,23 @@ impl Controller {
     }
 
     fn open_login(&mut self) {
+        let form = self.app.global::<LoginForm>();
         self.login.open = true;
         self.login.deferred = false;
-        self.app.set_login_address(self.address.clone().into());
+        form.set_address(self.address.clone().into());
         let (username, password) = self.auth.clone().unwrap_or_default();
-        self.app.set_login_username(username.into());
-        self.app.set_login_password(password.into());
+        form.set_username(username.into());
+        form.set_password(password.into());
     }
 
     fn login_connect(&mut self) {
-        let address = self.app.get_login_address().trim().to_string();
+        let form = self.app.global::<LoginForm>();
+        let address = form.get_address().trim().to_string();
         if self.login.busy || check_address(&address).is_err() {
             return;
         }
-        let username = self.app.get_login_username().to_string();
-        let password = self.app.get_login_password().to_string();
+        let username = form.get_username().to_string();
+        let password = form.get_password().to_string();
         let auth = (!username.is_empty() || !password.is_empty()).then_some((username, password));
         self.connect(address, auth, true);
         self.sync();
@@ -2049,17 +2067,18 @@ impl Controller {
             return;
         };
         let app = &self.app;
+        let apply = app.global::<Apply>();
         let finished = {
             let Ok(p) = progress.lock() else { return };
 
             let window = app.window().size();
-            app.set_apply_grid(Image::from_rgba8(block_grid::render(
+            apply.set_grid(Image::from_rgba8(block_grid::render(
                 &p,
                 window.width,
                 window.height,
                 app.window().scale_factor(),
             )));
-            app.set_apply_title(
+            apply.set_title(
                 if p.verifying {
                     "Verifying Image"
                 } else {
@@ -2067,7 +2086,7 @@ impl Controller {
                 }
                 .into(),
             );
-            app.set_apply_progress(p.percentage());
+            apply.set_progress(p.percentage());
             let mut speeds = vec![info("Read Speed", format::speed(p.read_speed))];
             if !p.verifying {
                 speeds.push(info("Write Speed", format::speed(p.write_speed)));
@@ -2087,15 +2106,13 @@ impl Controller {
             } else {
                 format!("Verified: {verified}/{total}")
             };
-            app.set_apply_blocks(blocks.into());
-            app.set_apply_blocks_warn(failed > 0);
-            app.set_apply_elapsed(
-                format!("Elapsed: {}", format::duration(p.elapsed_seconds())).into(),
-            );
-            app.set_apply_error(p.error.clone().unwrap_or_default().into());
-            app.set_apply_warning(p.warning.clone().unwrap_or_default().into());
-            app.set_apply_expanding(p.expanding_fs);
-            app.set_apply_finished_title(
+            apply.set_blocks(blocks.into());
+            apply.set_blocks_warn(failed > 0);
+            apply.set_elapsed(format!("Elapsed: {}", format::duration(p.elapsed_seconds())).into());
+            apply.set_error(p.error.clone().unwrap_or_default().into());
+            apply.set_warning(p.warning.clone().unwrap_or_default().into());
+            apply.set_expanding(p.expanding_fs);
+            apply.set_finished_title(
                 if p.error.is_some() {
                     "Failed"
                 } else if p.verifying {
@@ -2114,8 +2131,8 @@ impl Controller {
             }
             self.next = Some(self.default_choice());
         }
-        app.set_apply_status(self.boot.status.clone().into());
-        app.set_apply_busy(self.boot.busy);
+        apply.set_status(self.boot.status.clone().into());
+        apply.set_busy(self.boot.busy);
         update(
             &self.models.apply_choices,
             self.next_choices().into_iter().map(Next::hotkey).collect(),
@@ -2132,6 +2149,9 @@ impl Controller {
         }
 
         let app = &self.app;
+        let list = app.global::<List>();
+        let selection = app.global::<Selection>();
+        let form = app.global::<LoginForm>();
         app.set_page(self.page);
         let rows = self.rows();
         let current = self.selected(&rows);
@@ -2139,14 +2159,14 @@ impl Controller {
             &self.models.items,
             rows.into_iter().map(|(_, item)| item).collect(),
         );
-        app.set_current(current.map(|i| i as i32).unwrap_or(-1));
+        list.set_current(current.map(|i| i as i32).unwrap_or(-1));
         update(&self.models.hotkeys, self.hotkeys());
 
         let (prompt, status, status_error) = self.prompt();
-        app.set_prompt(prompt.into());
-        app.set_status(status.into());
-        app.set_status_error(status_error);
-        app.set_empty_text(
+        list.set_prompt(prompt.into());
+        list.set_status(status.into());
+        list.set_status_error(status_error);
+        list.set_empty_text(
             match self.page {
                 Page::Images if self.connecting.is_some() => "Loading…",
                 Page::Images => "No images found",
@@ -2158,7 +2178,7 @@ impl Controller {
 
         if matches!(self.page, Page::Image | Page::Confirm) {
             let (heading, rows) = self.image_info();
-            app.set_image_heading(heading.into());
+            selection.set_image_heading(heading.into());
             update(&self.models.image_info, rows);
             let screenshot = match &self.state.selected_image {
                 // The build's VM screen, as of the last refresh
@@ -2170,21 +2190,22 @@ impl Controller {
                     .map(|e| self.screenshot(&e.id)),
                 None => None,
             };
-            app.set_image_screenshot(screenshot.unwrap_or_default());
+            selection.set_image_screenshot(screenshot.unwrap_or_default());
         }
         if self.page == Page::Confirm {
             let (heading, icon, rows) = self.device_info();
-            app.set_device_heading(heading.into());
-            app.set_device_icon(icon.into());
+            selection.set_device_heading(heading.into());
+            selection.set_device_icon(icon.into());
             update(&self.models.device_info, rows);
-            app.set_confirm_progress(self.state.confirm_progress);
-            app.set_confirm_key(self.state.confirm_char.to_string().into());
+            selection.set_confirm_progress(self.state.confirm_progress);
+            selection.set_confirm_key(self.state.confirm_char.to_string().into());
         }
         if self.page == Page::Apply {
             // The progress itself is redrawn by the timer
-            app.set_apply_finished(self.next.is_some());
+            let apply = app.global::<Apply>();
+            apply.set_finished(self.next.is_some());
             let choices = self.next_choices();
-            app.set_apply_choice(
+            apply.set_choice(
                 self.next
                     .and_then(|next| choices.iter().position(|&c| c == next))
                     .map(|i| i as i32)
@@ -2199,13 +2220,14 @@ impl Controller {
             .unwrap_or_default();
         app.set_question_title(title.into());
         app.set_question_text(text.into());
-        app.set_login_open(self.login.open);
-        app.set_login_busy(self.login.busy);
-        app.set_login_error(self.login.error.clone().into());
+        form.set_open(self.login.open);
+        form.set_busy(self.login.busy);
+        form.set_error(self.login.error.clone().into());
         self.sync_login();
 
         #[cfg(feature = "debug-shell")]
-        app.set_terminal_open(self.terminal.is_some());
+        app.global::<super::DebugShell>()
+            .set_open(self.terminal.is_some());
 
         #[cfg(feature = "uki")]
         {
@@ -2219,10 +2241,9 @@ impl Controller {
 
     /// Check the address typed into the login dialog.
     fn sync_login(&self) {
-        let app = &self.app;
-        let has_credentials =
-            !app.get_login_username().is_empty() || !app.get_login_password().is_empty();
-        let checked = check_address(app.get_login_address().trim());
+        let form = self.app.global::<LoginForm>();
+        let has_credentials = !form.get_username().is_empty() || !form.get_password().is_empty();
+        let checked = check_address(form.get_address().trim());
         let (hint, (r, g, b)) = match checked {
             Ok(true) => ("✓ Valid", (0x4c, 0xaf, 0x50)),
             Ok(false) if has_credentials => (
@@ -2232,9 +2253,9 @@ impl Controller {
             Ok(false) => ("⚠ HTTP: the connection is unencrypted", (0xff, 0xa5, 0x00)),
             Err(problem) => (problem, (0xff, 0x4d, 0x4d)),
         };
-        app.set_login_hint(hint.into());
-        app.set_login_hint_color(slint::Color::from_rgb_u8(r, g, b));
-        app.set_login_can_connect(checked.is_ok());
+        form.set_hint(hint.into());
+        form.set_hint_color(slint::Color::from_rgb_u8(r, g, b));
+        form.set_can_connect(checked.is_ok());
     }
 }
 
@@ -2336,7 +2357,8 @@ mod tests {
     #[test]
     fn failed_logins_keep_the_registry() {
         let app = connected_ui();
-        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+        let list = app.global::<List>();
+        assert_eq!(list.get_status(), "Registry: http://127.0.0.1:1");
 
         let other = || ("http://127.0.0.1:2".to_string(), None, true);
         with(move |c| {
@@ -2345,8 +2367,8 @@ mod tests {
             c.connect(address, auth, asked);
             answer(c, Err("connection refused".into()));
         });
-        assert_eq!(app.get_login_error(), "connection refused");
-        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+        assert_eq!(app.global::<LoginForm>().get_error(), "connection refused");
+        assert_eq!(list.get_status(), "Registry: http://127.0.0.1:1");
 
         // Nor does one that answers after the login was cancelled count
         with(move |c| {
@@ -2360,7 +2382,7 @@ mod tests {
                 attempt,
             });
         });
-        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:1");
+        assert_eq!(list.get_status(), "Registry: http://127.0.0.1:1");
 
         // Once one answers, what the previous one still reports is ignored
         with(move |c| {
@@ -2379,13 +2401,14 @@ mod tests {
             });
             assert_eq!(c.state.registry_images.len(), 1);
         });
-        assert_eq!(app.get_status(), "Registry: http://127.0.0.1:2");
+        assert_eq!(list.get_status(), "Registry: http://127.0.0.1:2");
     }
 
     /// Going back to a list finds the row that was chosen there.
     #[test]
     fn pages_keep_their_own_selection() {
         let app = connected_ui();
+        let list = app.global::<List>();
         with(|c| {
             let mut snapshot = snapshot_of("one");
             snapshot.images.extend(snapshot_of("two").images);
@@ -2394,24 +2417,24 @@ mod tests {
                 result: Ok(snapshot),
             });
         });
-        assert_eq!(app.get_current(), 0);
+        assert_eq!(list.get_current(), 0);
         with(|c| {
             c.key(KEY_DOWN, false);
             c.action("select");
         });
         assert_eq!(app.get_page(), Page::Image);
-        assert_eq!(app.get_image_heading(), "two:latest");
-        assert_eq!(app.get_current(), 0);
+        assert_eq!(app.global::<Selection>().get_image_heading(), "two:latest");
+        assert_eq!(list.get_current(), 0);
         with(|c| {
             c.key(KEY_DOWN, false);
         });
-        assert_eq!(app.get_current(), 1);
+        assert_eq!(list.get_current(), 1);
 
         with(|c| c.action("back"));
-        assert_eq!(app.get_current(), 1);
+        assert_eq!(list.get_current(), 1);
         // What was selected for one image isn't for the next one
         with(|c| c.action("select"));
-        assert_eq!(app.get_current(), 0);
+        assert_eq!(list.get_current(), 0);
     }
 
     /// Without waiting for the registry, which may not answer.
@@ -2430,9 +2453,9 @@ mod tests {
             c.sync();
         });
         assert_eq!(app.get_page(), Page::Console);
-        assert_eq!(app.get_console_title(), "one:latest");
-        app.invoke_console_key("\u{16}".into(), true);
-        app.invoke_console_key("\u{16}".into(), false);
+        assert_eq!(app.global::<Console>().get_title(), "one:latest");
+        app.global::<Console>().invoke_key("\u{16}".into(), true);
+        app.global::<Console>().invoke_key("\u{16}".into(), false);
         assert_eq!(app.get_page(), Page::Image);
     }
 
@@ -2440,8 +2463,9 @@ mod tests {
     #[test]
     fn escape_closes_the_login_dialog() {
         let app = connected_ui();
+        let form = app.global::<LoginForm>();
         with(|c| c.action("login"));
-        assert!(app.get_login_open());
+        assert!(form.get_open());
         // Creates the dialog, which focuses its first field
         app.window().take_snapshot().unwrap();
 
@@ -2451,9 +2475,9 @@ mod tests {
                 .dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
         };
         press("x");
-        assert!(app.get_login_address().contains('x'));
-        assert!(app.get_login_open());
+        assert!(form.get_address().contains('x'));
+        assert!(form.get_open());
         press(KEY_ESCAPE);
-        assert!(!app.get_login_open());
+        assert!(!form.get_open());
     }
 }
