@@ -760,6 +760,36 @@ mod tests {
     }
 
     #[test]
+    fn archinstall_configs_are_read_from_the_context() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let manager = manager(data_dir.path());
+        let error = |id: &str, overlay: Option<&str>| {
+            write_context(
+                &manager,
+                id,
+                "goldboot.ron",
+                r#"ArchLinux(name: "arch", archinstall_config: "overlay.json",
+                    users: [UnixUser(username: "root", password: Plaintext("root"))],
+                    iso: Iso(url: "file:///nonexistent.iso", checksum: None))"#,
+            );
+            if let Some(overlay) = overlay {
+                std::fs::write(manager.context_dir(id).join("overlay.json"), overlay).unwrap();
+            }
+            let builds = manager.start(id.into(), BuildRequest::default()).unwrap();
+            wait_until_finished(&builds[0]);
+            builds[0].status().error.unwrap()
+        };
+
+        // With a good one, the build gets as far as the install media
+        let good = error("a", Some(r#"{"hostname": "arch"}"#));
+        assert!(good.contains("nonexistent.iso"), "{good}");
+        for (id, overlay) in [("b", None), ("c", Some("{"))] {
+            let bad = error(id, overlay);
+            assert!(bad.contains("'overlay.json'"), "{bad}");
+        }
+    }
+
+    #[test]
     fn every_image_of_a_config_gets_a_build() {
         let data_dir = tempfile::tempdir().unwrap();
         let manager = manager(data_dir.path());

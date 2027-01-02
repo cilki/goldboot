@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use smart_default::SmartDefault;
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 use validator::Validate;
 
@@ -133,7 +134,8 @@ pub struct ArchLinux {
     #[serde(default)]
     pub parallel_downloads: ArchLinuxParallelDownloads,
 
-    /// Path to an existing archinstall config JSON to merge with the generated config.
+    /// Path to an existing archinstall config JSON to merge with the generated config,
+    /// relative to this file.
     /// Fields in the user-provided config take precedence over goldboot's defaults.
     pub archinstall_config: Option<ArchLinuxConfigPath>,
 
@@ -144,20 +146,20 @@ pub struct ArchLinux {
 
 impl BuildImage for ArchLinux {
     fn build(&self, worker: &Builder) -> Result<BuildOutput> {
-        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
-            .with_iso(&self.iso)?
-            .prepare_agent()?
-            .start()?;
-
-        // Generate an archinstall config, optionally merging a user-supplied one
+        // Generate an archinstall config, optionally merging a user-supplied
+        // one, which is read before the install media is downloaded
         let mut archinstall_config = archinstall::config(self);
         if let Some(path) = &self.archinstall_config {
-            let overlay = serde_json::from_slice(&std::fs::read(&path.0)?)?;
-            json_merge(&mut archinstall_config, overlay);
+            json_merge(&mut archinstall_config, path.load(&worker.context_dir)?);
         }
         debug!(config = %serde_json::to_string_pretty(&archinstall_config)?, "Archinstall config");
 
         let archinstall_creds = archinstall::credentials(self);
+
+        let mut qemu = QemuBuilder::new(worker, OsCategory::Linux)
+            .with_iso(&self.iso)?
+            .prepare_agent()?
+            .start()?;
 
         // Send boot command
         let mut ssh = if worker.has_checkpoint("boot") {
@@ -364,6 +366,23 @@ impl Prompt for ArchLinuxParallelDownloads {}
 
 /// Path to an existing archinstall config JSON to merge with the generated config.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct ArchLinuxConfigPath(pub std::path::PathBuf);
+pub struct ArchLinuxConfigPath(pub PathBuf);
+
+impl ArchLinuxConfigPath {
+    /// Read the config from the directory of the config it's named in.
+    fn load(&self, context_dir: &Path) -> Result<serde_json::Value> {
+        let read = || -> Result<_> {
+            let json = std::fs::read(context_dir.join(&self.0))?;
+            Ok(serde_json::from_slice(&json)?)
+        };
+        read().with_context(|| {
+            format!(
+                "Failed to read the archinstall config '{}', which has to be in the build \
+                 context (its path is relative to the config)",
+                self.0.display()
+            )
+        })
+    }
+}
 
 impl Prompt for ArchLinuxConfigPath {}
